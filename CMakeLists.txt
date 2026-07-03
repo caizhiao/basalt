@@ -169,7 +169,30 @@ set(CMAKE_CXX_FLAGS "${BASALT_CXX_FLAGS} ${BASALT_MARCH_FLAGS} ${BASALT_PASSED_C
 
 find_package(Eigen3 CONFIG REQUIRED)
 find_package(TBB CONFIG REQUIRED)
-find_package(OpenCV CONFIG REQUIRED COMPONENTS core imgproc calib3d features2d imgcodecs)
+file(GLOB BASALT_INSTA_METADATA_ARCHIVES
+  "${CMAKE_CURRENT_SOURCE_DIR}/../Insta资料/Latest Metadata SDK/*Linux*.tar.gz"
+  "${CMAKE_CURRENT_SOURCE_DIR}/../Metadata SDK/Latest Metadata SDK/*Linux*.tar.gz")
+set(INSTA_METADATA_SDK_ROOT "" CACHE PATH "Path to extracted Insta360 Metadata SDK root")
+if(NOT INSTA_METADATA_SDK_ROOT)
+  list(LENGTH BASALT_INSTA_METADATA_ARCHIVES BASALT_INSTA_METADATA_ARCHIVE_COUNT)
+  if(BASALT_INSTA_METADATA_ARCHIVE_COUNT GREATER 0)
+    list(GET BASALT_INSTA_METADATA_ARCHIVES 0 BASALT_INSTA_METADATA_ARCHIVE)
+    set(BASALT_INSTA_METADATA_EXTRACT_DIR "${CMAKE_BINARY_DIR}/insta_metadata_sdk")
+    file(MAKE_DIRECTORY "${BASALT_INSTA_METADATA_EXTRACT_DIR}")
+    file(ARCHIVE_EXTRACT INPUT "${BASALT_INSTA_METADATA_ARCHIVE}" DESTINATION "${BASALT_INSTA_METADATA_EXTRACT_DIR}")
+    file(GLOB BASALT_INSTA_METADATA_SDK_DIRS "${BASALT_INSTA_METADATA_EXTRACT_DIR}/*Linux*")
+    list(GET BASALT_INSTA_METADATA_SDK_DIRS 0 INSTA_METADATA_SDK_ROOT)
+  endif()
+endif()
+if(NOT EXISTS "${INSTA_METADATA_SDK_ROOT}/include/metaData.h")
+  message(FATAL_ERROR "Insta360 Metadata SDK not found. Set INSTA_METADATA_SDK_ROOT or keep the Linux SDK archive under ../Insta资料/Latest Metadata SDK")
+endif()
+add_library(InstaMetadataSDK SHARED IMPORTED)
+set_target_properties(InstaMetadataSDK PROPERTIES
+  IMPORTED_LOCATION "${INSTA_METADATA_SDK_ROOT}/lib/libInsMetaDataSDK.so"
+  INTERFACE_INCLUDE_DIRECTORIES "${INSTA_METADATA_SDK_ROOT}/include")
+
+find_package(OpenCV CONFIG REQUIRED COMPONENTS core imgproc calib3d features2d imgcodecs videoio)
 file(GLOB BASALT_VCPKG_BOOST_CONFIG "${CMAKE_BINARY_DIR}/vcpkg_installed/*/share/boost/BoostConfig.cmake")
 if(BASALT_VCPKG_BOOST_CONFIG)
   list(GET BASALT_VCPKG_BOOST_CONFIG 0 BASALT_VCPKG_BOOST_CONFIG)
@@ -271,6 +294,7 @@ target_sources(basalt
     ${CMAKE_CURRENT_SOURCE_DIR}/include/basalt/io/dataset_io.h
     ${CMAKE_CURRENT_SOURCE_DIR}/include/basalt/io/dataset_io_euroc.h
     ${CMAKE_CURRENT_SOURCE_DIR}/include/basalt/io/dataset_io_kitti.h
+    ${CMAKE_CURRENT_SOURCE_DIR}/include/basalt/io/dataset_io_x3.h
     ${CMAKE_CURRENT_SOURCE_DIR}/include/basalt/io/dataset_io_rosbag.h
     ${CMAKE_CURRENT_SOURCE_DIR}/include/basalt/io/dataset_io_uzh.h
     ${CMAKE_CURRENT_SOURCE_DIR}/include/basalt/io/marg_data_io.h
@@ -324,6 +348,7 @@ target_sources(basalt
     ${CMAKE_CURRENT_SOURCE_DIR}/src/calibration/calibraiton_helper.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/calibration/vignette.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/io/dataset_io.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/io/dataset_io_x3.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/io/marg_data_io.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/linearization/landmark_block.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/linearization/linearization_abs_qr.cpp
@@ -348,7 +373,7 @@ target_sources(basalt
 
 target_link_libraries(basalt
   PUBLIC ${STD_CXX_FS} Eigen3::Eigen basalt::opencv basalt::basalt-headers TBB::tbb
-  PRIVATE basalt::magic_enum rosbag apriltag opengv nlohmann_json::nlohmann_json fmt::fmt)
+  PRIVATE basalt::magic_enum rosbag apriltag opengv nlohmann_json::nlohmann_json fmt::fmt InstaMetadataSDK)
 target_include_directories(basalt PUBLIC
   ${CMAKE_CURRENT_SOURCE_DIR}/include
   ${CMAKE_CURRENT_SOURCE_DIR}/thirdparty/ros/include)

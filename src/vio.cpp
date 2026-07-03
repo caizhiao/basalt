@@ -57,6 +57,7 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 #include <CLI/CLI.hpp>
 
 #include <basalt/io/dataset_io.h>
+#include <basalt/io/dataset_io_x3.h>
 #include <basalt/io/marg_data_io.h>
 #include <basalt/spline/se3_spline.h>
 #include <basalt/vi_estimator/vio_estimator.h>
@@ -224,6 +225,10 @@ int main(int argc, char** argv) {
   int num_threads = 0;
   bool use_imu = true;
   bool use_double = false;
+  int x3_cam_index = 0;
+  double x3_resize_ratio = 0.25;
+  std::string x3_time_reference = "exposure_center";
+  int64_t x3_cam_time_offset_ns = 0;
 
   CLI::App app{"App description"};
 
@@ -256,6 +261,14 @@ int main(int argc, char** argv) {
   app.add_option(
       "--max-frames", max_frames,
       "Limit number of frames to process from dataset (0 means unlimited)");
+  app.add_option("--x3-cam-index", x3_cam_index,
+                 "X3 physical lens index to read for dataset-type x3 (0 or 1).");
+  app.add_option("--x3-resize-ratio", x3_resize_ratio,
+                 "Image resize ratio for dataset-type x3; default 0.25 gives 720x720 for 2880x2880 input.");
+  app.add_option("--x3-time-reference", x3_time_reference,
+                 "X3 image timestamp mode: exposure_center or frame_pts.");
+  app.add_option("--x3-cam-time-offset-ns", x3_cam_time_offset_ns,
+                 "Additional camera-to-IMU time offset in nanoseconds for dataset-type x3.");
 
   try {
     app.parse(argc, argv);
@@ -288,6 +301,15 @@ int main(int argc, char** argv) {
   load_data(cam_calib_path);
 
   {
+    if (dataset_type == "x3") {
+      basalt::X3IO::Options x3_options;
+      x3_options.cam_index = x3_cam_index;
+      x3_options.resize_ratio = x3_resize_ratio;
+      x3_options.time_reference = x3_time_reference;
+      x3_options.cam_time_offset_ns = x3_cam_time_offset_ns;
+      basalt::X3IO::setOptions(x3_options);
+    }
+
     basalt::DatasetIoInterfacePtr dataset_io =
         basalt::DatasetIoFactory::getDatasetIo(dataset_type);
 

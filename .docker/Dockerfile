@@ -80,4 +80,51 @@ RUN set -euxo pipefail \
     && apt-get clean \
     && rm -rf /var/lib/apt/lists/*
 
+RUN set -euxo pipefail \
+    && apt-get update \
+    && apt-get install -y --no-install-recommends sudo zsh \
+    && apt-get clean \
+    && rm -rf /var/lib/apt/lists/*
+
+ARG USERNAME=ros
+ARG USER_UID=1000
+ARG USER_GID=1000
+# 创建与宿主机 UID/GID 对齐的普通开发用户
+RUN groupadd --gid ${USER_GID} ${USERNAME} \
+    && useradd --uid ${USER_UID} \
+        --gid ${USER_GID} \
+        --create-home \
+        --shell /bin/bash \
+        ${USERNAME} \
+    && echo "${USERNAME} ALL=(ALL) NOPASSWD:ALL" \
+        > /etc/sudoers.d/${USERNAME} \
+    && chmod 0440 /etc/sudoers.d/${USERNAME} \
+    && mkdir -p /workspace \
+    && chown -R ${USERNAME}:${USERNAME} /workspace
+
+# 安装 Oh My Zsh 及插件
+RUN sh -c "$(curl -fsSL https://raw.githubusercontent.com/ohmyzsh/ohmyzsh/master/tools/install.sh)" "" --unattended \
+    && git clone --depth=1 https://github.com/zsh-users/zsh-autosuggestions \
+        ${ZSH_CUSTOM:-~/.oh-my-zsh/custom}/plugins/zsh-autosuggestions \
+    && git clone --depth=1 https://github.com/zsh-users/zsh-syntax-highlighting.git \
+        ${ZSH_CUSTOM:-~/.oh-my-zsh/custom}/plugins/zsh-syntax-highlighting \
+    && sed -i \
+        's/plugins=(git)/plugins=(git zsh-autosuggestions zsh-syntax-highlighting extract)/g' \
+        ~/.zshrc
+
+ENV TERM=xterm-256color
+ENV COLORTERM=truecolor
+
+RUN curl -fsSL https://deb.nodesource.com/setup_22.x | bash - \
+    && apt-get update \
+    && apt-get install -y nodejs \
+    && npm install -g @openai/codex \
+    && rm -rf /var/lib/apt/lists/*
+
+USER ${USERNAME}
+
+ENV HOME=/home/${USERNAME}
+
 WORKDIR /workspace
+
+CMD ["zsh"]
