@@ -345,15 +345,15 @@ int main(int argc, char** argv) {
 
     vio_dataset = dataset_io->get_data();
 
-    if (dataset_type == "x3") {
+    if (dataset_type == "x3" || dataset_type == "x3_jpeg") {
       const double imu_rate_hz = estimateImuUpdateRateHz(vio_dataset);
       if (imu_rate_hz > 0.0) {
         std::cout << "X3IO: overriding calibration imu_update_rate "
                   << calib.imu_update_rate << " -> " << imu_rate_hz
-                  << " Hz from metadata timestamps" << std::endl;
+                  << " Hz from dataset IMU timestamps" << std::endl;
         calib.imu_update_rate = imu_rate_hz;
       } else {
-        std::cerr << "X3IO: unable to estimate IMU update rate from metadata; "
+        std::cerr << "X3IO: unable to estimate IMU update rate from dataset IMU timestamps; "
                      "keeping calibration imu_update_rate="
                   << calib.imu_update_rate << std::endl;
       }
