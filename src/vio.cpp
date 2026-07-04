@@ -82,6 +82,7 @@ bool prev_step();
 void draw_plots();
 void drain_vio_plot_queue();
 basalt::VioVisualizationData::Ptr get_vis_data_snapshot(int64_t t_ns);
+void select_single_camera_calibration(size_t cam_id);
 void alignButton();
 void alignDeviceButton();
 void saveTrajectoryButton();
@@ -163,6 +164,24 @@ basalt::VioDatasetPtr vio_dataset;
 basalt::VioConfig vio_config;
 basalt::OpticalFlowBase::Ptr opt_flow_ptr;
 basalt::VioEstimatorBase::Ptr vio;
+
+double estimateImuUpdateRateHz(const basalt::VioDatasetPtr& dataset) {
+  const auto& gyro_data = dataset->get_gyro_data();
+  if (gyro_data.size() < 2) return 0.0;
+
+  std::vector<int64_t> dt_ns;
+  dt_ns.reserve(gyro_data.size() - 1);
+  for (size_t i = 1; i < gyro_data.size(); ++i) {
+    const int64_t dt =
+        gyro_data[i].timestamp_ns - gyro_data[i - 1].timestamp_ns;
+    if (dt > 0) dt_ns.emplace_back(dt);
+  }
+  if (dt_ns.empty()) return 0.0;
+
+  const size_t mid = dt_ns.size() / 2;
+  std::nth_element(dt_ns.begin(), dt_ns.begin() + mid, dt_ns.end());
+  return 1e9 / static_cast<double>(dt_ns[mid]);
+}
 
 // Feed functions
 void feed_images() {
@@ -262,7 +281,7 @@ int main(int argc, char** argv) {
       "--max-frames", max_frames,
       "Limit number of frames to process from dataset (0 means unlimited)");
   app.add_option("--x3-cam-index", x3_cam_index,
-                 "X3 physical lens index to read for dataset-type x3 (0 or 1).");
+                 "X3 physical lens index to read for dataset-type x3 or x3_jpeg (0 or 1; -1 means all cameras for x3_jpeg).");
   app.add_option("--x3-resize-ratio", x3_resize_ratio,
                  "Image resize ratio for dataset-type x3; default 0.25 gives 720x720 for 2880x2880 input.");
   app.add_option("--x3-time-reference", x3_time_reference,
@@ -302,12 +321,21 @@ int main(int argc, char** argv) {
 
   {
     if (dataset_type == "x3") {
+      select_single_camera_calibration(static_cast<size_t>(x3_cam_index));
+
       basalt::X3IO::Options x3_options;
       x3_options.cam_index = x3_cam_index;
       x3_options.resize_ratio = x3_resize_ratio;
       x3_options.time_reference = x3_time_reference;
       x3_options.cam_time_offset_ns = x3_cam_time_offset_ns;
       basalt::X3IO::setOptions(x3_options);
+    } else if (dataset_type == "x3_jpeg") {
+      basalt::X3JpegIO::Options x3_jpeg_options;
+      if (x3_cam_index >= 0) {
+        select_single_camera_calibration(static_cast<size_t>(x3_cam_index));
+        x3_jpeg_options.cam_indices.emplace_back(x3_cam_index);
+      }
+      basalt::X3JpegIO::setOptions(x3_jpeg_options);
     }
 
     basalt::DatasetIoInterfacePtr dataset_io =
@@ -316,6 +344,20 @@ int main(int argc, char** argv) {
     dataset_io->read(dataset_path);
 
     vio_dataset = dataset_io->get_data();
+
+    if (dataset_type == "x3") {
+      const double imu_rate_hz = estimateImuUpdateRateHz(vio_dataset);
+      if (imu_rate_hz > 0.0) {
+        std::cout << "X3IO: overriding calibration imu_update_rate "
+                  << calib.imu_update_rate << " -> " << imu_rate_hz
+                  << " Hz from metadata timestamps" << std::endl;
+        calib.imu_update_rate = imu_rate_hz;
+      } else {
+        std::cerr << "X3IO: unable to estimate IMU update rate from metadata; "
+                     "keeping calibration imu_update_rate="
+                  << calib.imu_update_rate << std::endl;
+      }
+    }
 
     show_frame.Meta().range[1] = vio_dataset->get_image_timestamps().size() - 1;
     show_frame.Meta().gui_changed = true;
@@ -870,6 +912,50 @@ void load_data(const std::string& calib_path) {
               << std::endl;
     std::abort();
   }
+}
+
+void select_single_camera_calibration(size_t cam_id) {
+  const size_t num_cams = calib.intrinsics.size();
+  if (num_cams <= 1) {
+    std::cout << "Using single-camera calibration" << std::endl;
+    return;
+  }
+
+  if (cam_id >= num_cams || cam_id >= calib.T_i_c.size() ||
+      cam_id >= calib.resolution.size()) {
+    std::cerr << "Requested camera " << cam_id << " from calibration with "
+              << calib.intrinsics.size() << " intrinsics, "
+              << calib.T_i_c.size() << " extrinsics, and "
+              << calib.resolution.size() << " resolutions" << std::endl;
+    std::abort();
+  }
+
+  Eigen::aligned_vector<Sophus::SE3d> selected_T_i_c;
+  selected_T_i_c.emplace_back(calib.T_i_c[cam_id]);
+  calib.T_i_c.swap(selected_T_i_c);
+
+  Eigen::aligned_vector<basalt::GenericCamera<double>> selected_intrinsics;
+  selected_intrinsics.emplace_back(calib.intrinsics[cam_id]);
+  calib.intrinsics.swap(selected_intrinsics);
+
+  Eigen::aligned_vector<Eigen::Vector2i> selected_resolution;
+  selected_resolution.emplace_back(calib.resolution[cam_id]);
+  calib.resolution.swap(selected_resolution);
+
+  if (!calib.vignette.empty()) {
+    if (cam_id >= calib.vignette.size()) {
+      std::cerr << "Requested camera " << cam_id << " from calibration with "
+                << calib.vignette.size() << " vignette entries" << std::endl;
+      std::abort();
+    }
+
+    std::vector<basalt::RdSpline<1, 4, double>> selected_vignette;
+    selected_vignette.emplace_back(calib.vignette[cam_id]);
+    calib.vignette.swap(selected_vignette);
+  }
+
+  std::cout << "Selected calibration camera " << cam_id
+            << " for mono VIO" << std::endl;
 }
 
 basalt::VioVisualizationData::Ptr get_vis_data_snapshot(int64_t t_ns) {

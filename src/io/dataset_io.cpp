@@ -55,6 +55,8 @@ DatasetIoInterfacePtr DatasetIoFactory::getDatasetIo(
     return DatasetIoInterfacePtr(new KittiIO);
   } else if (dataset_type == "x3") {
     return DatasetIoInterfacePtr(new X3IO);
+  } else if (dataset_type == "x3_jpeg") {
+    return DatasetIoInterfacePtr(new X3JpegIO);
   } else {
     std::cerr << "Dataset type " << dataset_type << " is not supported"
               << std::endl;

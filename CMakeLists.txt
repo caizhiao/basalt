@@ -425,6 +425,11 @@ target_link_libraries(basalt_vio basalt ${BASALT_PANGO_TARGETS} basalt::cli11 fm
 basalt_add_gui_link_options(basalt_vio)
 basalt_add_macos_runtime_paths(basalt_vio)
 
+add_executable(basalt_x3_export src/x3_export.cpp)
+target_link_libraries(basalt_x3_export basalt basalt::cli11 InstaMetadataSDK)
+basalt_add_static_link_options(basalt_x3_export)
+basalt_add_macos_runtime_paths(basalt_x3_export)
+
 add_executable(basalt_time_alignment src/time_alignment.cpp)
 target_link_libraries(basalt_time_alignment basalt ${BASALT_PANGO_TARGETS} basalt::cli11)
 basalt_add_gui_link_options(basalt_time_alignment)
@@ -468,7 +473,7 @@ endif()
 
 
 
-install(TARGETS basalt_calibrate basalt_calibrate_imu basalt_vio_sim basalt_mapper_sim basalt_mapper basalt_opt_flow basalt_vio basalt_kitti_eval basalt_time_alignment basalt
+install(TARGETS basalt_calibrate basalt_calibrate_imu basalt_vio_sim basalt_mapper_sim basalt_mapper basalt_opt_flow basalt_vio basalt_x3_export basalt_kitti_eval basalt_time_alignment basalt
   EXPORT BasaltTargets
   RUNTIME DESTINATION ${CMAKE_INSTALL_PREFIX}/bin
   LIBRARY DESTINATION ${CMAKE_INSTALL_PREFIX}/lib

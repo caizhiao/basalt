@@ -13,11 +13,15 @@ https://gitlab.com/VladyslavUsenko/basalt.git
 #include <cctype>
 #include <cmath>
 #include <cstring>
+#include <fstream>
 #include <iostream>
+#include <sstream>
+#include <array>
 #include <limits>
 #include <numeric>
 #include <stdexcept>
 
+#include <opencv2/imgcodecs.hpp>
 #include <opencv2/imgproc.hpp>
 #include <opencv2/videoio.hpp>
 
@@ -70,6 +74,10 @@ int64_t roundToNs(double seconds) {
   return static_cast<int64_t>(std::llround(seconds * 1e9));
 }
 
+int64_t x3TimestampToNs(int64_t timestamp) {
+  return timestamp * int64_t(1000);
+}
+
 double medianRawDt(const std::vector<int64_t>& raw_ts) {
   if (raw_ts.size() < 2) return 0.0;
   std::vector<int64_t> dt;
@@ -84,10 +92,18 @@ double medianRawDt(const std::vector<int64_t>& raw_ts) {
   return static_cast<double>(dt[mid]);
 }
 
-int64_t timestampToNs(int64_t timestamp, double raw_dt) {
-  if (raw_dt > 1e6) return timestamp;                  // nanoseconds
-  if (raw_dt > 1e3) return timestamp * int64_t(1000);  // microseconds
-  return timestamp * int64_t(1000000);                 // milliseconds
+double medianDtNs(const Eigen::aligned_vector<GyroData>& gyro_data) {
+  if (gyro_data.size() < 2) return 0.0;
+  std::vector<int64_t> dt;
+  dt.reserve(gyro_data.size() - 1);
+  for (size_t i = 1; i < gyro_data.size(); ++i) {
+    const int64_t v = gyro_data[i].timestamp_ns - gyro_data[i - 1].timestamp_ns;
+    if (v > 0) dt.emplace_back(v);
+  }
+  if (dt.empty()) return 0.0;
+  const size_t mid = dt.size() / 2;
+  std::nth_element(dt.begin(), dt.begin() + mid, dt.end());
+  return static_cast<double>(dt[mid]);
 }
 
 void makeStrictlyIncreasing(Eigen::aligned_vector<GyroData>& gyro_data,
@@ -257,8 +273,9 @@ void X3IO::read(const std::string& path_str) {
     std::abort();
   }
 
-  const int frame_count =
+  const int reported_frame_count =
       static_cast<int>(std::llround(cap.get(cv::CAP_PROP_FRAME_COUNT)));
+  int frame_count = reported_frame_count;
   const double fps = cap.get(cv::CAP_PROP_FPS);
   const int width =
       static_cast<int>(std::llround(cap.get(cv::CAP_PROP_FRAME_WIDTH)));
@@ -271,6 +288,29 @@ void X3IO::read(const std::string& path_str) {
               << " size=" << width << "x" << height << std::endl;
     std::abort();
   }
+
+  bool found_readable_tail = false;
+  cv::Mat tail_frame;
+  const int min_tail_probe = std::max(0, reported_frame_count - 64);
+  for (int i = reported_frame_count - 1; i >= min_tail_probe; --i) {
+    cap.set(cv::CAP_PROP_POS_FRAMES, static_cast<double>(i));
+    if (cap.read(tail_frame) && !tail_frame.empty()) {
+      frame_count = i + 1;
+      found_readable_tail = true;
+      break;
+    }
+  }
+  if (!found_readable_tail) {
+    std::cerr << "X3IO: unable to validate readable tail frames for "
+              << video_file << std::endl;
+    std::abort();
+  }
+  if (frame_count != reported_frame_count) {
+    std::cout << "X3IO: trimming unreadable tail frames reported="
+              << reported_frame_count << " usable=" << frame_count
+              << std::endl;
+  }
+  cap.set(cv::CAP_PROP_POS_FRAMES, 0.0);
 
   auto parser = std::make_shared<ins_metadata::MetaDataParser>();
   if (!parser->Parse(metadata_file.string())) {
@@ -310,7 +350,7 @@ void X3IO::read(const std::string& path_str) {
   data->accel_data.reserve(gyro_items.size());
   data->gyro_data.reserve(gyro_items.size());
   for (const auto& item : gyro_items) {
-    const int64_t t_ns = timestampToNs(item.timestamp, imu_raw_dt);
+    const int64_t t_ns = x3TimestampToNs(item.timestamp);
 
     data->gyro_data.emplace_back();
     data->gyro_data.back().timestamp_ns = t_ns;
@@ -333,7 +373,7 @@ void X3IO::read(const std::string& path_str) {
 
   std::unordered_map<int64_t, double> raw_exposure_by_t_ns;
   for (const auto& item : exposure_items) {
-    const int64_t t_ns = item.timestamp * int64_t(1000000);
+    const int64_t t_ns = x3TimestampToNs(item.timestamp);
     raw_exposure_by_t_ns[t_ns] = item.shutter_speed_s;
   }
 
@@ -341,14 +381,14 @@ void X3IO::read(const std::string& path_str) {
       static_cast<int>(frame_time_items.size()) >= frame_count;
   const int64_t first_frame_ns =
       use_metadata_frame_times
-          ? frame_time_items.front().timestamp * int64_t(1000000)
-          : parser->GetFirstTimeStamp() * int64_t(1000000);
+          ? x3TimestampToNs(frame_time_items.front().timestamp)
+          : x3TimestampToNs(parser->GetFirstTimeStamp());
   data->first_frame_t_ns = first_frame_ns;
 
   data->image_timestamps.reserve(frame_count);
   for (int i = 0; i < frame_count; ++i) {
     int64_t frame_t_ns = use_metadata_frame_times
-                             ? frame_time_items[i].timestamp * int64_t(1000000)
+                             ? x3TimestampToNs(frame_time_items[i].timestamp)
                              : first_frame_ns + roundToNs(i / fps);
 
     double exposure_s = 0.0;
@@ -374,6 +414,9 @@ void X3IO::read(const std::string& path_str) {
   const int64_t last_img = data->image_timestamps.back();
   const int64_t first_imu = data->gyro_data.front().timestamp_ns;
   const int64_t last_imu = data->gyro_data.back().timestamp_ns;
+  const double imu_dt_ns = medianDtNs(data->gyro_data);
+  const double imu_rate_hz = imu_dt_ns > 0.0 ? 1e9 / imu_dt_ns : 0.0;
+  const double accel_raw_median_norm = medianAccelNorm(gyro_items);
   if (first_imu > first_img || last_imu < last_img) {
     std::cerr << "X3IO: IMU timestamps do not cover image timestamps. "
               << "image=[" << first_img << ", " << last_img << "] imu=["
@@ -385,8 +428,256 @@ void X3IO::read(const std::string& path_str) {
             << " frames=" << frame_count << " fps=" << fps << " source="
             << width << "x" << height << " resized=" << data->dst_width << "x"
             << data->dst_height << " imu_samples=" << data->gyro_data.size()
+            << " imu_raw_median_dt=" << imu_raw_dt
+            << " imu_rate_hz=" << imu_rate_hz
+            << " accel_raw_median_norm=" << accel_raw_median_norm
             << " accel_scale=" << accel_scale << " time_reference="
-            << g_x3_options.time_reference << std::endl;
+            << g_x3_options.time_reference << " image_ns=[" << first_img
+            << ", " << last_img << "] imu_ns=[" << first_imu << ", "
+            << last_imu << "]" << std::endl;
+}
+
+}  // namespace basalt
+
+namespace basalt {
+
+namespace {
+
+X3JpegIO::Options g_x3_jpeg_options;
+
+std::vector<int> detectX3JpegCameras(const fs::path& dataset_path) {
+  std::vector<int> result;
+  for (int cam_index = 0; cam_index <= 1; ++cam_index) {
+    const fs::path cam_dir = dataset_path / ("cam" + std::to_string(cam_index));
+    if (fs::exists(cam_dir / "data.csv") && fs::is_directory(cam_dir / "data")) {
+      result.emplace_back(cam_index);
+    }
+  }
+  return result;
+}
+
+void parseTimestampFilenameCsv(
+    const fs::path& csv_path, std::vector<int64_t>* timestamps,
+    std::unordered_map<int64_t, std::string>* image_paths) {
+  std::ifstream f(csv_path);
+  if (!f.is_open()) {
+    throw std::runtime_error("Unable to open image CSV: " + csv_path.string());
+  }
+
+  std::string line;
+  while (std::getline(f, line)) {
+    if (line.empty() || line[0] == '#') continue;
+
+    std::stringstream ss(line);
+    std::string timestamp_str;
+    std::string filename;
+    if (!std::getline(ss, timestamp_str, ',') || !std::getline(ss, filename)) {
+      throw std::runtime_error("Malformed image CSV line in " + csv_path.string() +
+                               ": " + line);
+    }
+
+    const int64_t t_ns = std::stoll(timestamp_str);
+    if (timestamps) timestamps->emplace_back(t_ns);
+    (*image_paths)[t_ns] = filename;
+  }
+}
+
+std::unordered_map<int64_t, double> parseExposureCsv(const fs::path& csv_path) {
+  std::unordered_map<int64_t, double> result;
+  if (!fs::exists(csv_path)) return result;
+
+  std::ifstream f(csv_path);
+  if (!f.is_open()) {
+    throw std::runtime_error("Unable to open exposure CSV: " + csv_path.string());
+  }
+
+  std::string line;
+  while (std::getline(f, line)) {
+    if (line.empty() || line[0] == '#') continue;
+
+    std::stringstream ss(line);
+    std::string timestamp_str;
+    std::string exposure_str;
+    if (!std::getline(ss, timestamp_str, ',') || !std::getline(ss, exposure_str)) {
+      throw std::runtime_error("Malformed exposure CSV line in " + csv_path.string() +
+                               ": " + line);
+    }
+
+    result[std::stoll(timestamp_str)] = std::stod(exposure_str) * 1e-9;
+  }
+  return result;
+}
+
+void parseX3JpegImuCsv(const fs::path& csv_path,
+                       Eigen::aligned_vector<GyroData>& gyro_data,
+                       Eigen::aligned_vector<AccelData>& accel_data) {
+  std::ifstream f(csv_path);
+  if (!f.is_open()) {
+    throw std::runtime_error("Unable to open IMU CSV: " + csv_path.string());
+  }
+
+  std::string line;
+  int64_t last_t_ns = std::numeric_limits<int64_t>::min();
+  while (std::getline(f, line)) {
+    if (line.empty() || line[0] == '#') continue;
+
+    std::stringstream ss(line);
+    std::array<std::string, 7> fields;
+    for (size_t i = 0; i < fields.size(); ++i) {
+      if (!std::getline(ss, fields[i], ',')) {
+        throw std::runtime_error("Malformed IMU CSV line in " + csv_path.string() +
+                                 ": " + line);
+      }
+    }
+
+    const int64_t t_ns = std::stoll(fields[0]);
+    if (t_ns <= last_t_ns) continue;
+    last_t_ns = t_ns;
+
+    gyro_data.emplace_back();
+    gyro_data.back().timestamp_ns = t_ns;
+    gyro_data.back().data = Eigen::Vector3d(std::stod(fields[1]),
+                                            std::stod(fields[2]),
+                                            std::stod(fields[3]));
+
+    accel_data.emplace_back();
+    accel_data.back().timestamp_ns = t_ns;
+    accel_data.back().data = Eigen::Vector3d(std::stod(fields[4]),
+                                             std::stod(fields[5]),
+                                             std::stod(fields[6]));
+  }
+}
+
+void convertDecodedJpegToBasalt(const cv::Mat& input,
+                                ManagedImage<uint16_t>& output) {
+  cv::Mat gray;
+  if (input.channels() == 3) {
+    cv::cvtColor(input, gray, cv::COLOR_BGR2GRAY);
+  } else if (input.channels() == 4) {
+    cv::cvtColor(input, gray, cv::COLOR_BGRA2GRAY);
+  } else {
+    gray = input;
+  }
+
+  output.Reinitialise(gray.cols, gray.rows);
+  if (gray.type() == CV_8UC1) {
+    const uint8_t* data_in = gray.ptr<uint8_t>();
+    for (int i = 0; i < gray.cols * gray.rows; ++i) {
+      output.ptr[i] = static_cast<uint16_t>(data_in[i]) << 8;
+    }
+  } else if (gray.type() == CV_16UC1) {
+    std::memcpy(output.ptr, gray.ptr<uint16_t>(),
+                gray.cols * gray.rows * sizeof(uint16_t));
+  } else {
+    throw std::runtime_error("Unsupported X3 JPEG image type " +
+                             std::to_string(gray.type()));
+  }
+}
+
+}  // namespace
+
+X3JpegVioDataset::X3JpegVioDataset(const Options& options) : options(options) {}
+
+X3JpegVioDataset::~X3JpegVioDataset() = default;
+
+std::vector<ImageData> X3JpegVioDataset::get_image_data(int64_t t_ns) {
+  std::vector<ImageData> res(cam_dirs.size());
+
+  for (size_t cam_id = 0; cam_id < cam_dirs.size(); ++cam_id) {
+    const auto image_it = image_paths[cam_id].find(t_ns);
+    if (image_it == image_paths[cam_id].end()) continue;
+
+    const fs::path image_path = cam_dirs[cam_id] / "data" / image_it->second;
+    cv::Mat img = cv::imread(image_path.string(), cv::IMREAD_UNCHANGED);
+    if (img.empty()) {
+      std::cerr << "X3JpegIO: failed to read " << image_path << std::endl;
+      std::abort();
+    }
+
+    res[cam_id].img.reset(new ManagedImage<uint16_t>(img.cols, img.rows));
+    convertDecodedJpegToBasalt(img, *res[cam_id].img);
+
+    const auto exp_it = exposure_s[cam_id].find(t_ns);
+    if (exp_it != exposure_s[cam_id].end()) res[cam_id].exposure = exp_it->second;
+  }
+
+  return res;
+}
+
+void X3JpegIO::setOptions(const Options& options) { g_x3_jpeg_options = options; }
+
+X3JpegIO::Options X3JpegIO::getOptions() { return g_x3_jpeg_options; }
+
+void X3JpegIO::read(const std::string& path_str) {
+  const fs::path dataset_path(path_str);
+  if (!fs::exists(dataset_path) || !fs::is_directory(dataset_path)) {
+    std::cerr << "X3JpegIO: dataset path does not exist or is not a directory: "
+              << dataset_path << std::endl;
+    std::abort();
+  }
+
+  std::vector<int> selected_cams = g_x3_jpeg_options.cam_indices;
+  if (selected_cams.empty()) selected_cams = detectX3JpegCameras(dataset_path);
+  if (selected_cams.empty()) {
+    std::cerr << "X3JpegIO: no cam*/data.csv JPEG cameras found in "
+              << dataset_path << std::endl;
+    std::abort();
+  }
+
+  data.reset(new X3JpegVioDataset(g_x3_jpeg_options));
+  data->dataset_path = dataset_path;
+  data->physical_cam_indices = selected_cams;
+  data->image_paths.resize(selected_cams.size());
+  data->exposure_s.resize(selected_cams.size());
+
+  for (size_t logical_cam = 0; logical_cam < selected_cams.size(); ++logical_cam) {
+    const int physical_cam = selected_cams[logical_cam];
+    const fs::path cam_dir = dataset_path / ("cam" + std::to_string(physical_cam));
+    if (!fs::exists(cam_dir / "data.csv")) {
+      std::cerr << "X3JpegIO: missing " << (cam_dir / "data.csv") << std::endl;
+      std::abort();
+    }
+
+    data->cam_dirs.emplace_back(cam_dir);
+    parseTimestampFilenameCsv(cam_dir / "data.csv",
+                              logical_cam == 0 ? &data->image_timestamps : nullptr,
+                              &data->image_paths[logical_cam]);
+    data->exposure_s[logical_cam] = parseExposureCsv(cam_dir / "exposure.csv");
+  }
+
+  if (data->image_paths.size() > 1) {
+    std::vector<int64_t> common_timestamps;
+    common_timestamps.reserve(data->image_timestamps.size());
+    for (const int64_t t_ns : data->image_timestamps) {
+      bool has_all = true;
+      for (size_t cam_id = 1; cam_id < data->image_paths.size(); ++cam_id) {
+        if (data->image_paths[cam_id].count(t_ns) == 0) {
+          has_all = false;
+          break;
+        }
+      }
+      if (has_all) common_timestamps.emplace_back(t_ns);
+    }
+    if (common_timestamps.size() != data->image_timestamps.size()) {
+      std::cout << "X3JpegIO: keeping " << common_timestamps.size()
+                << " timestamps common to all selected cameras out of "
+                << data->image_timestamps.size() << std::endl;
+    }
+    data->image_timestamps.swap(common_timestamps);
+  }
+
+  parseX3JpegImuCsv(dataset_path / "imu0" / "data.csv", data->gyro_data,
+                    data->accel_data);
+  if (data->gyro_data.size() < 2 || data->gyro_data.size() != data->accel_data.size()) {
+    std::cerr << "X3JpegIO: invalid IMU data in "
+              << (dataset_path / "imu0" / "data.csv") << std::endl;
+    std::abort();
+  }
+
+  std::cout << "X3JpegIO: loaded " << data->image_timestamps.size()
+            << " image timestamps, " << data->cam_dirs.size()
+            << " cameras, " << data->gyro_data.size() << " IMU samples from "
+            << dataset_path << std::endl;
 }
 
 }  // namespace basalt
