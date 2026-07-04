@@ -1,6 +1,9 @@
 #pragma once
 
+#include <atomic>
+#include <cmath>
 #include <fstream>
+#include <iostream>
 #include <mutex>
 
 #include <basalt/utils/ba_utils.h>
@@ -16,6 +19,10 @@ class LandmarkBlockAbsDynamic : public LandmarkBlock<Scalar> {
  public:
   using Options = typename LandmarkBlock<Scalar>::Options;
   using State = typename LandmarkBlock<Scalar>::State;
+
+  // Guard against numerically meaningless near-zero-depth updates. New VIO
+  // landmarks are admitted with inv_dist < 3, so this is only a sanity limit.
+  static constexpr Scalar kMaxInvDist = Scalar(100);
 
   inline bool isNumericalFailure() const override {
     return state == State::NumericalFailure;
@@ -103,6 +110,7 @@ class LandmarkBlockAbsDynamic : public LandmarkBlock<Scalar> {
 
     damping_rotations.clear();
     damping_rotations.reserve(6);
+    numerical_failure_logged = false;
 
     state = State::Allocated;
   }
@@ -120,6 +128,10 @@ class LandmarkBlockAbsDynamic : public LandmarkBlock<Scalar> {
     storage.setZero();
     damping_rotations.clear();
     damping_rotations.reserve(6);
+
+    if (!sanitizeLandmarkForLinearization()) {
+      return 0;
+    }
 
     bool numerically_valid = true;
 
@@ -319,19 +331,23 @@ class LandmarkBlockAbsDynamic : public LandmarkBlock<Scalar> {
     auto Qr = storage.col(res_idx).head(num_rows - 3);
     l_diff -= QJinc.transpose() * (Scalar(0.5) * QJinc + Qr);
 
-    // TODO: detect and handle case like ceres, allowing a few iterations but
-    // stopping eventually
-    if (!inc.array().isFinite().all() ||
-        !lm_ptr->direction.array().isFinite().all() ||
-        !std::isfinite(lm_ptr->inv_dist)) {
-      std::cerr << "Numerical failure in backsubstitution\n";
-    }
-
     // Note: scale only after computing model cost change
     inc.array() *= Jl_col_scale.array();
 
-    lm_ptr->direction += inc.template head<2>();
-    lm_ptr->inv_dist = std::max(Scalar(0), lm_ptr->inv_dist + inc[2]);
+    const Vec2 updated_direction = lm_ptr->direction + inc.template head<2>();
+    const Scalar updated_inv_dist =
+        std::max(Scalar(0), lm_ptr->inv_dist + inc[2]);
+
+    if (!inc.array().isFinite().all() ||
+        !updated_direction.array().isFinite().all() ||
+        !isValidInvDist(updated_inv_dist)) {
+      logNumericalFailure("rejecting landmark update", updated_direction,
+                          updated_inv_dist);
+      return;
+    }
+
+    lm_ptr->direction = updated_direction;
+    lm_ptr->inv_dist = updated_inv_dist;
   }
 
   virtual inline size_t numReducedCams() const override {
@@ -553,6 +569,52 @@ class LandmarkBlockAbsDynamic : public LandmarkBlock<Scalar> {
   virtual TimeCamId getHostKf() const override { return lm_ptr->host_kf_id; }
 
  private:
+  static inline bool isValidInvDist(Scalar inv_dist) {
+    return std::isfinite(inv_dist) && inv_dist >= Scalar(0) &&
+           inv_dist <= kMaxInvDist;
+  }
+
+  inline void logNumericalFailure(const char* context, const Vec2& direction,
+                                  Scalar inv_dist) const {
+    if (numerical_failure_logged) return;
+    numerical_failure_logged = true;
+
+    static std::atomic<int> remaining_logs{32};
+    if (remaining_logs.fetch_sub(1, std::memory_order_relaxed) <= 0) return;
+
+    if (!lm_ptr) {
+      std::cerr << "Numerical failure in landmark block (" << context
+                << "): missing landmark pointer\n";
+      return;
+    }
+
+    std::cerr << "Numerical failure in landmark block (" << context
+              << "): host_frame=" << lm_ptr->host_kf_id.frame_id
+              << " host_cam=" << lm_ptr->host_kf_id.cam_id
+              << " obs=" << lm_ptr->obs.size()
+              << " direction=" << direction.transpose()
+              << " inv_dist=" << inv_dist << '\n';
+  }
+
+  inline bool sanitizeLandmarkForLinearization() {
+    if (!lm_ptr->direction.array().isFinite().all() ||
+        !std::isfinite(lm_ptr->inv_dist) ||
+        lm_ptr->inv_dist < Scalar(0)) {
+      logNumericalFailure("invalid landmark before linearization",
+                          lm_ptr->direction, lm_ptr->inv_dist);
+      state = State::NumericalFailure;
+      return false;
+    }
+
+    if (lm_ptr->inv_dist > kMaxInvDist) {
+      logNumericalFailure("clamping landmark before linearization",
+                          lm_ptr->direction, lm_ptr->inv_dist);
+      lm_ptr->inv_dist = kMaxInvDist;
+    }
+
+    return true;
+  }
+
   // Dense storage for pose Jacobians, padding, landmark Jacobians and
   // residuals [J_p | pad | J_l | res]
   Eigen::Matrix<Scalar, Eigen::Dynamic, Eigen::Dynamic, Eigen::RowMajor>
@@ -578,6 +640,8 @@ class LandmarkBlockAbsDynamic : public LandmarkBlock<Scalar> {
   Keypoint<Scalar>* lm_ptr = nullptr;
   const Calibration<Scalar>* calib_ = nullptr;
   const AbsOrderMap* aom_ = nullptr;
+
+  mutable bool numerical_failure_logged = false;
 
   std::map<int64_t, std::set<int>> res_idx_by_abs_pose_;
 };

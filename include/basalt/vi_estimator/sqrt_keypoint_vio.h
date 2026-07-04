@@ -245,6 +245,7 @@ class SqrtKeypointVioEstimator : public VioEstimatorBase,
 
   bool initialized;
   bool opt_started;
+  size_t measure_frame_counter;
 
   VioConfig config;
 

@@ -170,7 +170,7 @@ bool ExecutionStats::save_json(const std::string& path) const {
         meta.data_);
   }
 
-  constexpr bool save_as_json = false;
+  constexpr bool save_as_json = true;
   constexpr bool save_as_ubjson = true;
 
   // save json

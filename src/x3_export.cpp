@@ -38,10 +38,10 @@ namespace {
 namespace fs = basalt::fs;
 
 constexpr double kGravity = 9.80665;
-constexpr double kDefaultAccelNoiseStd = 0.08;
-constexpr double kDefaultGyroNoiseStd = 0.004;
-constexpr double kDefaultAccelBiasStd = 0.02;
-constexpr double kDefaultGyroBiasStd = 0.001;
+constexpr double kDefaultAccelNoiseStd = 0.10;
+constexpr double kDefaultGyroNoiseStd = 0.010;
+constexpr double kDefaultAccelBiasStd = 0.005;
+constexpr double kDefaultGyroBiasStd = 0.0002;
 
 struct Options {
   std::string dataset_path;
@@ -103,6 +103,33 @@ struct TargetMapping {
 struct FitSample {
   Eigen::Vector3d bearing;
   Eigen::Vector2d pixel;
+};
+
+struct FitErrorStats {
+  double rms_px = 0.0;
+  double median_px = 0.0;
+  double max_px = 0.0;
+};
+
+struct Kb4FitResult {
+  std::array<double, 8> params;
+  size_t samples = 0;
+  int iterations = 0;
+  double initial_cost = 0.0;
+  double final_cost = 0.0;
+  FitErrorStats initial_error;
+  FitErrorStats final_error;
+};
+
+struct BasaltCameraExtrinsic {
+  Eigen::Quaterniond q_i_c;
+  Eigen::Vector3d t_i_c = Eigen::Vector3d::Zero();
+  Eigen::Matrix3d R_i_c = Eigen::Matrix3d::Identity();
+};
+
+struct CalibrationDiagnostics {
+  double relative_rotation_deg = std::numeric_limits<double>::quiet_NaN();
+  double baseline_m = std::numeric_limits<double>::quiet_NaN();
 };
 
 std::string lower(std::string s) {
@@ -480,6 +507,29 @@ double evaluateCost(const std::array<double, 8>& params,
   return cost;
 }
 
+FitErrorStats evaluateErrorStats(const std::array<double, 8>& params,
+                                 const std::vector<FitSample>& samples) {
+  FitErrorStats stats;
+  if (samples.empty()) return stats;
+
+  std::vector<double> errors;
+  errors.reserve(samples.size());
+  double sum2 = 0.0;
+  for (const auto& sample : samples) {
+    const Eigen::Vector2d proj = kb4Project(params, sample.bearing);
+    const double e = (proj - sample.pixel).norm();
+    errors.emplace_back(e);
+    sum2 += e * e;
+    stats.max_px = std::max(stats.max_px, e);
+  }
+
+  stats.rms_px = std::sqrt(sum2 / static_cast<double>(errors.size()));
+  const size_t mid = errors.size() / 2;
+  std::nth_element(errors.begin(), errors.begin() + mid, errors.end());
+  stats.median_px = errors[mid];
+  return stats;
+}
+
 bool solveLinearSystem(std::array<std::array<double, 8>, 8> a,
                        std::array<double, 8> b, std::array<double, 8>& x) {
   constexpr int n = 8;
@@ -512,9 +562,9 @@ bool solveLinearSystem(std::array<std::array<double, 8>, 8> a,
   return true;
 }
 
-std::array<double, 8> fitKb4(const X3V3Lens& lens,
-                             const TargetMapping& mapping,
-                             const Options& options) {
+Kb4FitResult fitKb4(const X3V3Lens& lens,
+                    const TargetMapping& mapping,
+                    const Options& options) {
   const std::vector<FitSample> samples = buildSamples(lens, mapping, options);
   if (samples.size() < 16) {
     throw std::runtime_error("Not enough V3 samples to fit KB4 intrinsics");
@@ -532,8 +582,12 @@ std::array<double, 8> fitKb4(const X3V3Lens& lens,
                                     1e-6, 1e-6, 1e-6, 1e-6};
   double damping = 1e-3;
   double current_cost = evaluateCost(params, samples, options.robust_huber_px);
+  const double initial_cost = current_cost;
+  const FitErrorStats initial_error = evaluateErrorStats(params, samples);
+  int iterations = 0;
 
   for (int iter = 0; iter < options.max_iters; ++iter) {
+    iterations = iter + 1;
     std::array<std::array<double, 8>, 8> h{};
     std::array<double, 8> g{};
 
@@ -596,21 +650,48 @@ std::array<double, 8> fitKb4(const X3V3Lens& lens,
     }
   }
 
-  return params;
+  return {params,
+          samples.size(),
+          iterations,
+          initial_cost,
+          current_cost,
+          initial_error,
+          evaluateErrorStats(params, samples)};
 }
 
-Eigen::Matrix3d rotationFromV3Ypr(double yaw_deg, double pitch_deg,
-                                  double roll_deg) {
-  const double yaw = yaw_deg * M_PI / 180.0;
-  const double pitch = pitch_deg * M_PI / 180.0;
-  const double roll = roll_deg * M_PI / 180.0;
-  const Eigen::AngleAxisd rz(yaw, Eigen::Vector3d::UnitZ());
-  const Eigen::AngleAxisd ry(pitch, Eigen::Vector3d::UnitY());
-  const Eigen::AngleAxisd rx(roll, Eigen::Vector3d::UnitX());
-  return (rz * ry * rx).toRotationMatrix();
+double degToRad(double deg) { return deg * M_PI / 180.0; }
+
+Eigen::Matrix3d rotX(double theta) {
+  const double c = std::cos(theta);
+  const double s = std::sin(theta);
+  Eigen::Matrix3d r;
+  r << 1.0, 0.0, 0.0,
+       0.0, c, -s,
+       0.0, s, c;
+  return r;
 }
 
-Eigen::Matrix3d rImuBody() {
+Eigen::Matrix3d rotY(double theta) {
+  const double c = std::cos(theta);
+  const double s = std::sin(theta);
+  Eigen::Matrix3d r;
+  r << c, 0.0, s,
+       0.0, 1.0, 0.0,
+       -s, 0.0, c;
+  return r;
+}
+
+Eigen::Matrix3d rotZ(double theta) {
+  const double c = std::cos(theta);
+  const double s = std::sin(theta);
+  Eigen::Matrix3d r;
+  r << c, -s, 0.0,
+       s, c, 0.0,
+       0.0, 0.0, 1.0;
+  return r;
+}
+
+Eigen::Matrix3d legacyRImuBody() {
   Eigen::Matrix3d r;
   r << 0.0, 0.0, -1.0,
        0.0, 1.0, 0.0,
@@ -618,53 +699,172 @@ Eigen::Matrix3d rImuBody() {
   return r;
 }
 
-void v3LensToBasaltTic(const X3V3Lens& lens, Eigen::Quaterniond& q_i_c,
-                       Eigen::Vector3d& t_i_c) {
-  const Eigen::Matrix3d r_c_b = rotationFromV3Ypr(lens.yaw, lens.pitch, lens.roll);
-  const Eigen::Vector3d t_c_b(lens.tx, lens.ty, lens.tz);
-
-  const Eigen::Matrix3d r_b_c = r_c_b.transpose();
-  const Eigen::Vector3d t_b_c = -r_b_c * t_c_b;
-
-  const Eigen::Matrix3d r_i_c = rImuBody() * r_b_c;
-  t_i_c = rImuBody() * t_b_c;
-  q_i_c = Eigen::Quaterniond(r_i_c).normalized();
+double rotationAngleDeg(const Eigen::Matrix3d& R) {
+  const double c = std::max(-1.0, std::min(1.0, (R.trace() - 1.0) * 0.5));
+  return std::acos(c) * 180.0 / M_PI;
 }
 
-void writeCalibrationJson(const fs::path& output_path,
-                          const std::vector<X3V3Lens>& lenses,
-                          int target_width, int target_height,
-                          double imu_update_rate_hz,
-                          int64_t cam_time_offset_ns,
-                          const Options& options) {
+Eigen::Matrix3d legacyV3BodyToCameraRotation(const X3V3Lens& lens) {
+  return rotZ(degToRad(lens.yaw)) * rotY(degToRad(lens.pitch)) *
+         rotX(degToRad(lens.roll));
+}
+
+Eigen::Matrix3d v3BodyToCameraRotation(const X3V3Lens& lens,
+                                       size_t physical_cam_id,
+                                       size_t num_lenses) {
+  Eigen::Matrix3d R_body_to_cam =
+      rotY(degToRad(lens.pitch + 90.0)) * rotZ(degToRad(lens.yaw)) *
+      rotX(degToRad(lens.roll));
+
+  // Insta360 V3 offset applies this extra rotation to the first lens in a
+  // dual-lens camera. Without it the two X3 lenses appear nearly co-facing.
+  if (num_lenses == 2 && physical_cam_id == 0) {
+    R_body_to_cam = R_body_to_cam * rotZ(M_PI);
+  }
+
+  return R_body_to_cam;
+}
+
+Eigen::Matrix3d adjustedRImuBody(const std::vector<X3V3Lens>& lenses) {
+  if (lenses.empty()) {
+    throw std::runtime_error("Cannot compute IMU/body rotation without lenses");
+  }
+
+  // cam1+IMU mono VIO was validated with the legacy V3 rotation formula. Anchor
+  // the IMU/body compensation to that same T_imu_cam, then use the documented
+  // V3 rotation formula for every camera so the dual-lens relative rotation is
+  // still back-to-back.
+  const size_t reference_cam_id = lenses.size() > 1 ? 1 : 0;
+  const X3V3Lens& reference_lens = lenses.at(reference_cam_id);
+  const Eigen::Matrix3d R_legacy_body_to_cam =
+      legacyV3BodyToCameraRotation(reference_lens);
+  const Eigen::Matrix3d R_doc_body_to_cam = v3BodyToCameraRotation(
+      reference_lens, reference_cam_id, lenses.size());
+  return legacyRImuBody() * R_legacy_body_to_cam.transpose() *
+         R_doc_body_to_cam;
+}
+
+BasaltCameraExtrinsic v3LensToBasaltTic(const X3V3Lens& lens,
+                                        size_t physical_cam_id,
+                                        size_t num_lenses,
+                                        const Eigen::Matrix3d& R_imu_body) {
+  BasaltCameraExtrinsic result;
+  const Eigen::Matrix3d R_body_to_cam =
+      v3BodyToCameraRotation(lens, physical_cam_id, num_lenses);
+
+  // Basalt T_imu_cam maps camera coordinates into the IMU frame. V3 offset
+  // rotations are body-to-camera; R_imu_body aligns the offset body frame with
+  // the IMU frame used by Basalt.
+  result.R_i_c = R_imu_body * R_body_to_cam.transpose();
+
+  if (physical_cam_id == 0) {
+    result.t_i_c.setZero();
+  } else {
+    // V3 T_0-n is the cam0 optical center expressed in camera-n coordinates.
+    const Eigen::Vector3d T_0_n(lens.tx, lens.ty, lens.tz);
+    result.t_i_c = -result.R_i_c * T_0_n;
+  }
+
+  result.q_i_c = Eigen::Quaterniond(result.R_i_c).normalized();
+  return result;
+}
+
+void validateCameraSelection(const std::vector<CameraExport>& cameras,
+                             const std::vector<X3V3Lens>& lenses) {
+  for (const auto& camera : cameras) {
+    if (camera.cam_index < 0 ||
+        static_cast<size_t>(camera.cam_index) >= lenses.size()) {
+      throw std::runtime_error("Camera index " +
+                               std::to_string(camera.cam_index) +
+                               " is outside V3 lens count " +
+                               std::to_string(lenses.size()));
+    }
+  }
+}
+
+CalibrationDiagnostics writeCalibrationJson(
+    const fs::path& output_path, const std::vector<CameraExport>& cameras,
+    const std::vector<X3V3Lens>& lenses, int target_width, int target_height,
+    double imu_update_rate_hz, int64_t cam_time_offset_ns,
+    const Options& options) {
+  validateCameraSelection(cameras, lenses);
+  const Eigen::Matrix3d R_imu_body = adjustedRImuBody(lenses);
+
   std::ofstream os(output_path / "calibration.json");
   if (!os.is_open()) throw std::runtime_error("Unable to write calibration.json");
 
-  std::vector<std::array<double, 8>> intrinsics;
-  intrinsics.reserve(lenses.size());
-  for (const auto& lens : lenses) {
-    intrinsics.emplace_back(fitKb4(lens, makeMapping(lens, target_width, target_height),
-                                  options));
+  std::vector<Kb4FitResult> intrinsics;
+  std::vector<BasaltCameraExtrinsic> extrinsics;
+  intrinsics.reserve(cameras.size());
+  extrinsics.reserve(cameras.size());
+
+  for (const auto& camera : cameras) {
+    const size_t physical_cam_id = static_cast<size_t>(camera.cam_index);
+    const X3V3Lens& lens = lenses.at(physical_cam_id);
+
+    intrinsics.emplace_back(
+        fitKb4(lens, makeMapping(lens, target_width, target_height),
+               options));
+    extrinsics.emplace_back(
+        v3LensToBasaltTic(lens, physical_cam_id, lenses.size(), R_imu_body));
+
+    const auto& fit = intrinsics.back();
+    std::cout << "KB4 fit cam" << camera.cam_index << ": samples="
+              << fit.samples
+              << " iterations=" << fit.iterations
+              << " initial_rms_px=" << fit.initial_error.rms_px
+              << " final_rms_px=" << fit.final_error.rms_px
+              << " median_px=" << fit.final_error.median_px
+              << " max_px=" << fit.final_error.max_px
+              << " robust_cost=" << fit.initial_cost << "->" << fit.final_cost
+              << std::endl;
+  }
+
+  CalibrationDiagnostics diagnostics;
+  if (extrinsics.size() >= 2) {
+    diagnostics.relative_rotation_deg =
+        rotationAngleDeg(extrinsics[0].R_i_c.transpose() * extrinsics[1].R_i_c);
+    diagnostics.baseline_m =
+        (extrinsics[1].t_i_c - extrinsics[0].t_i_c).norm();
+
+    std::cout << "X3 export: calibration relative_rotation_deg="
+              << diagnostics.relative_rotation_deg
+              << " baseline_m=" << diagnostics.baseline_m << std::endl;
+
+    if (diagnostics.relative_rotation_deg < 150.0 ||
+        diagnostics.relative_rotation_deg > 210.0) {
+      throw std::runtime_error(
+          "X3 dual-camera V3 extrinsics sanity check failed: relative "
+          "rotation is " +
+          std::to_string(diagnostics.relative_rotation_deg) +
+          " deg, expected a back-to-back rig near 180 deg");
+    }
+
+    if (!std::isfinite(diagnostics.baseline_m) ||
+        diagnostics.baseline_m < 0.005 || diagnostics.baseline_m > 0.10) {
+      throw std::runtime_error(
+          "X3 dual-camera V3 extrinsics sanity check failed: baseline is " +
+          std::to_string(diagnostics.baseline_m) + " m");
+    }
   }
 
   os << std::setprecision(17);
   os << "{\n  \"value0\": {\n";
   os << "    \"T_imu_cam\": [\n";
-  for (size_t i = 0; i < lenses.size(); ++i) {
-    Eigen::Quaterniond q;
-    Eigen::Vector3d t;
-    v3LensToBasaltTic(lenses[i], q, t);
+  for (size_t i = 0; i < extrinsics.size(); ++i) {
+    const Eigen::Quaterniond& q = extrinsics[i].q_i_c;
+    const Eigen::Vector3d& t = extrinsics[i].t_i_c;
     os << "      {\"px\": " << t.x() << ", \"py\": " << t.y()
        << ", \"pz\": " << t.z() << ", \"qx\": " << q.x()
        << ", \"qy\": " << q.y() << ", \"qz\": " << q.z()
        << ", \"qw\": " << q.w() << "}";
-    os << (i + 1 == lenses.size() ? "\n" : ",\n");
+    os << (i + 1 == extrinsics.size() ? "\n" : ",\n");
   }
   os << "    ],\n";
 
   os << "    \"intrinsics\": [\n";
   for (size_t i = 0; i < intrinsics.size(); ++i) {
-    const auto& p = intrinsics[i];
+    const auto& p = intrinsics[i].params;
     os << "      {\"camera_type\": \"kb4\", \"intrinsics\": {"
        << "\"fx\": " << p[0] << ", \"fy\": " << p[1]
        << ", \"cx\": " << p[2] << ", \"cy\": " << p[3]
@@ -676,9 +876,9 @@ void writeCalibrationJson(const fs::path& output_path,
   os << "    ],\n";
 
   os << "    \"resolution\": [\n";
-  for (size_t i = 0; i < lenses.size(); ++i) {
+  for (size_t i = 0; i < cameras.size(); ++i) {
     os << "      [" << target_width << ", " << target_height << "]";
-    os << (i + 1 == lenses.size() ? "\n" : ",\n");
+    os << (i + 1 == cameras.size() ? "\n" : ",\n");
   }
   os << "    ],\n";
 
@@ -699,6 +899,7 @@ void writeCalibrationJson(const fs::path& output_path,
 
   std::cout << "Wrote calibration to " << (output_path / "calibration.json")
             << std::endl;
+  return diagnostics;
 }
 
 void writeV3OffsetFile(const fs::path& output_path, const std::string& v3_offset) {
@@ -883,7 +1084,8 @@ void writeDatasetManifest(const fs::path& output_path, const Options& options,
                           const std::string& camera_type,
                           const std::string& firmware,
                           const std::string& serial_number,
-                          const std::string& v3_flag) {
+                          const std::string& v3_flag,
+                          const CalibrationDiagnostics& calibration_diagnostics) {
   std::ofstream os(output_path / "dataset.json");
   if (!os.is_open()) throw std::runtime_error("Unable to write dataset.json");
 
@@ -898,7 +1100,21 @@ void writeDatasetManifest(const fs::path& output_path, const Options& options,
   os << "  \"v3_offset_file\": \"x3_v3_offset.txt\",\n";
   os << "  \"v3_offset_flag\": \"" << jsonEscape(v3_flag) << "\",\n";
   os << "  \"extrinsics_conversion\": "
-        "\"v3_body_to_camera_inverse_plus_R_imu_body_negZ_posY_posX\",\n";
+        "\"v3_pdf_Ry_pitch_plus_90_Rz_yaw_Rx_roll_dual_cam0_Rz_180_plus_cam1_anchored_R_imu_body\",\n";
+  os << "  \"v3_relative_rotation_deg\": ";
+  if (std::isfinite(calibration_diagnostics.relative_rotation_deg)) {
+    os << calibration_diagnostics.relative_rotation_deg;
+  } else {
+    os << "null";
+  }
+  os << ",\n";
+  os << "  \"v3_baseline_m\": ";
+  if (std::isfinite(calibration_diagnostics.baseline_m)) {
+    os << calibration_diagnostics.baseline_m;
+  } else {
+    os << "null";
+  }
+  os << ",\n";
   os << "  \"resize_ratio\": " << options.resize_ratio << ",\n";
   os << "  \"time_reference\": \"" << options.time_reference << "\",\n";
   os << "  \"cam_time_offset_ns\": " << options.cam_time_offset_ns << ",\n";
@@ -1045,8 +1261,9 @@ int run(const Options& options) {
             << " camera_type=" << parser->GetCameraType()
             << " serial=" << parser->GetSerialNumber() << std::endl;
 
-  writeCalibrationJson(output_path, lenses, target_width, target_height,
-                       imu_rate_hz, options.cam_time_offset_ns, options);
+  const CalibrationDiagnostics calibration_diagnostics = writeCalibrationJson(
+      output_path, cameras, lenses, target_width, target_height, imu_rate_hz,
+      options.cam_time_offset_ns, options);
 
   std::map<int64_t, int64_t> exposure_by_image_t_ns;
   const std::vector<int64_t> image_timestamps = buildImageTimestamps(
@@ -1069,7 +1286,7 @@ int run(const Options& options) {
                        dst_width, dst_height, fps, gyro_items.size(), min_images,
                        metadata_file, parser->GetCameraType(),
                        parser->GetFireWareVersion(), parser->GetSerialNumber(),
-                       v3_flag);
+                       v3_flag, calibration_diagnostics);
   std::cout << "Wrote dataset manifest to " << (output_path / "dataset.json")
             << std::endl;
   return 0;

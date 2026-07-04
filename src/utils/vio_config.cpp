@@ -37,6 +37,7 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 #include <basalt/utils/vio_config.h>
 
 #include <fstream>
+#include <sstream>
 
 #include <cereal/archives/json.hpp>
 #include <cereal/cereal.hpp>
@@ -47,6 +48,7 @@ namespace basalt {
 VioConfig::VioConfig() {
   // optical_flow_type = "patch";
   optical_flow_type = "frame_to_frame";
+  optical_flow_rig_mode = "stereo_overlap";
   optical_flow_detection_grid_size = 50;
   optical_flow_max_recovered_dist2 = 0.09f;
   optical_flow_pattern = 51;
@@ -68,6 +70,9 @@ VioConfig::VioConfig() {
   vio_obs_std_dev = 0.5;
   vio_obs_huber_thresh = 1.0;
   vio_min_triangulation_dist = 0.05;
+  vio_init_imu_avg_window_s = 0.0;
+  vio_no_overlap_reference_cam = 0;
+  vio_no_overlap_secondary_start_frame = 0;
   //  vio_outlier_threshold = 3.0;
   //  vio_filter_iteration = 4;
   vio_max_iterations = 7;
@@ -127,6 +132,35 @@ void VioConfig::load(const std::string& filename) {
     archive(*this);
   }
   is.close();
+
+  std::ifstream config_file(filename);
+  if (config_file.is_open()) {
+    std::stringstream buffer;
+    buffer << config_file.rdbuf();
+    const std::string text = buffer.str();
+    const std::string key = "\"config.optical_flow_rig_mode\"";
+    const size_t key_pos = text.find(key);
+    if (key_pos != std::string::npos) {
+      const size_t colon_pos = text.find(':', key_pos + key.size());
+      const size_t value_begin = text.find('\"', colon_pos);
+      const size_t value_end =
+          value_begin == std::string::npos
+              ? std::string::npos
+              : text.find('\"', value_begin + 1);
+      if (colon_pos != std::string::npos && value_begin != std::string::npos &&
+          value_end != std::string::npos) {
+        optical_flow_rig_mode =
+            text.substr(value_begin + 1, value_end - value_begin - 1);
+      }
+    }
+  }
+
+  if (optical_flow_rig_mode != "stereo_overlap" &&
+      optical_flow_rig_mode != "no_overlap_multicam") {
+    std::cerr << "Unsupported config.optical_flow_rig_mode "
+              << optical_flow_rig_mode << std::endl;
+    std::abort();
+  }
 }
 }  // namespace basalt
 
@@ -183,6 +217,9 @@ void serialize(Archive& ar, basalt::VioConfig& config) {
   ar(CEREAL_NVP(config.vio_obs_std_dev));
   ar(CEREAL_NVP(config.vio_obs_huber_thresh));
   ar(CEREAL_NVP(config.vio_min_triangulation_dist));
+  ar(CEREAL_NVP(config.vio_init_imu_avg_window_s));
+  ar(CEREAL_NVP(config.vio_no_overlap_reference_cam));
+  ar(CEREAL_NVP(config.vio_no_overlap_secondary_start_frame));
 
   ar(CEREAL_NVP(config.vio_enforce_realtime));
 

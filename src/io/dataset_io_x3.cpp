@@ -630,6 +630,9 @@ void X3JpegIO::read(const std::string& path_str) {
   data->image_paths.resize(selected_cams.size());
   data->exposure_s.resize(selected_cams.size());
 
+  std::vector<size_t> per_camera_frame_counts;
+  per_camera_frame_counts.reserve(selected_cams.size());
+
   for (size_t logical_cam = 0; logical_cam < selected_cams.size(); ++logical_cam) {
     const int physical_cam = selected_cams[logical_cam];
     const fs::path cam_dir = dataset_path / ("cam" + std::to_string(physical_cam));
@@ -643,6 +646,7 @@ void X3JpegIO::read(const std::string& path_str) {
                               logical_cam == 0 ? &data->image_timestamps : nullptr,
                               &data->image_paths[logical_cam]);
     data->exposure_s[logical_cam] = parseExposureCsv(cam_dir / "exposure.csv");
+    per_camera_frame_counts.emplace_back(data->image_paths[logical_cam].size());
   }
 
   if (data->image_paths.size() > 1) {
@@ -675,9 +679,47 @@ void X3JpegIO::read(const std::string& path_str) {
   }
 
   std::cout << "X3JpegIO: loaded " << data->image_timestamps.size()
-            << " image timestamps, " << data->cam_dirs.size()
+            << " common image timestamps, " << data->cam_dirs.size()
             << " cameras, " << data->gyro_data.size() << " IMU samples from "
             << dataset_path << std::endl;
+
+  std::cout << "X3JpegIO: selected physical cams [";
+  for (size_t i = 0; i < selected_cams.size(); ++i) {
+    if (i > 0) std::cout << ", ";
+    std::cout << selected_cams[i];
+  }
+  std::cout << "] per_cam_frames=[";
+  for (size_t i = 0; i < per_camera_frame_counts.size(); ++i) {
+    if (i > 0) std::cout << ", ";
+    std::cout << per_camera_frame_counts[i];
+  }
+  std::cout << "]";
+
+  if (!data->image_timestamps.empty()) {
+    std::cout << " image_ns=[" << data->image_timestamps.front() << ", "
+              << data->image_timestamps.back() << "]";
+  }
+  std::cout << " imu_ns=[" << data->gyro_data.front().timestamp_ns << ", "
+            << data->gyro_data.back().timestamp_ns << "]" << std::endl;
+
+  if (!data->image_timestamps.empty()) {
+    const int64_t first_t_ns = data->image_timestamps.front();
+    for (size_t logical_cam = 0; logical_cam < data->cam_dirs.size();
+         ++logical_cam) {
+      const auto image_it = data->image_paths[logical_cam].find(first_t_ns);
+      if (image_it == data->image_paths[logical_cam].end()) continue;
+
+      const fs::path image_path =
+          data->cam_dirs[logical_cam] / "data" / image_it->second;
+      const cv::Mat img = cv::imread(image_path.string(), cv::IMREAD_UNCHANGED);
+      if (!img.empty()) {
+        std::cout << "X3JpegIO: logical cam " << logical_cam
+                  << " physical cam " << data->physical_cam_indices[logical_cam]
+                  << " first image size=" << img.cols << "x" << img.rows
+                  << std::endl;
+      }
+    }
+  }
 }
 
 }  // namespace basalt

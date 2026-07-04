@@ -119,6 +119,7 @@ SqrtKeypointVioEstimator<Scalar_>::SqrtKeypointVioEstimator(
   max_kfs = config.vio_max_kfs;
 
   opt_started = false;
+  measure_frame_counter = 0;
 
   vision_data_queue.set_capacity(10);
   imu_data_queue.set_capacity(300);
@@ -183,19 +184,51 @@ void SqrtKeypointVioEstimator<Scalar_>::initialize(const Eigen::Vector3d& bg_,
       // curr_frame->t_ns += calib.cam_time_offset_ns;
 
       if (!initialized) {
-        while (data->t_ns < curr_frame->t_ns) {
+        std::vector<typename ImuData<Scalar>::Ptr> init_imu_samples;
+        while (data && data->t_ns < curr_frame->t_ns) {
+          init_imu_samples.emplace_back(data);
           data = popFromImuDataQueue();
           if (!data) break;
           data->accel = calib.calib_accel_bias.getCalibrated(data->accel);
           data->gyro = calib.calib_gyro_bias.getCalibrated(data->gyro);
           // std::cout << "Skipping IMU data.." << std::endl;
         }
+        if (!data) break;
 
         Vec3 vel_w_i_init;
         vel_w_i_init.setZero();
 
+        Vec3 accel_init = data->accel;
+        Vec3 gyro_mean = data->gyro;
+        size_t imu_init_count = 1;
+        if (config.vio_init_imu_avg_window_s > 0.0 &&
+            !init_imu_samples.empty()) {
+          const int64_t window_ns = static_cast<int64_t>(
+              config.vio_init_imu_avg_window_s * 1e9);
+          const int64_t min_t_ns = curr_frame->t_ns - window_ns;
+
+          accel_init.setZero();
+          gyro_mean.setZero();
+          imu_init_count = 0;
+          for (const auto& sample : init_imu_samples) {
+            if (sample->t_ns < min_t_ns) continue;
+            accel_init += sample->accel;
+            gyro_mean += sample->gyro;
+            imu_init_count++;
+          }
+
+          if (imu_init_count > 0) {
+            accel_init /= Scalar(imu_init_count);
+            gyro_mean /= Scalar(imu_init_count);
+          } else {
+            accel_init = data->accel;
+            gyro_mean = data->gyro;
+            imu_init_count = 1;
+          }
+        }
+
         T_w_i_init.setQuaternion(Eigen::Quaternion<Scalar>::FromTwoVectors(
-            data->accel, Vec3::UnitZ()));
+            accel_init, Vec3::UnitZ()));
 
         last_state_t_ns = curr_frame->t_ns;
         imu_meas[last_state_t_ns] =
@@ -209,6 +242,9 @@ void SqrtKeypointVioEstimator<Scalar_>::initialize(const Eigen::Vector3d& bg_,
         marg_data.order.items = 1;
 
         std::cout << "Setting up filter: t_ns " << last_state_t_ns << std::endl;
+        std::cout << "IMU init samples " << imu_init_count
+                  << " accel_init " << accel_init.transpose()
+                  << " gyro_mean " << gyro_mean.transpose() << std::endl;
         std::cout << "T_w_i\n" << T_w_i_init.matrix() << std::endl;
         std::cout << "vel_w_i " << vel_w_i_init.transpose() << std::endl;
 
@@ -330,17 +366,49 @@ bool SqrtKeypointVioEstimator<Scalar_>::measure(
     imu_meas[meas->get_start_t_ns()] = *meas;
   }
 
-  // save results
-  prev_opt_flow_res[opt_flow_meas->t_ns] = opt_flow_meas;
+  const bool no_overlap_multicam =
+      config.optical_flow_rig_mode == "no_overlap_multicam";
+  const size_t current_measure_frame = measure_frame_counter++;
+  const int reference_cam =
+      config.vio_no_overlap_reference_cam >= 0 &&
+              config.vio_no_overlap_reference_cam <
+                  static_cast<int>(opt_flow_meas->observations.size())
+          ? config.vio_no_overlap_reference_cam
+          : 0;
+  const bool delay_secondary =
+      no_overlap_multicam &&
+      config.vio_no_overlap_secondary_start_frame > 0 &&
+      current_measure_frame <
+          static_cast<size_t>(config.vio_no_overlap_secondary_start_frame);
 
-  // Make new residual for existing keypoints
-  int connected0 = 0;
+  OpticalFlowResult::Ptr active_opt_flow_meas(
+      new OpticalFlowResult(*opt_flow_meas));
+
+  // Make new residual for existing keypoints.
+  int connected_for_kf = 0;
   std::map<int64_t, int> num_points_connected;
-  std::unordered_set<int> unconnected_obs0;
-  for (size_t i = 0; i < opt_flow_meas->observations.size(); i++) {
-    TimeCamId tcid_target(opt_flow_meas->t_ns, i);
+  std::unordered_set<int> unconnected_obs;
+  std::vector<int> raw_by_cam(opt_flow_meas->observations.size(), 0);
+  std::vector<int> active_by_cam(opt_flow_meas->observations.size(), 0);
+  std::vector<int> connected_by_cam(opt_flow_meas->observations.size(), 0);
+  std::vector<int> unconnected_by_cam(opt_flow_meas->observations.size(), 0);
+  for (size_t i = 0; i < active_opt_flow_meas->observations.size(); i++) {
+    raw_by_cam[i] = static_cast<int>(opt_flow_meas->observations[i].size());
+    const bool cam_active =
+        !delay_secondary || static_cast<int>(i) == reference_cam;
+    if (!cam_active) {
+      active_opt_flow_meas->observations[i].clear();
+      if (i < active_opt_flow_meas->pyramid_levels.size()) {
+        active_opt_flow_meas->pyramid_levels[i].clear();
+      }
+      continue;
+    }
 
-    for (const auto& kv_obs : opt_flow_meas->observations[i]) {
+    TimeCamId tcid_target(active_opt_flow_meas->t_ns, i);
+    active_by_cam[i] =
+        static_cast<int>(active_opt_flow_meas->observations[i].size());
+
+    for (const auto& kv_obs : active_opt_flow_meas->observations[i]) {
       int kpt_id = kv_obs.first;
 
       if (lmdb.landmarkExists(kpt_id)) {
@@ -358,37 +426,98 @@ bool SqrtKeypointVioEstimator<Scalar_>::measure(
         }
         num_points_connected[tcid_host.frame_id]++;
 
-        if (i == 0) connected0++;
+        connected_by_cam[i]++;
+        if (no_overlap_multicam || i == 0) connected_for_kf++;
       } else {
-        if (i == 0) {
-          unconnected_obs0.emplace(kpt_id);
+        unconnected_by_cam[i]++;
+        if (no_overlap_multicam || i == 0) {
+          unconnected_obs.emplace(kpt_id);
         }
       }
     }
   }
 
-  if (Scalar(connected0) / (connected0 + unconnected_obs0.size()) <
+  int raw_total = 0;
+  int active_total = 0;
+  int connected_total = 0;
+  int unconnected_total = 0;
+  for (size_t i = 0; i < raw_by_cam.size(); i++) {
+    raw_total += raw_by_cam[i];
+    active_total += active_by_cam[i];
+    connected_total += connected_by_cam[i];
+    unconnected_total += unconnected_by_cam[i];
+
+    stats_sums_.add(fmt::format("raw_keypoints_cam{}", i), raw_by_cam[i])
+        .format("count");
+    stats_sums_.add(fmt::format("active_keypoints_cam{}", i),
+                    active_by_cam[i])
+        .format("count");
+    stats_sums_.add(fmt::format("connected_keypoints_cam{}", i),
+                    connected_by_cam[i])
+        .format("count");
+    stats_sums_.add(fmt::format("unconnected_keypoints_cam{}", i),
+                    unconnected_by_cam[i])
+        .format("count");
+  }
+  stats_sums_.add("raw_keypoints", raw_total).format("count");
+  stats_sums_.add("active_keypoints", active_total).format("count");
+  stats_sums_.add("connected_keypoints", connected_total).format("count");
+  stats_sums_.add("unconnected_keypoints", unconnected_total).format("count");
+  stats_sums_.add("connected_keypoints_for_kf", connected_for_kf)
+      .format("count");
+  stats_sums_.add("unconnected_keypoints_for_kf",
+                  static_cast<double>(unconnected_obs.size()))
+      .format("count");
+
+
+  // Save only active observations so future triangulation and marginalization
+  // use the same camera set that entered this VIO frame.
+  prev_opt_flow_res[active_opt_flow_meas->t_ns] = active_opt_flow_meas;
+
+  const size_t num_tracks_for_kf = connected_for_kf + unconnected_obs.size();
+  if (num_tracks_for_kf > 0 &&
+      Scalar(connected_for_kf) / Scalar(num_tracks_for_kf) <
           Scalar(config.vio_new_kf_keypoints_thresh) &&
       frames_after_kf > config.vio_min_frames_after_kf)
     take_kf = true;
 
   if (config.vio_debug) {
-    std::cout << "connected0 " << connected0 << " unconnected0 "
-              << unconnected_obs0.size() << std::endl;
+    std::cout << "connected_for_kf " << connected_for_kf
+              << " unconnected_for_kf " << unconnected_obs.size();
+    for (size_t i = 0; i < connected_by_cam.size(); i++) {
+      std::cout << " cam" << i << " raw " << raw_by_cam[i]
+                << " active " << active_by_cam[i]
+                << " connected " << connected_by_cam[i]
+                << " unconnected " << unconnected_by_cam[i];
+    }
+    std::cout << std::endl;
   }
 
   if (take_kf) {
-    // Triangulate new points from one of the observations (with sufficient
-    // baseline) and make keyframe for camera 0
+    // Triangulate new points from their owning camera track, not from a fixed
+    // cam0 host. This keeps no-overlap multi-camera tracks LocalMap-ready.
     take_kf = false;
     frames_after_kf = 0;
     kf_ids.emplace(last_state_t_ns);
 
-    TimeCamId tcidl(opt_flow_meas->t_ns, 0);
-
     int num_points_added = 0;
-    for (int lm_id : unconnected_obs0) {
-      // Find all observations
+    for (int lm_id : unconnected_obs) {
+      TimeCamId tcidl(opt_flow_meas->t_ns, 0);
+      Vec2 p0;
+      bool found_host = false;
+      for (size_t cam_id = 0; cam_id < active_opt_flow_meas->observations.size();
+           cam_id++) {
+        auto it = active_opt_flow_meas->observations[cam_id].find(lm_id);
+        if (it != active_opt_flow_meas->observations[cam_id].end()) {
+          tcidl = TimeCamId(opt_flow_meas->t_ns, cam_id);
+          p0 = it->second.translation().template cast<Scalar>();
+          found_host = true;
+          break;
+        }
+      }
+      if (!found_host) continue;
+
+      // Find all observations.
       std::map<TimeCamId, KeypointObservation<Scalar>> kp_obs;
 
       for (const auto& kv : prev_opt_flow_res) {
@@ -407,7 +536,7 @@ bool SqrtKeypointVioEstimator<Scalar_>::measure(
         }
       }
 
-      // triangulate
+      // Triangulate.
       bool valid_kp = false;
       const Scalar min_triang_distance2 =
           Scalar(config.vio_min_triangulation_dist *
@@ -415,11 +544,8 @@ bool SqrtKeypointVioEstimator<Scalar_>::measure(
       for (const auto& kv_obs : kp_obs) {
         if (valid_kp) break;
         TimeCamId tcido = kv_obs.first;
+        if (tcido == tcidl) continue;
 
-        const Vec2 p0 = opt_flow_meas->observations.at(0)
-                            .at(lm_id)
-                            .translation()
-                            .cast<Scalar>();
         const Vec2 p1 = prev_opt_flow_res[tcido.frame_id]
                             ->observations[tcido.cam_id]
                             .at(lm_id)
@@ -427,14 +553,14 @@ bool SqrtKeypointVioEstimator<Scalar_>::measure(
                             .template cast<Scalar>();
 
         Vec4 p0_3d, p1_3d;
-        bool valid1 = calib.intrinsics[0].unproject(p0, p0_3d);
+        bool valid1 = calib.intrinsics[tcidl.cam_id].unproject(p0, p0_3d);
         bool valid2 = calib.intrinsics[tcido.cam_id].unproject(p1, p1_3d);
         if (!valid1 || !valid2) continue;
 
         SE3 T_i0_i1 = getPoseStateWithLin(tcidl.frame_id).getPose().inverse() *
                       getPoseStateWithLin(tcido.frame_id).getPose();
-        SE3 T_0_1 =
-            calib.T_i_c[0].inverse() * T_i0_i1 * calib.T_i_c[tcido.cam_id];
+        SE3 T_0_1 = calib.T_i_c[tcidl.cam_id].inverse() * T_i0_i1 *
+                    calib.T_i_c[tcido.cam_id];
 
         if (T_0_1.translation().squaredNorm() < min_triang_distance2) continue;
 
@@ -462,7 +588,7 @@ bool SqrtKeypointVioEstimator<Scalar_>::measure(
       }
     }
 
-    num_points_kf[opt_flow_meas->t_ns] = num_points_added;
+    num_points_kf[active_opt_flow_meas->t_ns] = num_points_added;
   } else {
     frames_after_kf++;
   }
@@ -471,14 +597,42 @@ bool SqrtKeypointVioEstimator<Scalar_>::measure(
   if (config.vio_marg_lost_landmarks) {
     for (const auto& kv : lmdb.getLandmarks()) {
       bool connected = false;
-      for (size_t i = 0; i < opt_flow_meas->observations.size(); i++) {
-        if (opt_flow_meas->observations[i].count(kv.first) > 0)
+      for (size_t i = 0; i < active_opt_flow_meas->observations.size(); i++) {
+        if (active_opt_flow_meas->observations[i].count(kv.first) > 0)
           connected = true;
       }
       if (!connected) {
         lost_landmaks.emplace(kv.first);
       }
     }
+  }
+
+  std::vector<int> landmarks_by_host_cam(
+      active_opt_flow_meas->observations.size(), 0);
+  for (const auto& kv : lmdb.getLandmarks()) {
+    const size_t cam_id = kv.second.host_kf_id.cam_id;
+    if (cam_id < landmarks_by_host_cam.size()) landmarks_by_host_cam[cam_id]++;
+  }
+
+  std::vector<int> observations_by_target_cam(
+      active_opt_flow_meas->observations.size(), 0);
+  for (const auto& kv_host : lmdb.getObservations()) {
+    for (const auto& kv_target : kv_host.second) {
+      const size_t cam_id = kv_target.first.cam_id;
+      if (cam_id < observations_by_target_cam.size()) {
+        observations_by_target_cam[cam_id] +=
+            static_cast<int>(kv_target.second.size());
+      }
+    }
+  }
+
+  for (size_t i = 0; i < landmarks_by_host_cam.size(); i++) {
+    stats_sums_.add(fmt::format("landmarks_host_cam{}", i),
+                    landmarks_by_host_cam[i])
+        .format("count");
+    stats_sums_.add(fmt::format("observations_target_cam{}", i),
+                    observations_by_target_cam[i])
+        .format("count");
   }
 
   optimize_and_marg(num_points_connected, lost_landmaks);
@@ -508,7 +662,7 @@ bool SqrtKeypointVioEstimator<Scalar_>::measure(
 
     get_current_points(data->points, data->point_ids);
 
-    data->projections.resize(opt_flow_meas->observations.size());
+    data->projections.resize(active_opt_flow_meas->observations.size());
     computeProjections(data->projections, last_state_t_ns);
 
     data->opt_flow_res = prev_opt_flow_res[last_state_t_ns];

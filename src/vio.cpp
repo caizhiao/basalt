@@ -35,6 +35,7 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <condition_variable>
 #include <iostream>
 #include <thread>
@@ -181,6 +182,26 @@ double estimateImuUpdateRateHz(const basalt::VioDatasetPtr& dataset) {
   const size_t mid = dt_ns.size() / 2;
   std::nth_element(dt_ns.begin(), dt_ns.begin() + mid, dt_ns.end());
   return 1e9 / static_cast<double>(dt_ns[mid]);
+}
+
+void logX3CalibrationSanity() {
+  std::cout << "X3IO: calibration cameras=" << calib.intrinsics.size();
+  for (size_t i = 0; i < calib.resolution.size(); ++i) {
+    std::cout << " cam" << i << "_resolution=" << calib.resolution[i].x()
+              << "x" << calib.resolution[i].y();
+  }
+  std::cout << std::endl;
+
+  if (calib.T_i_c.size() >= 2) {
+    const Sophus::SE3d T_c0_c1 = calib.T_i_c[0].inverse() * calib.T_i_c[1];
+    const double baseline_m = T_c0_c1.translation().norm();
+    const double rotation_deg =
+        T_c0_c1.so3().log().norm() * 180.0 / std::acos(-1.0);
+    std::cout << "X3IO: calibration cam0_to_cam1 baseline=" << baseline_m
+              << " m relative_rotation=" << rotation_deg << " deg"
+              << " translation_cam0=" << T_c0_c1.translation().transpose()
+              << std::endl;
+  }
 }
 
 // Feed functions
@@ -346,6 +367,8 @@ int main(int argc, char** argv) {
     vio_dataset = dataset_io->get_data();
 
     if (dataset_type == "x3" || dataset_type == "x3_jpeg") {
+      logX3CalibrationSanity();
+
       const double imu_rate_hz = estimateImuUpdateRateHz(vio_dataset);
       if (imu_rate_hz > 0.0) {
         std::cout << "X3IO: overriding calibration imu_update_rate "
@@ -802,7 +825,7 @@ void draw_image_overlay(pangolin::View& v, size_t cam_id) {
 
       glColor3f(1.0, 0.0, 0.0);
       pangolin::default_font()
-          .Text("Tracked %d points", points.size())
+          .Text("Projected %d VIO landmarks", points.size())
           .Draw(5, 20);
     }
   }
@@ -836,7 +859,7 @@ void draw_image_overlay(pangolin::View& v, size_t cam_id) {
       }
 
       pangolin::default_font()
-          .Text("%d opt_flow patches", kp_map.size())
+          .Text("%d raw opt_flow patches", kp_map.size())
           .Draw(5, 20);
     }
   }

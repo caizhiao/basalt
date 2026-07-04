@@ -46,6 +46,7 @@ struct VioConfig {
   void save(const std::string& filename);
 
   std::string optical_flow_type;
+  std::string optical_flow_rig_mode;
   int optical_flow_detection_grid_size;
   float optical_flow_max_recovered_dist2;
   int optical_flow_pattern;
@@ -71,6 +72,9 @@ struct VioConfig {
   double vio_obs_std_dev;
   double vio_obs_huber_thresh;
   double vio_min_triangulation_dist;
+  double vio_init_imu_avg_window_s;
+  int vio_no_overlap_reference_cam;
+  int vio_no_overlap_secondary_start_frame;
 
   bool vio_enforce_realtime;
 

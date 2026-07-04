@@ -80,7 +80,7 @@ class FrameToFrameOpticalFlow : public OpticalFlowBase {
 
     patch_coord = PatchT::pattern2.template cast<float>();
 
-    if (calib.intrinsics.size() > 1) {
+    if (!noOverlapMulticam() && calib.intrinsics.size() > 1) {
       Eigen::Matrix4d Ed;
       Sophus::SE3d T_i_j = calib.T_i_c[0].inverse() * calib.T_i_c[1];
       computeEssential(T_i_j, Ed);
@@ -106,6 +106,10 @@ class FrameToFrameOpticalFlow : public OpticalFlowBase {
 
       processFrame(input_ptr->t_ns, input_ptr);
     }
+  }
+
+  bool noOverlapMulticam() const {
+    return config.optical_flow_rig_mode == "no_overlap_multicam";
   }
 
   void processFrame(int64_t curr_t_ns, OpticalFlowInput::Ptr& new_img_vec) {
@@ -309,6 +313,30 @@ class FrameToFrameOpticalFlow : public OpticalFlowBase {
   }
 
   void addPoints() {
+    if (noOverlapMulticam()) {
+      for (size_t cam_id = 0; cam_id < calib.intrinsics.size(); cam_id++) {
+        Eigen::aligned_vector<Eigen::Vector2d> pts;
+
+        for (const auto& kv : transforms->observations.at(cam_id)) {
+          pts.emplace_back(kv.second.translation().cast<double>());
+        }
+
+        KeypointsData kd;
+        detectKeypoints(pyramid->at(cam_id).lvl(0), kd,
+                        config.optical_flow_detection_grid_size, 1, pts);
+
+        for (size_t i = 0; i < kd.corners.size(); i++) {
+          Eigen::AffineCompact2f transform;
+          transform.setIdentity();
+          transform.translation() = kd.corners[i].cast<Scalar>();
+
+          transforms->observations.at(cam_id)[last_keypoint_id] = transform;
+          last_keypoint_id++;
+        }
+      }
+      return;
+    }
+
     Eigen::aligned_vector<Eigen::Vector2d> pts0;
 
     for (const auto& kv : transforms->observations.at(0)) {
@@ -344,7 +372,7 @@ class FrameToFrameOpticalFlow : public OpticalFlowBase {
   }
 
   void filterPoints() {
-    if (calib.intrinsics.size() < 2) return;
+    if (noOverlapMulticam() || calib.intrinsics.size() < 2) return;
 
     std::set<KeypointId> lm_to_remove;
 
