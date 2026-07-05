@@ -39,24 +39,29 @@ curl -LsSf https://gitlab.com/VladyslavUsenko/basalt/-/raw/master/scripts/instal
 ```
 The installer places binaries in `~/.local/bin`, libraries in `~/.local/lib`, and data files in `~/.local/etc/basalt`.
 
-### Source installation (CMake presets + vcpkg)
-Clone the source code with the `thirdparty/vcpkg` submodule, then build with CMake presets. Install CMake (>= 3.24), Ninja, and a C++ compiler first.
+### Source installation (X3-first presets)
+The default presets are system-first and build the trimmed X3 workflow: `basalt_x3_export`, `basalt_vio`, and the X3 offset/remap tests. The project Dockerfile installs these dependencies into the system prefix and builds a minimal OpenCV 4.12.0 from source for the X3 workflow. For a manual system-first environment, install CMake (>= 3.24), Ninja, a C++ compiler, and compatible system development packages for OpenCV, TBB, Pangolin, Eigen, fmt, CLI11, magic-enum, nlohmann-json, opengv, GTest, basalt-headers, and InstaMetadataSDK.
 ```
 git clone --recursive https://gitlab.com/VladyslavUsenko/basalt.git
 cd basalt
-# If you cloned without --recursive, fetch the vcpkg submodule:
-# git submodule update --init thirdparty/vcpkg
-
-# Bootstrap vcpkg once if needed:
-# ./thirdparty/vcpkg/bootstrap-vcpkg.sh -disableMetrics
 
 cmake --preset relwithdebinfo
 cmake --build --preset relwithdebinfo -j8
 ctest --preset relwithdebinfo
 ```
 
-By default presets use:
-`thirdparty/vcpkg/scripts/buildsystems/vcpkg.cmake`
+If system packages are not available in the current container, use the vcpkg fallback preset. The fallback keeps the same X3-only target set but lets vcpkg provide dependencies.
+```
+# If you cloned without --recursive, fetch the vcpkg submodule:
+# git submodule update --init thirdparty/vcpkg
+# ./thirdparty/vcpkg/bootstrap-vcpkg.sh -disableMetrics
+
+cmake --preset vcpkg-x3-relwithdebinfo
+cmake --build --preset vcpkg-x3-relwithdebinfo -j8
+ctest --preset vcpkg-x3-relwithdebinfo
+```
+
+Full upstream-style tools, datasets, tests, RealSense support, and double template instantiations are disabled by default. For compatibility work, configure `vcpkg-full-relwithdebinfo` or turn off `BASALT_X3_ONLY` explicitly.
 
 On macOS, build the release preset and then package the release artifact:
 ```

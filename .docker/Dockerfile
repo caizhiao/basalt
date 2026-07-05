@@ -121,6 +121,264 @@ RUN curl -fsSL https://deb.nodesource.com/setup_22.x | bash - \
     && npm install -g @openai/codex \
     && rm -rf /var/lib/apt/lists/*
 
+ARG OPENCV_VERSION=4.12.0
+ARG EIGEN_VERSION=5.0.1
+ARG SOPHUS_VERSION=1.24.6
+ARG MAGIC_ENUM_VERSION=0.9.7
+ARG OPENGV_COMMIT=91f4b19c73450833a40e463ad3648aae80b3a7f3
+ARG BASALT_HEADERS_COMMIT=aa441ba3e51050c47ba1902537792a2e4db7e43d
+ARG PALSIGSLOT_VERSION=1.2.3
+ARG PANGOLIN_VERSION=0.9.4
+
+RUN set -euxo pipefail \
+    && apt-get update \
+    && apt-get install -y --no-install-recommends \
+      libglew-dev \
+      libepoxy-dev \
+      libglfw3-dev \
+      libjpeg-dev \
+      libpng-dev \
+      libwebp-dev \
+      zlib1g-dev \
+      libavcodec-dev \
+      libavformat-dev \
+      libavutil-dev \
+      libswscale-dev \
+      libswresample-dev \
+      libtbb-dev \
+      libeigen3-dev \
+      libfmt-dev \
+      libcli11-dev \
+      nlohmann-json3-dev \
+      libgtest-dev \
+      libcereal-dev \
+      rapidjson-dev \
+      libxkbcommon-dev \
+    && perl -0pi -e 's#    GenericStringRef& operator=\(const GenericStringRef& rhs\) \{ s = rhs\.s; length = rhs\.length; \}#    GenericStringRef& operator=(const GenericStringRef&) = delete;#g' /usr/include/rapidjson/document.h \
+    && apt-get clean \
+    && rm -rf /var/lib/apt/lists/*
+
+RUN set -euxo pipefail \
+    && src="$(mktemp -d)" \
+    && build="$(mktemp -d)" \
+    && git init "${src}" \
+    && git -C "${src}" remote add origin https://github.com/opencv/opencv.git \
+    && git -C "${src}" fetch --depth=1 origin "${OPENCV_VERSION}" \
+    && git -C "${src}" checkout --detach FETCH_HEAD \
+    && cmake -S "${src}" -B "${build}" -G Ninja \
+      -DCMAKE_BUILD_TYPE=Release \
+      -DCMAKE_INSTALL_PREFIX=/usr/local \
+      -DCMAKE_POLICY_VERSION_MINIMUM=3.5 \
+      -DBUILD_LIST=core,imgproc,imgcodecs,videoio,calib3d,features2d,flann \
+      -DBUILD_SHARED_LIBS=ON \
+      -DBUILD_TESTS=OFF \
+      -DBUILD_PERF_TESTS=OFF \
+      -DBUILD_EXAMPLES=OFF \
+      -DBUILD_DOCS=OFF \
+      -DBUILD_opencv_apps=OFF \
+      -DBUILD_JAVA=OFF \
+      -DBUILD_opencv_python2=OFF \
+      -DBUILD_opencv_python3=OFF \
+      -DBUILD_opencv_dnn=OFF \
+      -DBUILD_opencv_gapi=OFF \
+      -DBUILD_opencv_highgui=OFF \
+      -DBUILD_opencv_world=OFF \
+      -DWITH_FFMPEG=ON \
+      -DWITH_JPEG=ON \
+      -DWITH_PNG=ON \
+      -DWITH_WEBP=ON \
+      -DWITH_TBB=OFF \
+      -DWITH_GTK=OFF \
+      -DWITH_QT=OFF \
+      -DWITH_OPENGL=OFF \
+      -DWITH_IPP=OFF \
+      -DWITH_OPENCL=OFF \
+      -DWITH_1394=OFF \
+      -DWITH_EIGEN=OFF \
+      -DWITH_PROTOBUF=OFF \
+      -DWITH_FLATBUFFERS=OFF \
+      -DOPENCV_ENABLE_NONFREE=OFF \
+      -DOPENCV_ENABLE_THREAD_SUPPORT=ON \
+      -DOPENCV_GENERATE_PKGCONFIG=ON \
+    && cmake --build "${build}" -j"$(nproc)" \
+    && cmake --install "${build}" \
+    && rm -rf "${src}" "${build}"
+
+RUN set -euxo pipefail \
+    && src="$(mktemp -d)" \
+    && build="$(mktemp -d)" \
+    && git init "${src}" \
+    && git -C "${src}" remote add origin https://gitlab.com/libeigen/eigen.git \
+    && git -C "${src}" fetch --depth=1 origin "${EIGEN_VERSION}" \
+    && git -C "${src}" checkout --detach FETCH_HEAD \
+    && cmake -S "${src}" -B "${build}" -G Ninja \
+      -DCMAKE_BUILD_TYPE=Release \
+      -DCMAKE_INSTALL_PREFIX=/usr/local \
+      -DBUILD_TESTING=OFF \
+      -DEIGEN_BUILD_BLAS=OFF \
+      -DEIGEN_BUILD_BTL=OFF \
+      -DEIGEN_BUILD_CMAKE_PACKAGE=ON \
+      -DEIGEN_BUILD_DEMOS=OFF \
+      -DEIGEN_BUILD_DOC=OFF \
+      -DEIGEN_BUILD_LAPACK=OFF \
+      -DEIGEN_BUILD_PKGCONFIG=ON \
+      -DEIGEN_BUILD_SPBENCH=OFF \
+    && cmake --build "${build}" -j"$(nproc)" \
+    && cmake --install "${build}" \
+    && rm -rf "${src}" "${build}"
+
+RUN set -euxo pipefail \
+    && src="$(mktemp -d)" \
+    && build="$(mktemp -d)" \
+    && git init "${src}" \
+    && git -C "${src}" remote add origin https://github.com/strasdat/Sophus.git \
+    && git -C "${src}" fetch --depth=1 origin "${SOPHUS_VERSION}" \
+    && git -C "${src}" checkout --detach FETCH_HEAD \
+    && perl -0pi -e 's/find_package\(Eigen3 3\.4\.0 REQUIRED\)/find_package(Eigen3 REQUIRED)/g' "${src}/CMakeLists.txt" \
+    && cmake -S "${src}" -B "${build}" -G Ninja \
+      -DCMAKE_BUILD_TYPE=Release \
+      -DCMAKE_INSTALL_PREFIX=/usr/local \
+      -DBUILD_SOPHUS_TESTS=OFF \
+    && cmake --build "${build}" -j"$(nproc)" \
+    && cmake --install "${build}" \
+    && rm -rf "${src}" "${build}"
+
+RUN set -euxo pipefail \
+    && src="$(mktemp -d)" \
+    && build="$(mktemp -d)" \
+    && git init "${src}" \
+    && git -C "${src}" remote add origin https://github.com/Neargye/magic_enum.git \
+    && git -C "${src}" fetch --depth=1 origin "v${MAGIC_ENUM_VERSION}" \
+    && git -C "${src}" checkout --detach FETCH_HEAD \
+    && cmake -S "${src}" -B "${build}" -G Ninja \
+      -DCMAKE_BUILD_TYPE=Release \
+      -DCMAKE_INSTALL_PREFIX=/usr/local \
+      -DMAGIC_ENUM_OPT_BUILD_EXAMPLES=OFF \
+      -DMAGIC_ENUM_OPT_BUILD_TESTS=OFF \
+      -DMAGIC_ENUM_OPT_INSTALL=ON \
+    && cmake --build "${build}" -j"$(nproc)" \
+    && cmake --install "${build}" \
+    && rm -rf "${src}" "${build}"
+
+RUN set -euxo pipefail \
+    && src="$(mktemp -d)" \
+    && build="$(mktemp -d)" \
+    && git init "${src}" \
+    && git -C "${src}" remote add origin https://github.com/laurentkneip/opengv.git \
+    && git -C "${src}" fetch --depth=1 origin "${OPENGV_COMMIT}" \
+    && git -C "${src}" checkout --detach FETCH_HEAD \
+    && perl -0pi -e 's/CXX_STANDARD 11/CXX_STANDARD 17/g; s/set\(CMAKE_BUILD_TYPE Release\)/if(NOT CMAKE_BUILD_TYPE)\n  set(CMAKE_BUILD_TYPE Release)\nendif()/g; s/ENDIF\(\)\n\nset\(CMAKE_MODULE_PATH/ENDIF()\n\nadd_compile_options(-include cassert)\n\nset(CMAKE_MODULE_PATH/g' "${src}/CMakeLists.txt" \
+    && perl -0pi -e 's/ << samplingPoint\.transpose\(\)//g' "${src}/src/relative_pose/modules/main.cpp" \
+    && printf '%s\n' \
+      'find_package(Eigen3 CONFIG REQUIRED)' \
+      'set(EIGEN_FOUND TRUE)' \
+      'if(NOT EIGEN3_INCLUDE_DIR)' \
+      '  get_target_property(_eigen3_inc Eigen3::Eigen INTERFACE_INCLUDE_DIRECTORIES)' \
+      '  if(_eigen3_inc)' \
+      '    list(GET _eigen3_inc 0 EIGEN3_INCLUDE_DIR)' \
+      '  endif()' \
+      'endif()' \
+      'set(EIGEN_INCLUDE_DIR "${EIGEN3_INCLUDE_DIR}")' \
+      'set(EIGEN_INCLUDE_DIRS "${EIGEN3_INCLUDE_DIR}")' \
+      'set(EIGEN_VERSION "5.0.1")' \
+      > "${src}/modules/FindEigen.cmake" \
+    && cmake -S "${src}" -B "${build}" -G Ninja \
+      -DCMAKE_BUILD_TYPE=Release \
+      -DCMAKE_INSTALL_PREFIX=/usr/local \
+      -DBUILD_TESTS=OFF \
+      -DBUILD_PYTHON=OFF \
+      -DCMAKE_DEBUG_POSTFIX= \
+      -DCMAKE_POLICY_VERSION_MINIMUM=3.5 \
+      -DCMAKE_CXX_STANDARD=17 \
+      -DCMAKE_CXX_STANDARD_REQUIRED=ON \
+    && cmake --build "${build}" -j"$(nproc)" \
+    && cmake --install "${build}" \
+    && rm -rf "${src}" "${build}"
+
+RUN set -euxo pipefail \
+    && src="$(mktemp -d)" \
+    && build="$(mktemp -d)" \
+    && git init "${src}" \
+    && git -C "${src}" remote add origin https://gitlab.com/VladyslavUsenko/basalt-headers.git \
+    && git -C "${src}" fetch --depth=1 origin "${BASALT_HEADERS_COMMIT}" \
+    && git -C "${src}" checkout --detach FETCH_HEAD \
+    && cmake -S "${src}" -B "${build}" -G Ninja \
+      -DCMAKE_BUILD_TYPE=Release \
+      -DCMAKE_INSTALL_PREFIX=/usr/local \
+      -DBUILD_TESTING=OFF \
+    && cmake --build "${build}" -j"$(nproc)" \
+    && cmake --install "${build}" \
+    && for targets in \
+      /usr/local/lib/cmake/basalt-headers/basalt-headers-targets.cmake \
+      /usr/local/share/basalt-headers/basalt-headers-targets.cmake; do \
+        if [ -f "${targets}" ]; then \
+          perl -0pi -e 's#\$\{_IMPORT_PREFIX\}/include;\$\{_IMPORT_PREFIX\}/include#/usr/local/include#g; s#\$\{_IMPORT_PREFIX\}/include#/usr/local/include#g; s#INTERFACE_INCLUDE_DIRECTORIES "/include"#INTERFACE_INCLUDE_DIRECTORIES "/usr/local/include"#g; s#;/include(?=")##g; s#"/include;#"/usr/local/include;#g' "${targets}"; \
+        fi; \
+      done \
+    && rm -rf "${src}" "${build}"
+
+RUN set -euxo pipefail \
+    && src="$(mktemp -d)" \
+    && build="$(mktemp -d)" \
+    && git init "${src}" \
+    && git -C "${src}" remote add origin https://github.com/palacaze/sigslot.git \
+    && git -C "${src}" fetch --depth=1 origin "v${PALSIGSLOT_VERSION}" \
+    && git -C "${src}" checkout --detach FETCH_HEAD \
+    && cmake -S "${src}" -B "${build}" -G Ninja \
+      -DCMAKE_BUILD_TYPE=Release \
+      -DCMAKE_INSTALL_PREFIX=/usr/local \
+      -DSIGSLOT_COMPILE_EXAMPLES=OFF \
+      -DSIGSLOT_COMPILE_TESTS=OFF \
+    && cmake --build "${build}" -j"$(nproc)" \
+    && cmake --install "${build}" \
+    && rm -rf "${src}" "${build}"
+
+RUN set -euxo pipefail \
+    && src="$(mktemp -d)" \
+    && build="$(mktemp -d)" \
+    && git init "${src}" \
+    && git -C "${src}" remote add origin https://github.com/stevenlovegrove/Pangolin.git \
+    && git -C "${src}" fetch --depth=1 origin "v${PANGOLIN_VERSION}" \
+    && git -C "${src}" checkout --detach FETCH_HEAD \
+    && perl -0pi -e 's/add_compile_options\(-Wno-null-pointer-subtraction\)/add_compile_options(-Wno-null-pointer-subtraction)\n    add_compile_options(-Wno-error=missing-braces)/g' "${src}/CMakeLists.txt" \
+    && cmake -S "${src}" -B "${build}" -G Ninja \
+      -DCMAKE_BUILD_TYPE=Release \
+      -DCMAKE_INSTALL_PREFIX=/usr/local \
+      -DBUILD_SHARED_LIBS=ON \
+      -DBUILD_TESTS=OFF \
+      -DBUILD_TOOLS=OFF \
+      -DBUILD_EXAMPLES=OFF \
+      -DBUILD_PANGOLIN_PYTHON=OFF \
+      -DBUILD_PANGOLIN_FFMPEG=OFF \
+      -DBUILD_PANGOLIN_LIBREALSENSE=OFF \
+      -DBUILD_PANGOLIN_LIBREALSENSE2=OFF \
+      -DBUILD_PANGOLIN_REALSENSE=OFF \
+      -DBUILD_PANGOLIN_REALSENSE2=OFF \
+      -DBUILD_PANGOLIN_OPENNI=OFF \
+      -DBUILD_PANGOLIN_OPENNI2=OFF \
+      -DBUILD_PANGOLIN_PLEORA=OFF \
+      -DBUILD_PANGOLIN_TELICAM=OFF \
+      -DBUILD_PANGOLIN_DEPTHSENSE=OFF \
+      -DBUILD_PANGOLIN_UVC_MEDIAFOUNDATION=OFF \
+      -DBUILD_PANGOLIN_V4L=OFF \
+      -DBUILD_PANGOLIN_LIBDC1394=OFF \
+      -DBUILD_PANGOLIN_LIBRAW=OFF \
+      -DBUILD_PANGOLIN_LIBOPENEXR=OFF \
+      -DBUILD_PANGOLIN_LIBPNG=ON \
+      -DBUILD_PANGOLIN_LIBJPEG=ON \
+    && cmake --build "${build}" -j"$(nproc)" \
+    && cmake --install "${build}" \
+    && rm -rf "${src}" "${build}"
+
+RUN set -euxo pipefail \
+    && find /usr/local/lib/cmake /usr/local/share -type f \( \
+      -name '*Targets.cmake' -o \
+      -name '*targets.cmake' -o \
+      -name '*Config.cmake' -o \
+      -name '*config.cmake' \
+    \) -exec perl -0pi -e 's#\$\{_IMPORT_PREFIX\}/include#/usr/local/include#g; s#/usr/local/include;/usr/local/include(?=[;"\n])#/usr/local/include#g; s#INTERFACE_INCLUDE_DIRECTORIES "/include"#INTERFACE_INCLUDE_DIRECTORIES "/usr/local/include"#g; s#"/include;#"/usr/local/include;#g; s#;/include(?=[;"\n])##g' {} + \
+    && ldconfig
+
 USER ${USERNAME}
 
 ENV HOME=/home/${USERNAME}

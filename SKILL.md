@@ -8,10 +8,10 @@
 
 ## 当前工程中的 X3 入口
 
-- 原始 `.insv` 在线读取：`--dataset-type x3`
-- 已解码 JPEG 数据集读取：`--dataset-type x3_jpeg`
-- `.insv` 到 JPEG 数据集导出工具：`./relwithdebinfo/basalt_x3_export`
-- VIO 主程序：`./relwithdebinfo/basalt_vio`
+- 原始 `.insv` 在线读取：全功能构建中的 `--dataset-type x3`，默认 X3-only 构建已禁用。
+- 已解码 JPEG 数据集读取：`--dataset-type x3_jpeg`，默认 X3-only 构建保留。
+- `.insv` 到 JPEG 数据集导出工具：system-first 构建下的 `./system-relwithdebinfo/basalt_x3_export`。
+- VIO 主程序：system-first 构建下的 `./system-relwithdebinfo/basalt_vio`。
 - X3 JPEG 数据集会包含：
   - `cam0/data/*.jpg`, `cam0/data.csv`, `cam0/exposure.csv`
   - `cam1/data/*.jpg`, `cam1/data.csv`, `cam1/exposure.csv`
@@ -25,7 +25,7 @@
 
 ### 1. `.insv` 原始文件
 
-使用 `--dataset-type x3`。VIO 运行时直接从 `.insv` 读取视频帧和 metadata/IMU。
+使用 `--dataset-type x3`。VIO 运行时直接从 `.insv` 读取视频帧和 metadata/IMU。默认 X3-only 构建不再编译这个路径；只有关闭 `BASALT_X3_ONLY` 的全功能构建保留它。
 
 特点：
 
@@ -73,7 +73,7 @@
 当前主导出命令：
 
 ```bash
-./relwithdebinfo/basalt_x3_export \
+./system-relwithdebinfo/basalt_x3_export \
   --dataset-path /media/nio/HDD/Project/insta/data/raw/VID_20260704_16 \
   --output-path /media/nio/HDD/Project/insta/data/jpeg/VID_20260704_16_resize0_25 \
   --x3-cam-index all \
@@ -85,7 +85,7 @@
 当前主双目 VIO 命令：
 
 ```bash
-./relwithdebinfo/basalt_vio \
+./system-relwithdebinfo/basalt_vio \
   --show-gui true \
   --dataset-path /media/nio/HDD/Project/insta/data/jpeg/VID_20260704_16_resize0_25/ \
   --dataset-type x3_jpeg \
@@ -120,7 +120,7 @@
 示例命令骨架：
 
 ```bash
-./relwithdebinfo/basalt_x3_export \
+./system-relwithdebinfo/basalt_x3_export \
   --dataset-path <raw_insv_dir> \
   --output-path <jpeg_ds_dir> \
   --x3-cam-index all \
@@ -129,7 +129,7 @@
   --x3-camera-model ds_remap \
   --overwrite
 
-./relwithdebinfo/basalt_vio \
+./system-relwithdebinfo/basalt_vio \
   --show-gui true \
   --dataset-path <jpeg_ds_dir>/ \
   --dataset-type x3_jpeg \
@@ -150,7 +150,7 @@ x3_jpeg + 双目 cam0/cam1 + resized raw fisheye JPEG + kb4 calibration.json
 
 也就是：
 
-- 数据集由 `basalt_x3_export` 从 `.insv` 离线生成。
+- 数据集由 `basalt_x3_export` 从 `.insv` 离线生成；默认构建只支持这个离线 JPEG 工作流。
 - `--x3-resize-ratio 0.25`。
 - `--x3-time-reference exposure_center`。
 - `basalt_x3_export` 使用默认 `--x3-camera-model kb4`。
@@ -168,7 +168,9 @@ x3_jpeg + 双目 cam0/cam1 + resized raw fisheye JPEG + kb4 calibration.json
 - 修改双目外参时，保留 X3 v3 offset 到 Basalt `T_imu_cam` 的方向约定：Basalt 中 `T_imu_cam` 表示 camera coordinates 到 IMU frame。
 - `x3_jpeg` 双目会只保留所有选中相机共同存在的 image timestamps。
 - X3 内部 IMU 时间戳来自 metadata/JPEG 导出结果；VIO 会根据数据集 IMU timestamp 估计并覆盖 calibration 中的 `imu_update_rate`。
-- 编译开发时优先使用 `-j9`，不要沿用默认 `-j4`；本工程编译等待时间较长，`-j4` 会明显拖慢迭代。
+- 编译开发默认使用 system-first X3-only preset：`cmake --preset relwithdebinfo && cmake --build --preset relwithdebinfo -j9`。当前 Docker 镜像已把 OpenCV 4.12.0、TBB、Pangolin、Eigen、fmt、CLI11、magic-enum、nlohmann-json、opengv、GTest、basalt-headers 等依赖安装到系统前缀，不需要 vcpkg toolchain。
+- 默认构建关闭非核心工具、其他数据集适配、RealSense、全量测试和 double 模板实例化；只有需要兼容旧功能或复现 vcpkg 依赖环境时，再使用 `vcpkg-x3-relwithdebinfo` / `vcpkg-full-relwithdebinfo` 或显式关闭 `BASALT_X3_ONLY`。
+- 不要沿用默认 `-j4`；本工程核心优化模板编译仍然较重，`-j4` 会明显拖慢迭代。
 
 ## 相关源码位置
 

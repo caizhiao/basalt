@@ -374,6 +374,20 @@ int main(int argc, char** argv) {
 
   load_data(cam_calib_path);
 
+#ifdef BASALT_X3_ONLY
+  if (dataset_type != "x3_jpeg") {
+    std::cerr << "This X3-only basalt_vio build supports only --dataset-type x3_jpeg. "
+                 "Use basalt_x3_export to convert .insv inputs before running VIO."
+              << std::endl;
+    return 1;
+  }
+  if (!use_imu) {
+    std::cerr << "This X3-only basalt_vio build requires --use-imu true."
+              << std::endl;
+    return 1;
+  }
+#endif
+
   {
     if (dataset_type == "x3") {
       select_single_camera_calibration(static_cast<size_t>(x3_cam_index));

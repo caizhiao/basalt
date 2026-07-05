@@ -8,16 +8,10 @@
     }
   ],
   "dependencies": [
-    "boost-date-time",
-    "boost-filesystem",
-    "boost-program-options",
-    "boost-regex",
-    "bzip2",
     "cli11",
     "eigen3",
     "fmt",
     "gtest",
-    "lz4",
     "magic-enum",
     "nlohmann-json",
     {
@@ -39,16 +33,29 @@
         "png"
       ]
     },
-    {
-      "name": "realsense2",
-      "features": [
-        "rs-usb-backend",
-        "tm2"
-      ]
-    },
     "tbb",
     "basalt-headers",
-    "opengv",
-    "rosbag"
-  ]
+    "opengv"
+  ],
+  "features": {
+    "full": {
+      "description": "Dependencies needed for non-X3 Basalt tools and legacy dataset readers.",
+      "dependencies": [
+        "boost-date-time",
+        "boost-filesystem",
+        "boost-program-options",
+        "boost-regex",
+        "bzip2",
+        "lz4",
+        {
+          "name": "realsense2",
+          "features": [
+            "rs-usb-backend",
+            "tm2"
+          ]
+        },
+        "rosbag"
+      ]
+    }
+  }
 }

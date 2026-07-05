@@ -36,7 +36,9 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 #include <basalt/vi_estimator/vio_estimator.h>
 
 #include <basalt/vi_estimator/sqrt_keypoint_vio.h>
+#ifndef BASALT_X3_ONLY
 #include <basalt/vi_estimator/sqrt_keypoint_vo.h>
+#endif
 
 namespace basalt {
 
@@ -52,7 +54,11 @@ VioEstimatorBase::Ptr factory_helper(const VioConfig& config,
     res.reset(new SqrtKeypointVioEstimator<Scalar>(g, cam, config));
 
   } else {
+#ifdef BASALT_X3_ONLY
+    BASALT_LOG_FATAL("The X3-only build does not include visual-only odometry; run basalt_vio with --use-imu true.");
+#else
     res.reset(new SqrtKeypointVoEstimator<Scalar>(cam, config));
+#endif
   }
 
   return res;

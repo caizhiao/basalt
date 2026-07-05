@@ -10,11 +10,29 @@
       "name": "base",
       "hidden": true,
       "generator": "Ninja",
+      "binaryDir": "${sourceDir}/build/system-${presetName}",
+      "cacheVariables": {
+        "CMAKE_EXPORT_COMPILE_COMMANDS": "ON",
+        "CXX_MARCH": "native",
+        "BASALT_X3_ONLY": "ON",
+        "BASALT_BUILD_GUI": "ON",
+        "BASALT_BUILD_TOOLS": "OFF",
+        "BASALT_BUILD_TESTS": "OFF",
+        "BASALT_BUILD_X3_TESTS": "ON",
+        "BASALT_BUILD_REALSENSE": "OFF",
+        "BASALT_INSTANTIATIONS_FLOAT": "ON",
+        "BASALT_INSTANTIATIONS_DOUBLE": "OFF",
+        "BASALT_FULLY_STATIC_BINARIES": "OFF"
+      }
+    },
+    {
+      "name": "vcpkg-base",
+      "hidden": true,
+      "inherits": "base",
       "binaryDir": "${sourceDir}/build/${presetName}",
       "cacheVariables": {
         "CMAKE_TOOLCHAIN_FILE": "${sourceDir}/thirdparty/vcpkg/scripts/buildsystems/vcpkg.cmake",
-        "CMAKE_EXPORT_COMPILE_COMMANDS": "ON",
-        "CXX_MARCH": "native"
+        "BASALT_BUILD_SHARED_LIB": "OFF"
       }
     },
     {
@@ -37,43 +55,74 @@
       "cacheVariables": {
         "CMAKE_BUILD_TYPE": "Debug"
       }
+    },
+    {
+      "name": "vcpkg-x3-release",
+      "inherits": "vcpkg-base",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release"
+      }
+    },
+    {
+      "name": "vcpkg-x3-relwithdebinfo",
+      "inherits": "vcpkg-base",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "RelWithDebInfo"
+      }
+    },
+    {
+      "name": "vcpkg-x3-debug",
+      "inherits": "vcpkg-base",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Debug"
+      }
+    },
+    {
+      "name": "vcpkg-full-relwithdebinfo",
+      "inherits": "vcpkg-base",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "RelWithDebInfo",
+        "BASALT_X3_ONLY": "OFF",
+        "BASALT_BUILD_TOOLS": "ON",
+        "BASALT_BUILD_TESTS": "ON",
+        "BASALT_BUILD_X3_TESTS": "ON",
+        "BASALT_BUILD_REALSENSE": "ON",
+        "BASALT_INSTANTIATIONS_FLOAT": "ON",
+        "BASALT_INSTANTIATIONS_DOUBLE": "ON",
+        "BASALT_FULLY_STATIC_BINARIES": "ON",
+        "VCPKG_MANIFEST_FEATURES": "full"
+      }
     }
   ],
   "buildPresets": [
-    {
-      "name": "release",
-      "configurePreset": "release"
-    },
-    {
-      "name": "relwithdebinfo",
-      "configurePreset": "relwithdebinfo"
-    },
-    {
-      "name": "debug",
-      "configurePreset": "debug"
-    }
+    { "name": "release", "configurePreset": "release" },
+    { "name": "relwithdebinfo", "configurePreset": "relwithdebinfo" },
+    { "name": "debug", "configurePreset": "debug" },
+    { "name": "vcpkg-x3-release", "configurePreset": "vcpkg-x3-release" },
+    { "name": "vcpkg-x3-relwithdebinfo", "configurePreset": "vcpkg-x3-relwithdebinfo" },
+    { "name": "vcpkg-x3-debug", "configurePreset": "vcpkg-x3-debug" },
+    { "name": "vcpkg-full-relwithdebinfo", "configurePreset": "vcpkg-full-relwithdebinfo" }
   ],
   "testPresets": [
     {
       "name": "release",
       "configurePreset": "release",
-      "output": {
-        "outputOnFailure": true
-      }
+      "output": { "outputOnFailure": true }
     },
     {
       "name": "relwithdebinfo",
       "configurePreset": "relwithdebinfo",
-      "output": {
-        "outputOnFailure": true
-      }
+      "output": { "outputOnFailure": true }
     },
     {
       "name": "debug",
       "configurePreset": "debug",
-      "output": {
-        "outputOnFailure": true
-      }
+      "output": { "outputOnFailure": true }
+    },
+    {
+      "name": "vcpkg-x3-relwithdebinfo",
+      "configurePreset": "vcpkg-x3-relwithdebinfo",
+      "output": { "outputOnFailure": true }
     }
   ]
 }

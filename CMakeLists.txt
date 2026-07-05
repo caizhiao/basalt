@@ -22,8 +22,14 @@ if(NOT CMAKE_BUILD_TYPE)
   set(CMAKE_BUILD_TYPE Release)
 endif()
 
+option(BASALT_X3_ONLY "Build only the X3 JPEG export and VIO workflow" ON)
 option(BASALT_BUILD_SHARED_LIB "Build basalt core library as shared" ON)
-option(BASALT_FULLY_STATIC_BINARIES "Link executables fully static" ON)
+option(BASALT_FULLY_STATIC_BINARIES "Link executables fully static" OFF)
+option(BASALT_BUILD_GUI "Build GUI-capable executables with Pangolin" ON)
+option(BASALT_BUILD_TOOLS "Build non-core Basalt tools" OFF)
+option(BASALT_BUILD_TESTS "Build the full test suite" OFF)
+option(BASALT_BUILD_X3_TESTS "Build X3-specific tests" ON)
+option(BASALT_BUILD_REALSENSE "Build RealSense T265 tools when realsense2 is available" OFF)
 
 if(NOT CXX_MARCH)
   set(CXX_MARCH native)
@@ -155,7 +161,7 @@ endif()
 
 set(BASALT_CXX_FLAGS "${BASALT_CXX_FLAGS} -DEIGEN_DONT_PARALLELIZE")
 
-option(BASALT_INSTANTIATIONS_DOUBLE "Instantiate templates for Scalar=double." ON)
+option(BASALT_INSTANTIATIONS_DOUBLE "Instantiate templates for Scalar=double." OFF)
 option(BASALT_INSTANTIATIONS_FLOAT "Instantiate templates for Scalar=float." ON)
 
 if(BASALT_INSTANTIATIONS_DOUBLE)
@@ -163,6 +169,9 @@ if(BASALT_INSTANTIATIONS_DOUBLE)
 endif()
 if(BASALT_INSTANTIATIONS_FLOAT)
   list(APPEND BASALT_COMPILE_DEFINITIONS BASALT_INSTANTIATIONS_FLOAT)
+endif()
+if(BASALT_X3_ONLY)
+  list(APPEND BASALT_COMPILE_DEFINITIONS BASALT_X3_ONLY)
 endif()
 
 set(CMAKE_CXX_FLAGS "${BASALT_CXX_FLAGS} ${BASALT_MARCH_FLAGS} ${BASALT_PASSED_CXX_FLAGS}")
@@ -193,27 +202,60 @@ set_target_properties(InstaMetadataSDK PROPERTIES
   INTERFACE_INCLUDE_DIRECTORIES "${INSTA_METADATA_SDK_ROOT}/include")
 
 find_package(OpenCV CONFIG REQUIRED COMPONENTS core imgproc calib3d features2d imgcodecs videoio)
-file(GLOB BASALT_VCPKG_BOOST_CONFIG "${CMAKE_BINARY_DIR}/vcpkg_installed/*/share/boost/BoostConfig.cmake")
-if(BASALT_VCPKG_BOOST_CONFIG)
-  list(GET BASALT_VCPKG_BOOST_CONFIG 0 BASALT_VCPKG_BOOST_CONFIG)
-  get_filename_component(BASALT_VCPKG_BOOST_DIR "${BASALT_VCPKG_BOOST_CONFIG}" DIRECTORY)
-  set(Boost_DIR "${BASALT_VCPKG_BOOST_DIR}" CACHE PATH "Boost config directory" FORCE)
+if(NOT BASALT_X3_ONLY)
+  file(GLOB BASALT_VCPKG_BOOST_CONFIG "${CMAKE_BINARY_DIR}/vcpkg_installed/*/share/boost/BoostConfig.cmake")
+  if(BASALT_VCPKG_BOOST_CONFIG)
+    list(GET BASALT_VCPKG_BOOST_CONFIG 0 BASALT_VCPKG_BOOST_CONFIG)
+    get_filename_component(BASALT_VCPKG_BOOST_DIR "${BASALT_VCPKG_BOOST_CONFIG}" DIRECTORY)
+    set(Boost_DIR "${BASALT_VCPKG_BOOST_DIR}" CACHE PATH "Boost config directory" FORCE)
+  endif()
+  find_package(Boost CONFIG REQUIRED COMPONENTS date_time filesystem format program_options regex thread)
+  find_package(lz4 CONFIG REQUIRED)
 endif()
-find_package(Boost CONFIG REQUIRED COMPONENTS date_time filesystem format program_options regex thread)
-find_package(lz4 CONFIG REQUIRED)
 find_package(fmt CONFIG REQUIRED)
 find_package(CLI11 CONFIG REQUIRED)
 find_package(magic_enum CONFIG REQUIRED)
 find_package(nlohmann_json CONFIG REQUIRED)
 find_package(opengv CONFIG REQUIRED)
-find_package(rosbag CONFIG REQUIRED)
-find_package(Pangolin CONFIG REQUIRED)
+if(NOT BASALT_X3_ONLY)
+  find_package(rosbag CONFIG REQUIRED)
+endif()
+if(BASALT_BUILD_GUI)
+  find_package(Pangolin CONFIG REQUIRED)
+endif()
 find_package(basalt-headers CONFIG REQUIRED)
-find_package(GTest CONFIG REQUIRED)
+if(BASALT_BUILD_TESTS OR BASALT_BUILD_X3_TESTS)
+  find_package(GTest CONFIG REQUIRED)
+endif()
 
 get_target_property(BASALT_EIGEN_INCLUDE_DIRS Eigen3::Eigen INTERFACE_INCLUDE_DIRECTORIES)
 if(NOT BASALT_EIGEN_INCLUDE_DIRS)
   message(FATAL_ERROR "Eigen3::Eigen does not publish include directories")
+endif()
+
+set(_basalt_eigen_include_dirs "")
+set(_basalt_eigen_include_dirs_changed OFF)
+foreach(_dir IN LISTS BASALT_EIGEN_INCLUDE_DIRS)
+  if(_dir MATCHES "^/include/eigen3?(/unsupported)?$")
+    string(REGEX REPLACE "^/include" "/usr/local/include" _fixed_dir "${_dir}")
+    if(EXISTS "${_fixed_dir}")
+      list(APPEND _basalt_eigen_include_dirs "${_fixed_dir}")
+      set(_basalt_eigen_include_dirs_changed ON)
+    else()
+      list(APPEND _basalt_eigen_include_dirs "${_dir}")
+    endif()
+  elseif(_dir STREQUAL "/include" AND EXISTS "/usr/local/include/eigen3")
+    list(APPEND _basalt_eigen_include_dirs "/usr/local/include/eigen3")
+    set(_basalt_eigen_include_dirs_changed ON)
+  else()
+    list(APPEND _basalt_eigen_include_dirs "${_dir}")
+  endif()
+endforeach()
+if(_basalt_eigen_include_dirs_changed)
+  list(REMOVE_DUPLICATES _basalt_eigen_include_dirs)
+  set(BASALT_EIGEN_INCLUDE_DIRS "${_basalt_eigen_include_dirs}")
+  set_target_properties(Eigen3::Eigen PROPERTIES
+    INTERFACE_INCLUDE_DIRECTORIES "${BASALT_EIGEN_INCLUDE_DIRS}")
 endif()
 
 function(basalt_normalize_eigen_includes target_name)
@@ -228,9 +270,19 @@ function(basalt_normalize_eigen_includes target_name)
 
   set(_filtered_include_dirs "")
   set(_saw_eigen_include_dir OFF)
+  set(_changed_include_dirs OFF)
   foreach(_dir IN LISTS _include_dirs)
-    if(_dir MATCHES ".*/eigen3?(/unsupported)?$")
+    if(_dir STREQUAL "/include")
+      if(EXISTS "/usr/local/include")
+        list(APPEND _filtered_include_dirs "/usr/local/include")
+      endif()
+      set(_changed_include_dirs ON)
+    elseif(_dir MATCHES "^/include/eigen3?(/unsupported)?$")
       set(_saw_eigen_include_dir ON)
+      set(_changed_include_dirs ON)
+    elseif(_dir MATCHES ".*/eigen3?(/unsupported)?$")
+      set(_saw_eigen_include_dir ON)
+      set(_changed_include_dirs ON)
     else()
       list(APPEND _filtered_include_dirs "${_dir}")
     endif()
@@ -238,13 +290,29 @@ function(basalt_normalize_eigen_includes target_name)
 
   if(_saw_eigen_include_dir)
     list(APPEND _filtered_include_dirs ${BASALT_EIGEN_INCLUDE_DIRS})
+  endif()
+
+  if(_changed_include_dirs)
     list(REMOVE_DUPLICATES _filtered_include_dirs)
     set_target_properties(${target_name} PROPERTIES
       INTERFACE_INCLUDE_DIRECTORIES "${_filtered_include_dirs}")
   endif()
 endfunction()
 
-foreach(_target opengv basalt::basalt-headers ${BASALT_PANGO_TARGETS})
+if(BASALT_BUILD_GUI)
+  set(BASALT_PANGO_TARGETS ${Pangolin_LIBRARIES})
+else()
+  set(BASALT_PANGO_TARGETS)
+endif()
+
+foreach(_target
+    Eigen3::Eigen
+    Sophus::Sophus
+    cereal::cereal
+    magic_enum::magic_enum
+    opengv
+    basalt::basalt-headers
+    ${BASALT_PANGO_TARGETS})
   basalt_normalize_eigen_includes(${_target})
 endforeach()
 
@@ -252,16 +320,16 @@ add_library(basalt::opencv INTERFACE IMPORTED)
 set_property(TARGET basalt::opencv PROPERTY INTERFACE_INCLUDE_DIRECTORIES ${OpenCV_INCLUDE_DIRS})
 set_property(TARGET basalt::opencv PROPERTY INTERFACE_LINK_LIBRARIES ${OpenCV_LIBS})
 
-# Build bundled apriltag library (needs basalt::opencv above)
-add_subdirectory(thirdparty/apriltag EXCLUDE_FROM_ALL)
+# Build bundled apriltag library only for calibration/full builds.
+if(NOT BASALT_X3_ONLY)
+  add_subdirectory(thirdparty/apriltag EXCLUDE_FROM_ALL)
+endif()
 
 add_library(basalt::cli11 INTERFACE IMPORTED)
 set_property(TARGET basalt::cli11 PROPERTY INTERFACE_LINK_LIBRARIES CLI11::CLI11)
 
 add_library(basalt::magic_enum INTERFACE IMPORTED)
 set_property(TARGET basalt::magic_enum PROPERTY INTERFACE_LINK_LIBRARIES magic_enum::magic_enum)
-
-set(BASALT_PANGO_TARGETS ${Pangolin_LIBRARIES})
 
 enable_testing()
 
@@ -373,54 +441,78 @@ target_sources(basalt
     ${CMAKE_CURRENT_SOURCE_DIR}/src/vi_estimator/vio_estimator.cpp
 )
 
+if(BASALT_X3_ONLY)
+  set_source_files_properties(
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/calibration/aprilgrid.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/calibration/calibraiton_helper.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/calibration/vignette.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/vi_estimator/nfr_mapper.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/vi_estimator/sqrt_keypoint_vo.cpp
+    PROPERTIES HEADER_FILE_ONLY ON)
+endif()
+
 target_link_libraries(basalt
   PUBLIC ${STD_CXX_FS} Eigen3::Eigen basalt::opencv basalt::basalt-headers TBB::tbb
-  PRIVATE basalt::magic_enum rosbag apriltag opengv nlohmann_json::nlohmann_json fmt::fmt InstaMetadataSDK)
+  PRIVATE basalt::magic_enum opengv nlohmann_json::nlohmann_json fmt::fmt InstaMetadataSDK)
+if(NOT BASALT_X3_ONLY)
+  target_link_libraries(basalt PRIVATE rosbag apriltag)
+endif()
 target_include_directories(basalt PUBLIC
-  ${CMAKE_CURRENT_SOURCE_DIR}/include
-  ${CMAKE_CURRENT_SOURCE_DIR}/thirdparty/ros/include)
+  ${CMAKE_CURRENT_SOURCE_DIR}/include)
+if(NOT BASALT_X3_ONLY)
+  target_include_directories(basalt PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/thirdparty/ros/include)
+endif()
 target_compile_definitions(basalt PUBLIC ${BASALT_COMPILE_DEFINITIONS})
 #target_compile_definitions(basalt PUBLIC BASALT_DISABLE_ASSERTS)
 
-add_executable(basalt_calibrate src/calibrate.cpp src/calibration/cam_calib.cpp)
-target_link_libraries(basalt_calibrate basalt ${BASALT_PANGO_TARGETS} basalt::cli11)
-basalt_add_gui_link_options(basalt_calibrate)
-basalt_add_macos_runtime_paths(basalt_calibrate)
 
-add_executable(basalt_calibrate_imu src/calibrate_imu.cpp src/calibration/cam_imu_calib.cpp)
-target_link_libraries(basalt_calibrate_imu basalt ${BASALT_PANGO_TARGETS} basalt::cli11)
-basalt_add_gui_link_options(basalt_calibrate_imu)
-basalt_add_macos_runtime_paths(basalt_calibrate_imu)
+set(BASALT_INSTALL_TARGETS basalt basalt_vio basalt_x3_export)
 
+if(BASALT_BUILD_TOOLS AND NOT BASALT_X3_ONLY)
+  add_executable(basalt_calibrate src/calibrate.cpp src/calibration/cam_calib.cpp)
+  target_link_libraries(basalt_calibrate basalt ${BASALT_PANGO_TARGETS} basalt::cli11)
+  basalt_add_gui_link_options(basalt_calibrate)
+  basalt_add_macos_runtime_paths(basalt_calibrate)
+  list(APPEND BASALT_INSTALL_TARGETS basalt_calibrate)
 
-add_executable(basalt_vio_sim src/vio_sim.cpp)
-target_link_libraries(basalt_vio_sim basalt ${BASALT_PANGO_TARGETS} basalt::cli11)
-basalt_add_gui_link_options(basalt_vio_sim)
-basalt_add_macos_runtime_paths(basalt_vio_sim)
+  add_executable(basalt_calibrate_imu src/calibrate_imu.cpp src/calibration/cam_imu_calib.cpp)
+  target_link_libraries(basalt_calibrate_imu basalt ${BASALT_PANGO_TARGETS} basalt::cli11)
+  basalt_add_gui_link_options(basalt_calibrate_imu)
+  basalt_add_macos_runtime_paths(basalt_calibrate_imu)
+  list(APPEND BASALT_INSTALL_TARGETS basalt_calibrate_imu)
 
-add_executable(basalt_mapper_sim src/mapper_sim.cpp)
-target_link_libraries(basalt_mapper_sim basalt ${BASALT_PANGO_TARGETS} basalt::cli11)
-basalt_add_gui_link_options(basalt_mapper_sim)
-basalt_add_macos_runtime_paths(basalt_mapper_sim)
+  add_executable(basalt_vio_sim src/vio_sim.cpp)
+  target_link_libraries(basalt_vio_sim basalt ${BASALT_PANGO_TARGETS} basalt::cli11)
+  basalt_add_gui_link_options(basalt_vio_sim)
+  basalt_add_macos_runtime_paths(basalt_vio_sim)
+  list(APPEND BASALT_INSTALL_TARGETS basalt_vio_sim)
 
-# mapper sim native doesn't use template free interface
-if(BASALT_INSTANTIATIONS_DOUBLE)
-  add_executable(basalt_mapper_sim_naive src/mapper_sim_naive.cpp)
-  target_link_libraries(basalt_mapper_sim_naive basalt ${BASALT_PANGO_TARGETS} basalt::cli11)
-  basalt_add_gui_link_options(basalt_mapper_sim_naive)
-  basalt_add_macos_runtime_paths(basalt_mapper_sim_naive)
+  add_executable(basalt_mapper_sim src/mapper_sim.cpp)
+  target_link_libraries(basalt_mapper_sim basalt ${BASALT_PANGO_TARGETS} basalt::cli11)
+  basalt_add_gui_link_options(basalt_mapper_sim)
+  basalt_add_macos_runtime_paths(basalt_mapper_sim)
+  list(APPEND BASALT_INSTALL_TARGETS basalt_mapper_sim)
+
+  if(BASALT_INSTANTIATIONS_DOUBLE)
+    add_executable(basalt_mapper_sim_naive src/mapper_sim_naive.cpp)
+    target_link_libraries(basalt_mapper_sim_naive basalt ${BASALT_PANGO_TARGETS} basalt::cli11)
+    basalt_add_gui_link_options(basalt_mapper_sim_naive)
+    basalt_add_macos_runtime_paths(basalt_mapper_sim_naive)
+    list(APPEND BASALT_INSTALL_TARGETS basalt_mapper_sim_naive)
+  endif()
+
+  add_executable(basalt_mapper src/mapper.cpp)
+  target_link_libraries(basalt_mapper basalt ${BASALT_PANGO_TARGETS} basalt::cli11)
+  basalt_add_gui_link_options(basalt_mapper)
+  basalt_add_macos_runtime_paths(basalt_mapper)
+  list(APPEND BASALT_INSTALL_TARGETS basalt_mapper)
+
+  add_executable(basalt_opt_flow src/opt_flow.cpp)
+  target_link_libraries(basalt_opt_flow basalt ${BASALT_PANGO_TARGETS} basalt::cli11)
+  basalt_add_gui_link_options(basalt_opt_flow)
+  basalt_add_macos_runtime_paths(basalt_opt_flow)
+  list(APPEND BASALT_INSTALL_TARGETS basalt_opt_flow)
 endif()
-
-add_executable(basalt_mapper src/mapper.cpp)
-target_link_libraries(basalt_mapper basalt ${BASALT_PANGO_TARGETS} basalt::cli11)
-basalt_add_gui_link_options(basalt_mapper)
-basalt_add_macos_runtime_paths(basalt_mapper)
-
-
-add_executable(basalt_opt_flow src/opt_flow.cpp)
-target_link_libraries(basalt_opt_flow basalt ${BASALT_PANGO_TARGETS} basalt::cli11)
-basalt_add_gui_link_options(basalt_opt_flow)
-basalt_add_macos_runtime_paths(basalt_opt_flow)
 
 add_executable(basalt_vio src/vio.cpp)
 target_link_libraries(basalt_vio basalt ${BASALT_PANGO_TARGETS} basalt::cli11 fmt::fmt)
@@ -432,70 +524,58 @@ target_link_libraries(basalt_x3_export basalt basalt::cli11 InstaMetadataSDK)
 basalt_add_static_link_options(basalt_x3_export)
 basalt_add_macos_runtime_paths(basalt_x3_export)
 
-add_executable(basalt_time_alignment src/time_alignment.cpp)
-target_link_libraries(basalt_time_alignment basalt ${BASALT_PANGO_TARGETS} basalt::cli11)
-basalt_add_gui_link_options(basalt_time_alignment)
-basalt_add_macos_runtime_paths(basalt_time_alignment)
+if(BASALT_BUILD_TOOLS AND NOT BASALT_X3_ONLY)
+  add_executable(basalt_time_alignment src/time_alignment.cpp)
+  target_link_libraries(basalt_time_alignment basalt ${BASALT_PANGO_TARGETS} basalt::cli11)
+  basalt_add_gui_link_options(basalt_time_alignment)
+  basalt_add_macos_runtime_paths(basalt_time_alignment)
+  list(APPEND BASALT_INSTALL_TARGETS basalt_time_alignment)
 
-add_executable(basalt_kitti_eval src/kitti_eval.cpp)
-target_link_libraries(basalt_kitti_eval basalt::basalt-headers basalt::cli11)
-basalt_add_static_link_options(basalt_kitti_eval)
-basalt_add_macos_runtime_paths(basalt_kitti_eval)
+  add_executable(basalt_kitti_eval src/kitti_eval.cpp)
+  target_link_libraries(basalt_kitti_eval basalt::basalt-headers basalt::cli11)
+  basalt_add_static_link_options(basalt_kitti_eval)
+  basalt_add_macos_runtime_paths(basalt_kitti_eval)
+  list(APPEND BASALT_INSTALL_TARGETS basalt_kitti_eval)
+endif()
 
-find_package(realsense2 QUIET)
-if(realsense2_FOUND)
-  add_executable(basalt_rs_t265_record src/rs_t265_record.cpp src/device/rs_t265.cpp)
-  target_link_libraries(basalt_rs_t265_record basalt realsense2::realsense2 ${BASALT_PANGO_TARGETS} basalt::cli11)
-  basalt_add_gui_link_options(basalt_rs_t265_record)
-  basalt_add_macos_runtime_paths(basalt_rs_t265_record)
+if(BASALT_BUILD_REALSENSE AND NOT BASALT_X3_ONLY)
+  find_package(realsense2 QUIET)
+  if(realsense2_FOUND)
+    add_executable(basalt_rs_t265_record src/rs_t265_record.cpp src/device/rs_t265.cpp)
+    target_link_libraries(basalt_rs_t265_record basalt realsense2::realsense2 ${BASALT_PANGO_TARGETS} basalt::cli11)
+    basalt_add_gui_link_options(basalt_rs_t265_record)
+    basalt_add_macos_runtime_paths(basalt_rs_t265_record)
+    list(APPEND BASALT_INSTALL_TARGETS basalt_rs_t265_record)
 
-  add_executable(basalt_rs_t265_vio src/rs_t265_vio.cpp src/device/rs_t265.cpp)
-  target_link_libraries(basalt_rs_t265_vio basalt realsense2::realsense2 ${BASALT_PANGO_TARGETS} basalt::cli11)
-  basalt_add_gui_link_options(basalt_rs_t265_vio)
-  basalt_add_macos_runtime_paths(basalt_rs_t265_vio)
+    add_executable(basalt_rs_t265_vio src/rs_t265_vio.cpp src/device/rs_t265.cpp)
+    target_link_libraries(basalt_rs_t265_vio basalt realsense2::realsense2 ${BASALT_PANGO_TARGETS} basalt::cli11)
+    basalt_add_gui_link_options(basalt_rs_t265_vio)
+    basalt_add_macos_runtime_paths(basalt_rs_t265_vio)
+    list(APPEND BASALT_INSTALL_TARGETS basalt_rs_t265_vio)
 
-  # librealsense-file and rosbag both provide overlapping rosbag symbols.
-  # Keep this relaxation local to the two T265 tools.
-  if(UNIX AND NOT APPLE)
-    find_library(UDEV_LIB udev REQUIRED)
-    target_link_libraries(basalt_rs_t265_record "${UDEV_LIB}")
-    target_link_libraries(basalt_rs_t265_vio "${UDEV_LIB}")
-    target_link_options(basalt_rs_t265_record PRIVATE "LINKER:--allow-multiple-definition")
-    target_link_options(basalt_rs_t265_vio PRIVATE "LINKER:--allow-multiple-definition")
-  elseif(APPLE)
-    find_library(SECURITY_FRAMEWORK Security REQUIRED)
-    target_link_libraries(basalt_rs_t265_record "${SECURITY_FRAMEWORK}")
-    target_link_libraries(basalt_rs_t265_vio "${SECURITY_FRAMEWORK}")
-    target_link_options(basalt_rs_t265_record PRIVATE "LINKER:-ld_classic")
-    target_link_options(basalt_rs_t265_vio PRIVATE "LINKER:-ld_classic")
-    target_link_options(basalt_rs_t265_record PRIVATE "LINKER:-multiply_defined,suppress")
-    target_link_options(basalt_rs_t265_vio PRIVATE "LINKER:-multiply_defined,suppress")
+    if(UNIX AND NOT APPLE)
+      find_library(UDEV_LIB udev REQUIRED)
+      target_link_libraries(basalt_rs_t265_record "${UDEV_LIB}")
+      target_link_libraries(basalt_rs_t265_vio "${UDEV_LIB}")
+      target_link_options(basalt_rs_t265_record PRIVATE "LINKER:--allow-multiple-definition")
+      target_link_options(basalt_rs_t265_vio PRIVATE "LINKER:--allow-multiple-definition")
+    elseif(APPLE)
+      find_library(SECURITY_FRAMEWORK Security REQUIRED)
+      target_link_libraries(basalt_rs_t265_record "${SECURITY_FRAMEWORK}")
+      target_link_libraries(basalt_rs_t265_vio "${SECURITY_FRAMEWORK}")
+      target_link_options(basalt_rs_t265_record PRIVATE "LINKER:-ld_classic")
+      target_link_options(basalt_rs_t265_vio PRIVATE "LINKER:-ld_classic")
+      target_link_options(basalt_rs_t265_record PRIVATE "LINKER:-multiply_defined,suppress")
+      target_link_options(basalt_rs_t265_vio PRIVATE "LINKER:-multiply_defined,suppress")
+    endif()
   endif()
 endif()
 
-
-
-install(TARGETS basalt_calibrate basalt_calibrate_imu basalt_vio_sim basalt_mapper_sim basalt_mapper basalt_opt_flow basalt_vio basalt_x3_export basalt_kitti_eval basalt_time_alignment basalt
+install(TARGETS ${BASALT_INSTALL_TARGETS}
   EXPORT BasaltTargets
   RUNTIME DESTINATION ${CMAKE_INSTALL_PREFIX}/bin
   LIBRARY DESTINATION ${CMAKE_INSTALL_PREFIX}/lib
   ARCHIVE DESTINATION ${CMAKE_INSTALL_PREFIX}/lib)
-
-if(BASALT_INSTANTIATIONS_DOUBLE)
-  install(TARGETS basalt_mapper_sim_naive
-    EXPORT BasaltTargets
-    RUNTIME DESTINATION ${CMAKE_INSTALL_PREFIX}/bin
-    LIBRARY DESTINATION ${CMAKE_INSTALL_PREFIX}/lib
-    ARCHIVE DESTINATION ${CMAKE_INSTALL_PREFIX}/lib)
-endif()
-
-if(realsense2_FOUND)
-    install(TARGETS basalt_rs_t265_record basalt_rs_t265_vio
-      EXPORT BasaltTargets
-      RUNTIME DESTINATION ${CMAKE_INSTALL_PREFIX}/bin
-      LIBRARY DESTINATION ${CMAKE_INSTALL_PREFIX}/lib
-      ARCHIVE DESTINATION ${CMAKE_INSTALL_PREFIX}/lib)
-endif()
 
 file(GLOB SCRIPTS_TO_INSTALL "${CMAKE_CURRENT_SOURCE_DIR}/scripts/basalt_*.py")
 install(PROGRAMS ${SCRIPTS_TO_INSTALL} DESTINATION ${CMAKE_INSTALL_PREFIX}/bin)
@@ -507,4 +587,6 @@ install(DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/data/udev"
   DESTINATION ${CMAKE_INSTALL_PREFIX}/etc/basalt)
 
 
-add_subdirectory(test)
+if(BASALT_BUILD_TESTS OR BASALT_BUILD_X3_TESTS)
+  add_subdirectory(test)
+endif()

@@ -1,50 +1,39 @@
 cmake_minimum_required(VERSION 3.24)
 
-
-add_executable(test_spline_opt src/test_spline_opt.cpp)
-target_link_libraries(test_spline_opt GTest::gtest GTest::gtest_main basalt)
-
-add_executable(test_vio src/test_vio.cpp)
-target_link_libraries(test_vio GTest::gtest GTest::gtest_main basalt)
-
-add_executable(test_nfr src/test_nfr.cpp)
-target_link_libraries(test_nfr GTest::gtest GTest::gtest_main basalt)
-
-add_executable(test_qr src/test_qr.cpp)
-target_link_libraries(test_qr GTest::gtest GTest::gtest_main basalt)
-
-add_executable(test_linearization src/test_linearization.cpp)
-target_link_libraries(test_linearization GTest::gtest GTest::gtest_main basalt)
-
-add_executable(test_patch src/test_patch.cpp)
-target_link_libraries(test_patch GTest::gtest GTest::gtest_main basalt)
-
-add_executable(test_x3_offset_remap src/test_x3_offset_remap.cpp)
-target_link_libraries(test_x3_offset_remap GTest::gtest GTest::gtest_main basalt)
+include(GoogleTest)
 
 set(BASALT_TEST_INCLUDE_DIRS
     ${CMAKE_SOURCE_DIR}/include
     ${CMAKE_SOURCE_DIR}/include/basalt/utils)
 
-target_include_directories(test_spline_opt PRIVATE ${BASALT_TEST_INCLUDE_DIRS})
-target_include_directories(test_vio PRIVATE ${BASALT_TEST_INCLUDE_DIRS})
-target_include_directories(test_nfr PRIVATE ${BASALT_TEST_INCLUDE_DIRS})
-target_include_directories(test_qr PRIVATE ${BASALT_TEST_INCLUDE_DIRS})
-target_include_directories(test_linearization PRIVATE ${BASALT_TEST_INCLUDE_DIRS})
-target_include_directories(test_patch PRIVATE ${BASALT_TEST_INCLUDE_DIRS})
+if(BASALT_BUILD_TESTS)
+  add_executable(test_spline_opt src/test_spline_opt.cpp)
+  target_link_libraries(test_spline_opt GTest::gtest GTest::gtest_main basalt)
 
-enable_testing()
+  add_executable(test_vio src/test_vio.cpp)
+  target_link_libraries(test_vio GTest::gtest GTest::gtest_main basalt)
 
-include(GoogleTest)
+  add_executable(test_nfr src/test_nfr.cpp)
+  target_link_libraries(test_nfr GTest::gtest GTest::gtest_main basalt)
 
-#gtest_discover_tests(test_spline_opt DISCOVERY_TIMEOUT 60)
-#gtest_discover_tests(test_vio DISCOVERY_TIMEOUT 60)
-#gtest_discover_tests(test_nfr DISCOVERY_TIMEOUT 60)
+  add_executable(test_qr src/test_qr.cpp)
+  target_link_libraries(test_qr GTest::gtest GTest::gtest_main basalt)
 
-gtest_add_tests(TARGET test_spline_opt AUTO)
-gtest_add_tests(TARGET test_vio AUTO)
-gtest_add_tests(TARGET test_nfr AUTO)
-gtest_add_tests(TARGET test_qr AUTO)
-gtest_add_tests(TARGET test_linearization AUTO)
-gtest_add_tests(TARGET test_patch AUTO)
-gtest_add_tests(TARGET test_x3_offset_remap AUTO)
+  add_executable(test_linearization src/test_linearization.cpp)
+  target_link_libraries(test_linearization GTest::gtest GTest::gtest_main basalt)
+
+  add_executable(test_patch src/test_patch.cpp)
+  target_link_libraries(test_patch GTest::gtest GTest::gtest_main basalt)
+
+  foreach(_target test_spline_opt test_vio test_nfr test_qr test_linearization test_patch)
+    target_include_directories(${_target} PRIVATE ${BASALT_TEST_INCLUDE_DIRS})
+    gtest_add_tests(TARGET ${_target} AUTO)
+  endforeach()
+endif()
+
+if(BASALT_BUILD_X3_TESTS)
+  add_executable(test_x3_offset_remap src/test_x3_offset_remap.cpp)
+  target_link_libraries(test_x3_offset_remap GTest::gtest GTest::gtest_main basalt)
+  target_include_directories(test_x3_offset_remap PRIVATE ${BASALT_TEST_INCLUDE_DIRS})
+  gtest_add_tests(TARGET test_x3_offset_remap AUTO)
+endif()
