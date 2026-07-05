@@ -77,6 +77,8 @@ struct VioConfig {
   double vio_init_min_window_s;
   double vio_init_max_window_s;
   int vio_init_min_frames;
+  int vio_init_min_keyframes;
+  int vio_init_max_keyframes;
   int vio_init_min_tracks_total;
   int vio_init_min_tracks_per_cam;
   int vio_init_min_track_length;
@@ -89,6 +91,20 @@ struct VioConfig {
   double vio_init_static_accel_norm_tolerance;
   double vio_init_max_bg_norm;
   double vio_init_max_ba_norm;
+  int vio_init_visual_min_landmarks;
+  double vio_init_visual_min_positive_depth_ratio;
+  double vio_init_visual_max_reproj_rmse_px;
+  int vio_init_visual_max_iterations;
+  bool vio_init_metric_initializer;
+  bool vio_init_landmark_injection;
+  int vio_init_landmark_injection_max;
+  int vio_init_landmark_injection_min_obs;
+  double vio_init_landmark_injection_max_inv_dist;
+  double vio_init_inertial_min_scale;
+  double vio_init_inertial_max_scale;
+  double vio_init_inertial_max_gravity_error;
+  double vio_init_inertial_max_residual;
+  double vio_init_inertial_max_condition;
   int vio_no_overlap_reference_cam;
   int vio_no_overlap_secondary_start_frame;
 

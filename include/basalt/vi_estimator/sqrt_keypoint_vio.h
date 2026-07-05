@@ -62,6 +62,7 @@ class SqrtKeypointVioEstimator : public VioEstimatorBase,
   using Vec4 = Eigen::Matrix<Scalar, 4, 1>;
   using VecN = Eigen::Matrix<Scalar, N, 1>;
   using VecX = Eigen::Matrix<Scalar, Eigen::Dynamic, 1>;
+  using Mat3 = Eigen::Matrix<Scalar, 3, 3>;
   using MatN3 = Eigen::Matrix<Scalar, N, 3>;
   using MatX = Eigen::Matrix<Scalar, Eigen::Dynamic, Eigen::Dynamic>;
   using SE3 = Sophus::SE3<Scalar>;
@@ -226,12 +227,21 @@ class SqrtKeypointVioEstimator : public VioEstimatorBase,
     std::vector<size_t> tracks_by_cam;
     std::vector<size_t> tracks_with_min_length_by_cam;
     std::vector<Scalar> median_parallax_by_cam;
+    std::vector<Scalar> median_track_length_by_cam;
+    std::vector<double> camera_score_by_cam;
+    std::vector<char> camera_active_by_cam;
+    size_t active_camera_count = 0;
+    int reference_cam = -1;
+    std::vector<int64_t> selected_keyframe_t_ns;
     std::string reject_reason;
   };
 
   struct InitBootstrap {
     bool accepted = false;
     bool static_bootstrap = false;
+    bool metric_bootstrap = false;
+    int64_t t_ns = 0;
+    SE3 T_w_i = SE3();
     size_t imu_sample_count = 0;
     Vec3 accel_mean = Vec3::Zero();
     Vec3 gyro_mean = Vec3::Zero();
@@ -240,6 +250,56 @@ class SqrtKeypointVioEstimator : public VioEstimatorBase,
     Vec3 vel_w_i = Vec3::Zero();
     Vec3 bg = Vec3::Zero();
     Vec3 ba = Vec3::Zero();
+  };
+
+  struct InitLandmarkCandidate {
+    KeypointId lm_id = 0;
+    int64_t frame_id = 0;
+    size_t cam_id = 0;
+    Scalar inv_dist_visual = 0;
+    size_t observation_count = 0;
+    double reprojection_rmse_px = 0.0;
+  };
+
+  struct PendingInitLandmark {
+    size_t cam_id = 0;
+    Scalar inv_dist = 0;
+    size_t observation_count = 0;
+    double reprojection_rmse_px = 0.0;
+  };
+
+  struct VisualRigInitResult {
+    bool accepted = false;
+    std::string reject_reason;
+    size_t pose_count = 0;
+    size_t relative_pose_inliers = 0;
+    size_t landmark_count = 0;
+    size_t positive_depth_count = 0;
+    size_t depth_test_count = 0;
+    double positive_depth_ratio = 0.0;
+    double reprojection_rmse_px = 0.0;
+    std::vector<size_t> landmarks_by_cam;
+    std::vector<double> reprojection_rmse_by_cam;
+    std::vector<InitLandmarkCandidate> landmark_candidates;
+    Eigen::aligned_map<int64_t, SE3> T_w_i_by_t_ns;
+  };
+
+  struct InitMetricResult {
+    bool accepted = false;
+    std::string reject_reason;
+    int64_t t_ns = 0;
+    SE3 T_w_i = SE3();
+    Vec3 vel_w_i = Vec3::Zero();
+    Vec3 bg = Vec3::Zero();
+    Vec3 ba = Vec3::Zero();
+    Vec3 gravity_visual_w = Vec3::Zero();
+    double scale = 0.0;
+    double gravity_norm = 0.0;
+    double gravity_error = 0.0;
+    double residual = 0.0;
+    double condition = 0.0;
+    size_t interval_count = 0;
+    std::unordered_map<KeypointId, PendingInitLandmark> pending_landmarks;
   };
 
   bool useBufferedInit() const;
@@ -253,6 +313,16 @@ class SqrtKeypointVioEstimator : public VioEstimatorBase,
   InitBootstrap computeInitBootstrap(const OpticalFlowResult::Ptr& curr_frame,
                                      const Vec3& fallback_bg,
                                      const Vec3& fallback_ba);
+  bool estimateVisualRelativePose(size_t idx0, size_t idx1, int cam_id,
+                                  SE3& T_i0_i1, size_t& inlier_count) const;
+  bool integrateInitImuInterval(int64_t start_t_ns, int64_t end_t_ns,
+                                const Vec3& bg, const Vec3& ba,
+                                IntegratedImuMeasurement<Scalar>& meas) const;
+  VisualRigInitResult computeVisualRigInit() const;
+  InitMetricResult computeMetricInit(const Vec3& fallback_bg,
+                                     const Vec3& fallback_ba) const;
+  size_t injectPendingInitLandmarks(
+      const OpticalFlowResult::Ptr& active_opt_flow_meas);
   void setupInitialState(int64_t t_ns, const SE3& T_w_i, const Vec3& vel_w_i,
                          const Vec3& bg, const Vec3& ba, size_t imu_init_count,
                          const Vec3& accel_init, const Vec3& gyro_mean,
@@ -296,7 +366,12 @@ class SqrtKeypointVioEstimator : public VioEstimatorBase,
   Vec3 init_ba;
 
   std::deque<OpticalFlowResult::Ptr> init_frame_buffer;
+  std::deque<OpticalFlowResult::Ptr> init_keyframe_buffer;
   std::deque<typename ImuData<Scalar>::Ptr> init_imu_buffer;
+  std::vector<char> init_active_cams;
+  int init_reference_cam = -1;
+  VisualRigInitResult init_visual_result;
+  std::unordered_map<KeypointId, PendingInitLandmark> pending_init_landmarks;
 
   VioConfig config;
 

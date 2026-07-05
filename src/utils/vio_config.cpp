@@ -75,6 +75,8 @@ VioConfig::VioConfig() {
   vio_init_min_window_s = 2.0;
   vio_init_max_window_s = 5.0;
   vio_init_min_frames = 6;
+  vio_init_min_keyframes = 6;
+  vio_init_max_keyframes = 10;
   vio_init_min_tracks_total = 150;
   vio_init_min_tracks_per_cam = 50;
   vio_init_min_track_length = 4;
@@ -87,6 +89,20 @@ VioConfig::VioConfig() {
   vio_init_static_accel_norm_tolerance = 0.5;
   vio_init_max_bg_norm = 0.5;
   vio_init_max_ba_norm = 2.0;
+  vio_init_visual_min_landmarks = 80;
+  vio_init_visual_min_positive_depth_ratio = 0.7;
+  vio_init_visual_max_reproj_rmse_px = 3.0;
+  vio_init_visual_max_iterations = 10;
+  vio_init_metric_initializer = false;
+  vio_init_landmark_injection = false;
+  vio_init_landmark_injection_max = 200;
+  vio_init_landmark_injection_min_obs = 4;
+  vio_init_landmark_injection_max_inv_dist = 3.0;
+  vio_init_inertial_min_scale = 0.001;
+  vio_init_inertial_max_scale = 20.0;
+  vio_init_inertial_max_gravity_error = 2.0;
+  vio_init_inertial_max_residual = 5.0;
+  vio_init_inertial_max_condition = 1e8;
   vio_no_overlap_reference_cam = 0;
   vio_no_overlap_secondary_start_frame = 0;
   //  vio_outlier_threshold = 3.0;
@@ -186,6 +202,10 @@ void VioConfig::load(const std::string& filename) {
       const std::string parsed = read_value(name);
       if (!parsed.empty()) value = std::stoi(parsed);
     };
+    auto read_bool = [&](const std::string& name, bool& value) {
+      const std::string parsed = read_value(name);
+      if (!parsed.empty()) value = (parsed == "true" || parsed == "1");
+    };
 
     read_string("config.optical_flow_rig_mode", optical_flow_rig_mode);
     read_double("config.vio_init_imu_avg_window_s", vio_init_imu_avg_window_s);
@@ -193,6 +213,8 @@ void VioConfig::load(const std::string& filename) {
     read_double("config.vio_init_min_window_s", vio_init_min_window_s);
     read_double("config.vio_init_max_window_s", vio_init_max_window_s);
     read_int("config.vio_init_min_frames", vio_init_min_frames);
+    read_int("config.vio_init_min_keyframes", vio_init_min_keyframes);
+    read_int("config.vio_init_max_keyframes", vio_init_max_keyframes);
     read_int("config.vio_init_min_tracks_total", vio_init_min_tracks_total);
     read_int("config.vio_init_min_tracks_per_cam", vio_init_min_tracks_per_cam);
     read_int("config.vio_init_min_track_length", vio_init_min_track_length);
@@ -208,6 +230,33 @@ void VioConfig::load(const std::string& filename) {
                 vio_init_static_accel_norm_tolerance);
     read_double("config.vio_init_max_bg_norm", vio_init_max_bg_norm);
     read_double("config.vio_init_max_ba_norm", vio_init_max_ba_norm);
+    read_int("config.vio_init_visual_min_landmarks", vio_init_visual_min_landmarks);
+    read_double("config.vio_init_visual_min_positive_depth_ratio",
+                vio_init_visual_min_positive_depth_ratio);
+    read_double("config.vio_init_visual_max_reproj_rmse_px",
+                vio_init_visual_max_reproj_rmse_px);
+    read_int("config.vio_init_visual_max_iterations",
+             vio_init_visual_max_iterations);
+    read_bool("config.vio_init_metric_initializer",
+              vio_init_metric_initializer);
+    read_bool("config.vio_init_landmark_injection",
+              vio_init_landmark_injection);
+    read_int("config.vio_init_landmark_injection_max",
+             vio_init_landmark_injection_max);
+    read_int("config.vio_init_landmark_injection_min_obs",
+             vio_init_landmark_injection_min_obs);
+    read_double("config.vio_init_landmark_injection_max_inv_dist",
+                vio_init_landmark_injection_max_inv_dist);
+    read_double("config.vio_init_inertial_min_scale",
+                vio_init_inertial_min_scale);
+    read_double("config.vio_init_inertial_max_scale",
+                vio_init_inertial_max_scale);
+    read_double("config.vio_init_inertial_max_gravity_error",
+                vio_init_inertial_max_gravity_error);
+    read_double("config.vio_init_inertial_max_residual",
+                vio_init_inertial_max_residual);
+    read_double("config.vio_init_inertial_max_condition",
+                vio_init_inertial_max_condition);
     read_int("config.vio_no_overlap_reference_cam",
              vio_no_overlap_reference_cam);
     read_int("config.vio_no_overlap_secondary_start_frame",
@@ -282,6 +331,17 @@ void serialize(Archive& ar, basalt::VioConfig& config) {
   ar(CEREAL_NVP(config.vio_obs_std_dev));
   ar(CEREAL_NVP(config.vio_obs_huber_thresh));
   ar(CEREAL_NVP(config.vio_min_triangulation_dist));
+
+  ar(CEREAL_NVP(config.vio_init_metric_initializer));
+  ar(CEREAL_NVP(config.vio_init_landmark_injection));
+  ar(CEREAL_NVP(config.vio_init_landmark_injection_max));
+  ar(CEREAL_NVP(config.vio_init_landmark_injection_min_obs));
+  ar(CEREAL_NVP(config.vio_init_landmark_injection_max_inv_dist));
+  ar(CEREAL_NVP(config.vio_init_inertial_min_scale));
+  ar(CEREAL_NVP(config.vio_init_inertial_max_scale));
+  ar(CEREAL_NVP(config.vio_init_inertial_max_gravity_error));
+  ar(CEREAL_NVP(config.vio_init_inertial_max_residual));
+  ar(CEREAL_NVP(config.vio_init_inertial_max_condition));
 
   ar(CEREAL_NVP(config.vio_enforce_realtime));
 

@@ -159,6 +159,20 @@ x3_jpeg + 双目 cam0/cam1 + resized raw fisheye JPEG + kb4 calibration.json
 - config 使用 `../data/x3_dual_no_overlap_vio_config.json`。
 - 轨迹保存使用 `--save-trajectory tum`。
 
+## X3 双目 no-overlap VIO 初始化
+
+当前 `../data/x3_dual_no_overlap_vio_config.json` 使用 buffered init：
+
+- `config.vio_init_mode` 为 `buffered`，VIO 后端会先缓存 2-5 秒 optical-flow/IMU 数据，再通过质量门控启动。
+- no-overlap 双相机不再依赖固定 `config.vio_no_overlap_secondary_start_frame` 延迟第二相机；该值在 X3 双目配置中保持为 `0`。
+- Milestone B 后，X3 配置启动前会形成 15-60 个初始化 keyframe，并记录每路相机的 long tracks、median parallax、median track length、quality score 和 active 状态。
+- 如果只有一路相机通过 per-camera quality gate，启动时只让通过 gate 的相机进入后端；如果两路都通过，则两路一起参与。
+- Milestone C 后，buffered no-overlap init 会先生成 arbitrary-scale visual rig trajectory，并用它做 visual quality gate；当前 C 不是 full visual-only BA，也不直接注入 landmarks。
+- visual init 使用 reference camera 的跨 keyframe tracks 串联 shared-body pose，并用所有 active cameras 的 tracks 做 triangulation、positive-depth 和 reprojection gate。
+- Revised Milestone D 后，X3 no-overlap 可启用 `config.vio_init_metric_initializer`：在 visual gate 通过后，使用 keyframe 间 IMU preintegration 估计 gyro bias，并线性求解 metric scale、gravity 和 keyframe velocities；成功后只用窗口末端 metric state 启动现有 Basalt 滑窗。
+- Revised D 第一版仍不做 full VI-BA；当前已有实验性的 init landmark candidate / rehost injection 路径，但 X3 默认 `config.vio_init_landmark_injection=false`。直接启用会触碰 Basalt host keyframe / marginalization order 假设，默认启用前需要先实现完整 init-window state/pose 回填或专门的 host-order 处理。
+- 重点查看的初始化 stats/log 包括 `vio_init_window_s`、`vio_init_keyframes`、`vio_init_active_cams`、`vio_init_reference_cam`、`vio_init_camera_score_cam0/1`、`vio_init_camera_active_cam0/1`、`vio_init_median_parallax_px_cam0/1`、`vio_init_median_track_length_cam0/1`、`vio_init_visual_landmarks`、`vio_init_visual_positive_depth_ratio`、`vio_init_visual_reproj_rmse_px`、`vio_init_metric_scale`、`vio_init_metric_gravity_norm`、`vio_init_metric_residual`、`vio_init_metric_condition`、`vio_init_metric_reject_reason`、`vio_init_landmark_candidates`、`vio_init_landmark_pending`、`vio_init_landmarks_injected`。
+
 ## 开发注意事项
 
 - 不要把 KB4 calibration 和 DS-remapped 图像混用。

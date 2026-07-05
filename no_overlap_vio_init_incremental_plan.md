@@ -500,6 +500,13 @@ initialize(t_ns, T_w_i, vel_w_i, bg, ba)
 - no-overlap 下每路相机独立 tracks，统一 body pose BA。
 - visual quality gates。
 
+当前实现状态：
+
+- 已完成 buffered keyframe 选择后的 visual quality gate。
+- 已完成 reference camera 的 arbitrary-scale shared-body pose chain。
+- 已完成 active cameras 上基于 direct two-view pair 的 triangulation、positive-depth 和 reprojection RMSE gate。
+- 尚未完成所有初始化 keyframes/landmarks 的联合 visual-only BA；当前 visual trajectory 只能作为几何验收和 IMU alignment 的临时输入，不应视为最终 SfM/BA 输出。
+
 ### Milestone D：IMU Alignment
 
 包含阶段 5-6。
@@ -512,6 +519,46 @@ initialize(t_ns, T_w_i, vel_w_i, bg, ba)
 
 这是最关键的精度提升阶段。
 
+### Revised Milestone D：Visual-IMU Metric Initializer v1
+
+由于当前 Milestone C 尚未完成 full visual-only BA，下一步不应只实现孤立的 scale alignment。第一版 Revised D 采用较小闭环：
+
+1. 复用 Milestone C 的 accepted arbitrary-scale visual rig trajectory。
+2. 使用 keyframe 间 IMU preintegration 和 visual rotations 估计 gyro bias。
+3. 用 fixed visual trajectory 建立 linear inertial alignment，求解 metric scale、gravity 和 keyframe velocities。
+4. 通过 scale/gravity/bias/residual/condition gates 后，只将窗口末端 metric state 传给现有 `initialize(t_ns, T_w_i, vel_w_i, bg, ba)` / `setupInitialState(...)`。
+5. 暂不注入初始化 landmarks，暂不做 full VI-BA；这些留给 Milestone E。
+
+核心数学约定：
+
+```text
+T_WI^v[k] = visual-only/up-to-scale body pose
+p_WI[k] = s * p_WI^v[k]
+T_WC[k,c] = T_WI[k] * T_IC[c]
+```
+
+IMU residual 使用 Basalt `IntegratedImuMeasurement` 的 convention：
+
+```text
+r_p = R_i^T (p_j - p_i - v_i dt - 0.5 g dt^2) - Delta p_ij(bg, ba)
+r_R = Log(Delta R_ij(bg)^T * R_i^T * R_j)
+r_v = R_i^T (v_j - v_i - g dt) - Delta v_ij(bg, ba)
+```
+
+第一版 linear alignment 固定 `ba`，先求：
+
+```text
+x = [s, g_w, v_0, ..., v_N]
+```
+
+质量门控：
+
+- `s > 0` 且位于配置范围。
+- `||g_w||` 接近 9.81。
+- linear system condition number 不过大。
+- whitened/non-whitened IMU residual 合理。
+- gyro/accel bias 不超过 sensor prior。
+
 ### Milestone E：SOTA Refinement
 
 包含阶段 7-8。
@@ -521,6 +568,13 @@ initialize(t_ns, T_w_i, vel_w_i, bg, ba)
 - inertial-only MAP refinement。
 - optional full VI-BA。
 - metric state 后再进入 Basalt 滑窗。
+- scaled landmarks 注入或重建到 `lmdb`。
+
+当前实现状态：
+
+- 已加入实验性的 init landmark candidate 生成、metric inverse-depth gate 和 rehost injection 代码路径。
+- X3 默认配置保持 `config.vio_init_landmark_injection=false`，因为直接注入会触碰 Basalt 当前 host keyframe / marginalization order 假设。
+- 默认启用 landmark 注入前，需要先实现完整 init-window state/pose 回填，或实现只使用已线性化且保留在后端 order 中的 host keyframe 策略。
 
 ### Milestone F：长期鲁棒性
 
