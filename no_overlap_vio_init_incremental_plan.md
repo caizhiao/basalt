@@ -525,9 +525,10 @@ initialize(t_ns, T_w_i, vel_w_i, bg, ba)
 
 1. 复用 Milestone C 的 accepted arbitrary-scale visual rig trajectory。
 2. 使用 keyframe 间 IMU preintegration 和 visual rotations 估计 gyro bias。
-3. 用 fixed visual trajectory 建立 linear inertial alignment，求解 metric scale、gravity 和 keyframe velocities。
-4. 通过 scale/gravity/bias/residual/condition gates 后，只将窗口末端 metric state 传给现有 `initialize(t_ns, T_w_i, vel_w_i, bg, ba)` / `setupInitialState(...)`。
-5. 暂不注入初始化 landmarks，暂不做 full VI-BA；这些留给 Milestone E。
+3. 用 fixed visual trajectory 建立 linear inertial alignment，求解 metric scale、gravity 和所有初始化 keyframe velocities。
+4. 通过 scale/gravity/bias/residual/condition gates 后，输出整段 metric keyframe poses/velocities。
+5. 回填最近 `vio_max_kfs` 个初始化 keyframes 为 Basalt 后端 full states，并用最早回填 state 作为 marginalization prior anchor；IMU preintegration 会补齐到 keyframe timestamp，避免 IMU block 查询不存在的 end state。
+6. 暂不做 full VI-BA；scaled landmark injection 由 Milestone E 控制。
 
 核心数学约定：
 
@@ -572,9 +573,11 @@ x = [s, g_w, v_0, ..., v_N]
 
 当前实现状态：
 
-- 已加入实验性的 init landmark candidate 生成、metric inverse-depth gate 和 rehost injection 代码路径。
-- X3 默认配置保持 `config.vio_init_landmark_injection=false`，因为直接注入会触碰 Basalt 当前 host keyframe / marginalization order 假设。
-- 默认启用 landmark 注入前，需要先实现完整 init-window state/pose 回填，或实现只使用已线性化且保留在后端 order 中的 host keyframe 策略。
+- 已实现 init-window state/pose 回填：metric initializer 成功后，最近 `vio_max_kfs` 个初始化 keyframes 会作为 full `frame_states` 进入后端，保留对应 active `prev_opt_flow_res`、`kf_ids`、`num_points_kf` 和相邻 keyframe IMU factors。
+- 已修复回填窗口和 Basalt marginalization 的兼容性：init IMU preintegration 补齐到目标 keyframe timestamp；state 转 pose-only keyframe 后会保证进入 prior order 的 pose 已 linearized。
+- 已实现 init-window landmark injection：candidate 保存 visual world point 和窗口观测，只允许使用已回填且 host/order 兼容的 keyframe 作为 host，并记录 bad-depth、host-not-backfilled、low-obs skip stats。
+- X3 no-overlap 配置已默认开启 `config.vio_init_landmark_injection=true`；完整跑通 `VID_20260704_16`，`vio_init_landmarks_injected` 最大 77，未再触发后端断言。
+- 尚未完成 inertial-only MAP refinement、gravity tangent refinement 或 full VI-BA；当前 E 是后端兼容的 landmark 注入 v1。
 
 ### Milestone F：长期鲁棒性
 

@@ -539,15 +539,29 @@ bool SqrtKeypointVioEstimator<Scalar_>::integrateInitImuInterval(
   const Vec3 gyro_cov = calib.dicrete_time_gyro_noise_std().array().square();
 
   bool integrated = false;
+  typename ImuData<Scalar>::Ptr last_sample;
+  typename ImuData<Scalar>::Ptr next_sample;
   for (const auto& sample : init_imu_buffer) {
     if (!sample) continue;
     if (sample->t_ns <= start_t_ns) continue;
-    if (sample->t_ns > end_t_ns) break;
+    if (sample->t_ns > end_t_ns) {
+      next_sample = sample;
+      break;
+    }
     meas.integrate(*sample, accel_cov, gyro_cov);
+    last_sample = sample;
     integrated = true;
   }
 
-  return integrated && meas.get_dt_ns() > 0;
+  if (integrated && meas.get_start_t_ns() + meas.get_dt_ns() < end_t_ns) {
+    typename ImuData<Scalar>::Ptr boundary_sample = next_sample ? next_sample : last_sample;
+    if (!boundary_sample) return false;
+    ImuData<Scalar> end_sample = *boundary_sample;
+    end_sample.t_ns = end_t_ns;
+    meas.integrate(end_sample, accel_cov, gyro_cov);
+  }
+
+  return integrated && meas.get_dt_ns() == end_t_ns - start_t_ns;
 }
 
 template <class Scalar_>
@@ -779,7 +793,14 @@ SqrtKeypointVioEstimator<Scalar_>::computeVisualRigInit() const {
       candidate.frame_id = cand_t_ns;
       candidate.cam_id = candidate_obs.cam_id;
       candidate.inv_dist_visual = Scalar(1) / dist;
+      candidate.p_w_visual = p_w;
       candidate.observation_count = obs.size();
+      candidate.observations.reserve(obs.size());
+      for (const VisualTrackObservation& track_obs : obs) {
+        candidate.observations.emplace_back(
+            init_keyframe_buffer[track_obs.keyframe_idx]->t_ns,
+            track_obs.cam_id);
+      }
       if (accepted_reproj_count > 0) {
         candidate.reprojection_rmse_px = std::sqrt(
             accepted_error2 / static_cast<double>(accepted_reproj_count));
@@ -1025,55 +1046,26 @@ SqrtKeypointVioEstimator<Scalar_>::computeMetricInit(
     return result;
   }
 
-  if (config.vio_init_landmark_injection) {
-    std::vector<InitLandmarkCandidate> candidates =
-        init_visual_result.landmark_candidates;
-    std::sort(candidates.begin(), candidates.end(),
-              [](const InitLandmarkCandidate& a,
-                 const InitLandmarkCandidate& b) {
-                if (a.reprojection_rmse_px == b.reprojection_rmse_px) {
-                  return a.observation_count > b.observation_count;
-                }
-                return a.reprojection_rmse_px < b.reprojection_rmse_px;
-              });
-
-    const size_t max_landmarks = static_cast<size_t>(
-        std::max(0, config.vio_init_landmark_injection_max));
-    const size_t min_obs = static_cast<size_t>(
-        std::max(2, config.vio_init_landmark_injection_min_obs));
-    for (const InitLandmarkCandidate& candidate : candidates) {
-      if (result.pending_landmarks.size() >= max_landmarks) break;
-      if (candidate.frame_id != t_ns.back()) continue;
-      if (candidate.observation_count < min_obs) continue;
-      if (candidate.inv_dist_visual <= Scalar(0)) continue;
-
-      const Scalar inv_dist_metric =
-          candidate.inv_dist_visual / Scalar(result.scale);
-      if (!std::isfinite(static_cast<double>(inv_dist_metric)) ||
-          inv_dist_metric <= Scalar(0) ||
-          inv_dist_metric >
-              Scalar(config.vio_init_landmark_injection_max_inv_dist)) {
-        continue;
-      }
-
-      PendingInitLandmark pending;
-      pending.cam_id = candidate.cam_id;
-      pending.inv_dist = inv_dist_metric;
-      pending.observation_count = candidate.observation_count;
-      pending.reprojection_rmse_px = candidate.reprojection_rmse_px;
-      result.pending_landmarks.emplace(candidate.lm_id, pending);
-    }
-  }
-
   Eigen::Quaternion<Scalar> q_align = Eigen::Quaternion<Scalar>::FromTwoVectors(
       result.gravity_visual_w, g);
   q_align.normalize();
   const Sophus::SO3<Scalar> R_align(q_align.toRotationMatrix());
-  const SE3& T_last_v = init_visual_result.T_w_i_by_t_ns.at(t_ns.back());
-  result.T_w_i.so3() = R_align * T_last_v.so3();
-  result.T_w_i.translation() =
-      R_align * (Scalar(result.scale) * T_last_v.translation());
-  result.vel_w_i = R_align * vel_last;
+  for (size_t i = 0; i < pose_count; i++) {
+    const SE3& T_v = init_visual_result.T_w_i_by_t_ns.at(t_ns[i]);
+    SE3 T_metric;
+    T_metric.so3() = R_align * T_v.so3();
+    T_metric.translation() = R_align * (Scalar(result.scale) * T_v.translation());
+    result.T_w_i_by_t_ns[t_ns[i]] = T_metric;
+    result.vel_w_i_by_t_ns[t_ns[i]] =
+        R_align * x.template segment<3>(velocity_idx + static_cast<int>(3 * i));
+  }
+
+  const size_t backend_count =
+      std::min(t_ns.size(), std::max<size_t>(1, max_kfs));
+  result.backend_keyframe_t_ns.assign(t_ns.end() - backend_count, t_ns.end());
+
+  result.T_w_i = result.T_w_i_by_t_ns.at(t_ns.back());
+  result.vel_w_i = result.vel_w_i_by_t_ns.at(t_ns.back());
   result.t_ns = t_ns.back();
   result.ba = fallback_ba;
   result.accepted = true;
@@ -1222,7 +1214,8 @@ SqrtKeypointVioEstimator<Scalar_>::computeInitBootstrap(
     }
 
     if (config.vio_init_metric_initializer) {
-      const InitMetricResult metric_result = computeMetricInit(fallback_bg, fallback_ba);
+      init_metric_result = computeMetricInit(fallback_bg, fallback_ba);
+      const InitMetricResult& metric_result = init_metric_result;
       stats_sums_
           .add("vio_init_metric_accepted", metric_result.accepted ? 1.0 : 0.0)
           .format("bool");
@@ -1417,6 +1410,306 @@ void SqrtKeypointVioEstimator<Scalar_>::setupInitialState(
   initialized = true;
 }
 
+
+template <class Scalar_>
+bool SqrtKeypointVioEstimator<Scalar_>::setupInitialWindowState(
+    const InitMetricResult& metric_result, size_t imu_init_count,
+    const Vec3& accel_init, const Vec3& gyro_mean) {
+  if (!metric_result.accepted || metric_result.backend_keyframe_t_ns.empty()) {
+    return false;
+  }
+
+  T_w_i_init = metric_result.T_w_i;
+  init_state_t_ns = metric_result.t_ns;
+  init_vel_w_i = metric_result.vel_w_i;
+  init_bg = metric_result.bg;
+  init_ba = metric_result.ba;
+
+  frame_states.clear();
+  frame_poses.clear();
+  imu_meas.clear();
+  prev_opt_flow_res.clear();
+  kf_ids.clear();
+  num_points_kf.clear();
+  pending_init_landmarks.clear();
+
+  for (size_t i = 0; i < metric_result.backend_keyframe_t_ns.size(); i++) {
+    const int64_t t_ns = metric_result.backend_keyframe_t_ns[i];
+    const auto pose_it = metric_result.T_w_i_by_t_ns.find(t_ns);
+    const auto vel_it = metric_result.vel_w_i_by_t_ns.find(t_ns);
+    if (pose_it == metric_result.T_w_i_by_t_ns.end() ||
+        vel_it == metric_result.vel_w_i_by_t_ns.end()) {
+      return false;
+    }
+
+    frame_states[t_ns] = PoseVelBiasStateWithLin<Scalar>(
+        t_ns, pose_it->second, vel_it->second, metric_result.bg,
+        metric_result.ba, i == 0);
+    kf_ids.emplace(t_ns);
+    num_points_kf[t_ns] = 1;
+
+    for (const auto& frame : init_keyframe_buffer) {
+      if (!frame || frame->t_ns != t_ns) continue;
+      OpticalFlowResult::Ptr active_frame(new OpticalFlowResult(*frame));
+      if (config.optical_flow_rig_mode == "no_overlap_multicam") {
+        for (size_t cam_id = 0; cam_id < active_frame->observations.size();
+             cam_id++) {
+          if (cam_id < init_active_cams.size() && !init_active_cams[cam_id]) {
+            active_frame->observations[cam_id].clear();
+            if (cam_id < active_frame->pyramid_levels.size()) {
+              active_frame->pyramid_levels[cam_id].clear();
+            }
+          }
+        }
+      }
+      prev_opt_flow_res[t_ns] = active_frame;
+      break;
+    }
+
+    if (i > 0) {
+      IntegratedImuMeasurement<Scalar> meas;
+      const int64_t start_t_ns = metric_result.backend_keyframe_t_ns[i - 1];
+      if (!integrateInitImuInterval(start_t_ns, t_ns, metric_result.bg,
+                                    metric_result.ba, meas)) {
+        return false;
+      }
+      imu_meas[start_t_ns] = meas;
+    }
+  }
+
+  for (int64_t t_ns : metric_result.backend_keyframe_t_ns) {
+    if (prev_opt_flow_res.count(t_ns) == 0) return false;
+  }
+
+  last_state_t_ns = metric_result.backend_keyframe_t_ns.back();
+
+  marg_data.order.abs_order_map.clear();
+  marg_data.order.total_size = 0;
+  marg_data.order.items = 0;
+  const int64_t prior_t_ns = metric_result.backend_keyframe_t_ns.front();
+  marg_data.order.abs_order_map[prior_t_ns] =
+      std::make_pair(0, POSE_VEL_BIAS_SIZE);
+  marg_data.order.total_size = POSE_VEL_BIAS_SIZE;
+  marg_data.order.items = 1;
+  nullspace_marg_data.order = marg_data.order;
+
+  take_kf = false;
+  frames_after_kf = 0;
+
+  std::cout << "Setting up metric init window: keyframes "
+            << metric_result.backend_keyframe_t_ns.size() << " t_ns "
+            << last_state_t_ns << std::endl;
+  std::cout << "IMU init intervals " << metric_result.interval_count
+            << " imu_init_count " << imu_init_count << " accel_init "
+            << accel_init.transpose() << " gyro_mean "
+            << gyro_mean.transpose() << std::endl;
+  std::cout << "T_w_i\n" << T_w_i_init.matrix() << std::endl;
+  std::cout << "vel_w_i " << init_vel_w_i.transpose() << " bg "
+            << init_bg.transpose() << " ba " << init_ba.transpose()
+            << std::endl;
+
+  stats_sums_.add("vio_init_backend_keyframes",
+                  static_cast<double>(metric_result.backend_keyframe_t_ns.size()))
+      .format("count");
+  stats_sums_.add("vio_init_static_bootstrap", 0.0).format("bool");
+  stats_sums_.add("vio_init_bg_norm", static_cast<double>(init_bg.norm()))
+      .format("none");
+  stats_sums_.add("vio_init_ba_norm", static_cast<double>(init_ba.norm()))
+      .format("none");
+  stats_sums_.add("vio_init_accel_norm",
+                  static_cast<double>(accel_init.norm()))
+      .format("none");
+  stats_sums_.add("vio_init_gyro_norm",
+                  static_cast<double>(gyro_mean.norm()))
+      .format("none");
+
+  if (config.vio_init_landmark_injection) {
+    const size_t injected = injectInitWindowLandmarks(metric_result);
+    stats_sums_.add("vio_init_landmarks_injected",
+                    static_cast<double>(injected))
+        .format("count");
+  }
+
+  initialized = true;
+  return true;
+}
+
+template <class Scalar_>
+bool SqrtKeypointVioEstimator<Scalar_>::isBackendCompatibleLandmarkHost(
+    int64_t host_t_ns) const {
+  if (kf_ids.count(host_t_ns) == 0 || prev_opt_flow_res.count(host_t_ns) == 0) {
+    return false;
+  }
+
+  const auto order_it = marg_data.order.abs_order_map.find(host_t_ns);
+  if (order_it == marg_data.order.abs_order_map.end()) return true;
+
+  if (order_it->second.second == POSE_SIZE) {
+    const auto pose_it = frame_poses.find(host_t_ns);
+    return pose_it != frame_poses.end() && pose_it->second.isLinearized();
+  }
+  if (order_it->second.second == POSE_VEL_BIAS_SIZE) {
+    const auto state_it = frame_states.find(host_t_ns);
+    return state_it != frame_states.end() && state_it->second.isLinearized();
+  }
+  return false;
+}
+
+template <class Scalar_>
+size_t SqrtKeypointVioEstimator<Scalar_>::injectInitWindowLandmarks(
+    const InitMetricResult& metric_result) {
+  if (!config.vio_init_landmark_injection || !metric_result.accepted ||
+      metric_result.backend_keyframe_t_ns.empty()) {
+    return 0;
+  }
+
+  std::set<int64_t> backend_kfs(metric_result.backend_keyframe_t_ns.begin(),
+                                metric_result.backend_keyframe_t_ns.end());
+  std::vector<InitLandmarkCandidate> candidates =
+      init_visual_result.landmark_candidates;
+  std::sort(candidates.begin(), candidates.end(),
+            [](const InitLandmarkCandidate& a,
+               const InitLandmarkCandidate& b) {
+              if (a.reprojection_rmse_px == b.reprojection_rmse_px) {
+                return a.observation_count > b.observation_count;
+              }
+              return a.reprojection_rmse_px < b.reprojection_rmse_px;
+            });
+
+  const size_t max_landmarks = static_cast<size_t>(
+      std::max(0, config.vio_init_landmark_injection_max));
+  const size_t min_obs = static_cast<size_t>(
+      std::max(2, config.vio_init_landmark_injection_min_obs));
+
+  size_t injected = 0;
+  size_t skipped_bad_depth = 0;
+  size_t skipped_host = 0;
+  size_t skipped_low_obs = 0;
+
+  const Sophus::SO3<Scalar> R_align(
+      Eigen::Quaternion<Scalar>::FromTwoVectors(metric_result.gravity_visual_w,
+                                                g)
+          .normalized()
+          .toRotationMatrix());
+
+  for (const InitLandmarkCandidate& candidate : candidates) {
+    if (injected >= max_landmarks) break;
+    if (lmdb.landmarkExists(candidate.lm_id)) continue;
+
+    std::vector<TimeCamId> obs_tcid;
+    obs_tcid.reserve(candidate.observations.size());
+    for (const TimeCamId& tcid : candidate.observations) {
+      if (backend_kfs.count(tcid.frame_id) == 0) continue;
+      const auto frame_it = prev_opt_flow_res.find(tcid.frame_id);
+      if (frame_it == prev_opt_flow_res.end() || !frame_it->second) continue;
+      if (tcid.cam_id >= frame_it->second->observations.size()) continue;
+      if (frame_it->second->observations[tcid.cam_id].count(candidate.lm_id) ==
+          0) {
+        continue;
+      }
+      obs_tcid.emplace_back(tcid);
+    }
+
+    if (obs_tcid.size() < min_obs) {
+      skipped_low_obs++;
+      continue;
+    }
+
+    const Vec4 p_w_metric = [&]() {
+      Vec4 p;
+      p.template head<3>() =
+          R_align *
+          (Scalar(metric_result.scale) *
+           candidate.p_w_visual.template head<3>() / candidate.p_w_visual[3]);
+      p[3] = Scalar(1);
+      return p;
+    }();
+
+    bool found_host = false;
+    TimeCamId host_tcid;
+    Vec4 host_point = Vec4::Zero();
+    for (auto it = obs_tcid.rbegin(); it != obs_tcid.rend(); ++it) {
+      if (!isBackendCompatibleLandmarkHost(it->frame_id)) {
+        continue;
+      }
+      if (metric_result.T_w_i_by_t_ns.count(it->frame_id) == 0 ||
+          it->cam_id >= calib.T_i_c.size()) {
+        continue;
+      }
+      const SE3 T_w_c =
+          metric_result.T_w_i_by_t_ns.at(it->frame_id) * calib.T_i_c[it->cam_id];
+      host_point = T_w_c.inverse().matrix() * p_w_metric;
+      const Scalar dist = host_point.template head<3>().norm();
+      if (!host_point.array().isFinite().all() || host_point.z() <= Scalar(1e-6) ||
+          dist <= Scalar(1e-6)) {
+        skipped_bad_depth++;
+        continue;
+      }
+      const Scalar inv_dist = Scalar(1) / dist;
+      if (inv_dist <= Scalar(0) ||
+          inv_dist > Scalar(config.vio_init_landmark_injection_max_inv_dist)) {
+        skipped_bad_depth++;
+        continue;
+      }
+      host_point.template head<3>() /= dist;
+      host_point[3] = inv_dist;
+      host_tcid = *it;
+      found_host = true;
+      break;
+    }
+
+    if (!found_host) {
+      skipped_host++;
+      continue;
+    }
+
+    Keypoint<Scalar> kpt_pos;
+    kpt_pos.host_kf_id = host_tcid;
+    kpt_pos.direction = StereographicParam<Scalar>::project(host_point);
+    kpt_pos.inv_dist = host_point[3];
+    lmdb.addLandmark(candidate.lm_id, kpt_pos);
+
+    size_t added_obs = 0;
+    for (const TimeCamId& tcid : obs_tcid) {
+      const auto frame_it = prev_opt_flow_res.find(tcid.frame_id);
+      if (frame_it == prev_opt_flow_res.end() || !frame_it->second ||
+          tcid.cam_id >= frame_it->second->observations.size()) {
+        continue;
+      }
+      const auto obs_it =
+          frame_it->second->observations[tcid.cam_id].find(candidate.lm_id);
+      if (obs_it == frame_it->second->observations[tcid.cam_id].end()) continue;
+
+      KeypointObservation<Scalar> kobs;
+      kobs.kpt_id = candidate.lm_id;
+      kobs.pos = obs_it->second.translation().template cast<Scalar>();
+      lmdb.addObservation(tcid, kobs);
+      added_obs++;
+    }
+
+    if (added_obs < min_obs) {
+      lmdb.removeLandmark(candidate.lm_id);
+      skipped_low_obs++;
+      continue;
+    }
+
+    num_points_kf[host_tcid.frame_id]++;
+    injected++;
+  }
+
+  stats_sums_.add("vio_init_landmarks_skipped_bad_depth",
+                  static_cast<double>(skipped_bad_depth))
+      .format("count");
+  stats_sums_.add("vio_init_landmarks_skipped_host_not_backfilled",
+                  static_cast<double>(skipped_host))
+      .format("count");
+  stats_sums_.add("vio_init_landmarks_skipped_low_obs",
+                  static_cast<double>(skipped_low_obs))
+      .format("count");
+
+  return injected;
+}
+
 template <class Scalar_>
 void SqrtKeypointVioEstimator<Scalar_>::initialize(
     int64_t t_ns, const Sophus::SE3d& T_w_i, const Eigen::Vector3d& vel_w_i,
@@ -1562,9 +1855,18 @@ void SqrtKeypointVioEstimator<Scalar_>::initialize(const Eigen::Vector3d& bg_,
                                                         Vec3::UnitZ()));
         }
 
-        setupInitialState(bootstrap_t_ns, T_w_i_init_local, vel_w_i_init,
-                          bg_for_init, ba_for_init, imu_init_count, accel_init,
-                          gyro_mean, static_bootstrap);
+        if (metric_bootstrap) {
+          if (!setupInitialWindowState(init_metric_result, imu_init_count,
+                                       accel_init, gyro_mean)) {
+            prev_frame.reset();
+            meas.reset();
+            continue;
+          }
+        } else {
+          setupInitialState(bootstrap_t_ns, T_w_i_init_local, vel_w_i_init,
+                            bg_for_init, ba_for_init, imu_init_count, accel_init,
+                            gyro_mean, static_bootstrap);
+        }
       }
 
       if (prev_frame) {
@@ -1665,6 +1967,10 @@ size_t SqrtKeypointVioEstimator<Scalar_>::injectPendingInitLandmarks(
   // later frame observes the same track so the landmark starts with a real
   // target residual.
   if (active_opt_flow_meas->t_ns == init_state_t_ns) return 0;
+
+  if (!isBackendCompatibleLandmarkHost(init_state_t_ns)) {
+    return 0;
+  }
 
   const auto host_frame_it = prev_opt_flow_res.find(init_state_t_ns);
   if (host_frame_it == prev_opt_flow_res.end() || !host_frame_it->second) {
@@ -2511,6 +2817,7 @@ void SqrtKeypointVioEstimator<Scalar_>::marginalize(
     for (const int64_t id : states_to_marg_vel_bias) {
       const PoseVelBiasStateWithLin<Scalar>& state = frame_states.at(id);
       PoseStateWithLin<Scalar> pose(state);
+      if (!pose.isLinearized()) pose.setLinTrue();
 
       frame_poses[id] = pose;
       frame_states.erase(id);

@@ -44,7 +44,7 @@
         "config.vio_init_visual_max_reproj_rmse_px": 3.0,
         "config.vio_init_visual_max_iterations": 10,
         "config.vio_init_metric_initializer": true,
-        "config.vio_init_landmark_injection": false,
+        "config.vio_init_landmark_injection": true,
         "config.vio_init_landmark_injection_max": 200,
         "config.vio_init_landmark_injection_min_obs": 4,
         "config.vio_init_landmark_injection_max_inv_dist": 3.0,

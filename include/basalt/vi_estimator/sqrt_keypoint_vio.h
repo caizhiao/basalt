@@ -257,6 +257,8 @@ class SqrtKeypointVioEstimator : public VioEstimatorBase,
     int64_t frame_id = 0;
     size_t cam_id = 0;
     Scalar inv_dist_visual = 0;
+    Vec4 p_w_visual = Vec4::Zero();
+    std::vector<TimeCamId> observations;
     size_t observation_count = 0;
     double reprojection_rmse_px = 0.0;
   };
@@ -300,6 +302,9 @@ class SqrtKeypointVioEstimator : public VioEstimatorBase,
     double condition = 0.0;
     size_t interval_count = 0;
     std::unordered_map<KeypointId, PendingInitLandmark> pending_landmarks;
+    Eigen::aligned_map<int64_t, SE3> T_w_i_by_t_ns;
+    Eigen::aligned_map<int64_t, Vec3> vel_w_i_by_t_ns;
+    std::vector<int64_t> backend_keyframe_t_ns;
   };
 
   bool useBufferedInit() const;
@@ -321,6 +326,11 @@ class SqrtKeypointVioEstimator : public VioEstimatorBase,
   VisualRigInitResult computeVisualRigInit() const;
   InitMetricResult computeMetricInit(const Vec3& fallback_bg,
                                      const Vec3& fallback_ba) const;
+  bool setupInitialWindowState(const InitMetricResult& metric_result,
+                               size_t imu_init_count, const Vec3& accel_init,
+                               const Vec3& gyro_mean);
+  bool isBackendCompatibleLandmarkHost(int64_t host_t_ns) const;
+  size_t injectInitWindowLandmarks(const InitMetricResult& metric_result);
   size_t injectPendingInitLandmarks(
       const OpticalFlowResult::Ptr& active_opt_flow_meas);
   void setupInitialState(int64_t t_ns, const SE3& T_w_i, const Vec3& vel_w_i,
@@ -371,6 +381,7 @@ class SqrtKeypointVioEstimator : public VioEstimatorBase,
   std::vector<char> init_active_cams;
   int init_reference_cam = -1;
   VisualRigInitResult init_visual_result;
+  InitMetricResult init_metric_result;
   std::unordered_map<KeypointId, PendingInitLandmark> pending_init_landmarks;
 
   VioConfig config;
