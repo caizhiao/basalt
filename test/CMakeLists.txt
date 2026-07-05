@@ -19,6 +19,9 @@ target_link_libraries(test_linearization GTest::gtest GTest::gtest_main basalt)
 add_executable(test_patch src/test_patch.cpp)
 target_link_libraries(test_patch GTest::gtest GTest::gtest_main basalt)
 
+add_executable(test_x3_offset_remap src/test_x3_offset_remap.cpp)
+target_link_libraries(test_x3_offset_remap GTest::gtest GTest::gtest_main basalt)
+
 set(BASALT_TEST_INCLUDE_DIRS
     ${CMAKE_SOURCE_DIR}/include
     ${CMAKE_SOURCE_DIR}/include/basalt/utils)
@@ -44,3 +47,4 @@ gtest_add_tests(TARGET test_nfr AUTO)
 gtest_add_tests(TARGET test_qr AUTO)
 gtest_add_tests(TARGET test_linearization AUTO)
 gtest_add_tests(TARGET test_patch AUTO)
+gtest_add_tests(TARGET test_x3_offset_remap AUTO)

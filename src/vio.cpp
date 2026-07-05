@@ -84,6 +84,7 @@ void draw_plots();
 void drain_vio_plot_queue();
 basalt::VioVisualizationData::Ptr get_vis_data_snapshot(int64_t t_ns);
 void select_single_camera_calibration(size_t cam_id);
+std::vector<basalt::X3DoubleSphere> getCalibrationDsCameras();
 void alignButton();
 void alignDeviceButton();
 void saveTrajectoryButton();
@@ -150,7 +151,7 @@ size_t last_frame_processed = 0;
 tbb::concurrent_unordered_map<int64_t, int, std::hash<int64_t>> timestamp_to_id;
 
 std::mutex m;
-std::condition_variable cv;
+std::condition_variable input_cv;
 bool step_by_step = false;
 size_t max_frames = 0;
 std::mutex vio_state_mutex;
@@ -216,7 +217,7 @@ void feed_images() {
 
     if (step_by_step) {
       std::unique_lock<std::mutex> lk(m);
-      cv.wait(lk, [&]() { return !step_by_step || show_frame >= int(i); });
+      input_cv.wait(lk, [&]() { return !step_by_step || show_frame >= int(i); });
     }
 
     basalt::OpticalFlowInput::Ptr data(new basalt::OpticalFlowInput);
@@ -269,6 +270,17 @@ int main(int argc, char** argv) {
   double x3_resize_ratio = 0.25;
   std::string x3_time_reference = "exposure_center";
   int64_t x3_cam_time_offset_ns = 0;
+  std::string x3_remap_model = "none";
+  int x3_ds_width = 1280;
+  int x3_ds_height = 1280;
+  std::string x3_ds_mode = "ucm_like";
+  double x3_ds_xi = 0.0;
+  double x3_ds_alpha = 0.001;
+  double x3_ds_min_f = 120.0;
+  double x3_ds_max_f = 1800.0;
+  int x3_ds_valid_margin_px = 12;
+  double x3_ds_min_valid_fraction = 0.999;
+  double x3_ds_safety_scale = 1.02;
 
   CLI::App app{"App description"};
 
@@ -309,6 +321,28 @@ int main(int argc, char** argv) {
                  "X3 image timestamp mode: exposure_center or frame_pts.");
   app.add_option("--x3-cam-time-offset-ns", x3_cam_time_offset_ns,
                  "Additional camera-to-IMU time offset in nanoseconds for dataset-type x3.");
+  app.add_option("--x3-remap-model", x3_remap_model,
+                 "Online X3 image remap model for dataset-type x3: none or ds_remap.");
+  app.add_option("--x3-ds-width", x3_ds_width,
+                 "Virtual DoubleSphere remap image width for --x3-remap-model=ds_remap.");
+  app.add_option("--x3-ds-height", x3_ds_height,
+                 "Virtual DoubleSphere remap image height for --x3-remap-model=ds_remap.");
+  app.add_option("--x3-ds-mode", x3_ds_mode,
+                 "Virtual DS parameter mode: ucm_like, safe_default, or manual.");
+  app.add_option("--x3-ds-xi", x3_ds_xi,
+                 "Manual virtual DS xi when --x3-ds-mode=manual.");
+  app.add_option("--x3-ds-alpha", x3_ds_alpha,
+                 "Virtual DS alpha; used directly for ucm_like/manual.");
+  app.add_option("--x3-ds-min-f", x3_ds_min_f,
+                 "Minimum focal length for virtual DS focal search.");
+  app.add_option("--x3-ds-max-f", x3_ds_max_f,
+                 "Maximum focal length for virtual DS focal search.");
+  app.add_option("--x3-ds-valid-margin-px", x3_ds_valid_margin_px,
+                 "Raw-image margin required for valid remap pixels.");
+  app.add_option("--x3-ds-min-valid-fraction", x3_ds_min_valid_fraction,
+                 "Minimum sampled valid fraction during DS focal search.");
+  app.add_option("--x3-ds-safety-scale", x3_ds_safety_scale,
+                 "Scale applied to the chosen DS focal length.");
 
   try {
     app.parse(argc, argv);
@@ -349,12 +383,40 @@ int main(int argc, char** argv) {
       x3_options.resize_ratio = x3_resize_ratio;
       x3_options.time_reference = x3_time_reference;
       x3_options.cam_time_offset_ns = x3_cam_time_offset_ns;
+      x3_options.remap_model = x3_remap_model;
+      x3_options.ds_width = x3_ds_width;
+      x3_options.ds_height = x3_ds_height;
+      x3_options.ds_mode = x3_ds_mode;
+      x3_options.ds_xi = x3_ds_xi;
+      x3_options.ds_alpha = x3_ds_alpha;
+      x3_options.ds_focal_search.min_f = x3_ds_min_f;
+      x3_options.ds_focal_search.max_f = x3_ds_max_f;
+      x3_options.ds_focal_search.valid_margin_px = x3_ds_valid_margin_px;
+      x3_options.ds_focal_search.min_valid_fraction = x3_ds_min_valid_fraction;
+      x3_options.ds_focal_search.safety_scale = x3_ds_safety_scale;
+      if (x3_remap_model == "ds_remap") {
+        x3_options.calibration_ds_cameras = getCalibrationDsCameras();
+      }
       basalt::X3IO::setOptions(x3_options);
     } else if (dataset_type == "x3_jpeg") {
       basalt::X3JpegIO::Options x3_jpeg_options;
       if (x3_cam_index >= 0) {
         select_single_camera_calibration(static_cast<size_t>(x3_cam_index));
         x3_jpeg_options.cam_indices.emplace_back(x3_cam_index);
+      }
+      x3_jpeg_options.remap_model = x3_remap_model;
+      x3_jpeg_options.ds_width = x3_ds_width;
+      x3_jpeg_options.ds_height = x3_ds_height;
+      x3_jpeg_options.ds_mode = x3_ds_mode;
+      x3_jpeg_options.ds_xi = x3_ds_xi;
+      x3_jpeg_options.ds_alpha = x3_ds_alpha;
+      x3_jpeg_options.ds_focal_search.min_f = x3_ds_min_f;
+      x3_jpeg_options.ds_focal_search.max_f = x3_ds_max_f;
+      x3_jpeg_options.ds_focal_search.valid_margin_px = x3_ds_valid_margin_px;
+      x3_jpeg_options.ds_focal_search.min_valid_fraction = x3_ds_min_valid_fraction;
+      x3_jpeg_options.ds_focal_search.safety_scale = x3_ds_safety_scale;
+      if (x3_remap_model == "ds_remap") {
+        x3_jpeg_options.calibration_ds_cameras = getCalibrationDsCameras();
       }
       basalt::X3JpegIO::setOptions(x3_jpeg_options);
     }
@@ -981,6 +1043,46 @@ void select_single_camera_calibration(size_t cam_id) {
             << " for mono VIO" << std::endl;
 }
 
+std::vector<basalt::X3DoubleSphere> getCalibrationDsCameras() {
+  if (calib.intrinsics.size() != calib.resolution.size()) {
+    std::cerr << "X3IO: DS remap requires matching calibration intrinsics and resolutions, got "
+              << calib.intrinsics.size() << " intrinsics and "
+              << calib.resolution.size() << " resolutions" << std::endl;
+    std::abort();
+  }
+
+  std::vector<basalt::X3DoubleSphere> result;
+  result.reserve(calib.intrinsics.size());
+  for (size_t cam_id = 0; cam_id < calib.intrinsics.size(); ++cam_id) {
+    if (calib.intrinsics[cam_id].getName() != "ds") {
+      std::cerr << "X3IO: --x3-remap-model=ds_remap requires calibration camera "
+                << cam_id << " to use ds intrinsics, got "
+                << calib.intrinsics[cam_id].getName() << std::endl;
+      std::abort();
+    }
+
+    const Eigen::VectorXd params = calib.intrinsics[cam_id].getParam();
+    if (params.size() != 6) {
+      std::cerr << "X3IO: DS calibration camera " << cam_id
+                << " has " << params.size() << " parameters, expected 6"
+                << std::endl;
+      std::abort();
+    }
+
+    basalt::X3DoubleSphere ds;
+    ds.width = calib.resolution[cam_id].x();
+    ds.height = calib.resolution[cam_id].y();
+    ds.fx = params[0];
+    ds.fy = params[1];
+    ds.cx = params[2];
+    ds.cy = params[3];
+    ds.xi = params[4];
+    ds.alpha = params[5];
+    result.emplace_back(ds);
+  }
+  return result;
+}
+
 basalt::VioVisualizationData::Ptr get_vis_data_snapshot(int64_t t_ns) {
   auto it = vis_map.find(t_ns);
   if (it == vis_map.end()) return nullptr;
@@ -992,7 +1094,7 @@ bool next_step() {
   if (show_frame < int(vio_dataset->get_image_timestamps().size()) - 1) {
     show_frame = show_frame + 1;
     show_frame.Meta().gui_changed = true;
-    cv.notify_one();
+    input_cv.notify_one();
     return true;
   } else {
     return false;

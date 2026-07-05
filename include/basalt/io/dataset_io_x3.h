@@ -7,6 +7,7 @@ https://gitlab.com/VladyslavUsenko/basalt.git
 #pragma once
 
 #include <basalt/io/dataset_io.h>
+#include <basalt/io/x3_offset_remap.h>
 #include <basalt/utils/filesystem.h>
 
 #include <mutex>
@@ -24,6 +25,14 @@ class X3VioDataset : public VioDataset {
     double resize_ratio = 0.25;
     std::string time_reference = "exposure_center";
     int64_t cam_time_offset_ns = 0;
+    std::string remap_model = "none";
+    int ds_width = 1280;
+    int ds_height = 1280;
+    std::string ds_mode = "ucm_like";
+    double ds_xi = 0.0;
+    double ds_alpha = 0.001;
+    X3FocalSearchOptions ds_focal_search;
+    std::vector<X3DoubleSphere> calibration_ds_cameras;
   };
 
   explicit X3VioDataset(const Options& options);
@@ -67,6 +76,8 @@ class X3VioDataset : public VioDataset {
   int src_height = 0;
   int dst_width = 0;
   int dst_height = 0;
+  X3DoubleSphere ds_camera;
+  X3RemapMaps remap_maps;
 
   std::vector<int64_t> image_timestamps;
   std::unordered_map<int64_t, size_t> timestamp_to_frame;
@@ -86,6 +97,14 @@ class X3JpegVioDataset : public VioDataset {
  public:
   struct Options {
     std::vector<int> cam_indices;
+    std::string remap_model = "none";
+    int ds_width = 1280;
+    int ds_height = 1280;
+    std::string ds_mode = "ucm_like";
+    double ds_xi = 0.0;
+    double ds_alpha = 0.001;
+    X3FocalSearchOptions ds_focal_search;
+    std::vector<X3DoubleSphere> calibration_ds_cameras;
   };
 
   explicit X3JpegVioDataset(const Options& options);
@@ -128,6 +147,8 @@ class X3JpegVioDataset : public VioDataset {
   std::vector<int64_t> image_timestamps;
   std::vector<std::unordered_map<int64_t, std::string>> image_paths;
   std::vector<std::unordered_map<int64_t, double>> exposure_s;
+  std::vector<X3DoubleSphere> ds_cameras;
+  std::vector<X3RemapMaps> remap_maps;
 
   Eigen::aligned_vector<AccelData> accel_data;
   Eigen::aligned_vector<GyroData> gyro_data;

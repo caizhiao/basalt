@@ -32,6 +32,7 @@ https://gitlab.com/VladyslavUsenko/basalt.git
 #include <Eigen/Geometry>
 
 #include <basalt/utils/filesystem.h>
+#include <basalt/io/x3_offset_remap.h>
 
 namespace {
 
@@ -58,6 +59,17 @@ struct Options {
   double robust_huber_px = 2.0;
   int max_iters = 60;
   bool overwrite = false;
+  std::string camera_model = "kb4";
+  int ds_width = 1280;
+  int ds_height = 1280;
+  std::string ds_mode = "ucm_like";
+  double ds_xi = 0.0;
+  double ds_alpha = 0.001;
+  double ds_min_f = 120.0;
+  double ds_max_f = 1800.0;
+  int ds_valid_margin_px = 12;
+  double ds_min_valid_fraction = 0.999;
+  double ds_safety_scale = 1.02;
 };
 
 struct CameraExport {
@@ -345,6 +357,53 @@ std::vector<X3V3Lens> parseV3Offset(const std::string& offset, std::string& flag
   }
   flag = parts.back();
   return lenses;
+}
+
+X3V3Lens scaleLensToImage(const X3V3Lens& lens, int width, int height) {
+  if (lens.height <= 0 || width <= 0 || height <= 0) {
+    throw std::runtime_error("Cannot scale X3 V3 lens with non-positive dimensions");
+  }
+
+  X3V3Lens out = lens;
+  const double crop_size = static_cast<double>(lens.height);
+  const double crop_x = lens.cx - 0.5 * crop_size;
+  const double crop_y = lens.cy - 0.5 * crop_size;
+  const double sx = static_cast<double>(width) / crop_size;
+  const double sy = static_cast<double>(height) / crop_size;
+
+  out.fx = lens.fx * sx;
+  out.fy = lens.fy * sy;
+  out.cx = (lens.cx - crop_x) * sx;
+  out.cy = (lens.cy - crop_y) * sy;
+  out.width = width;
+  out.height = height;
+  return out;
+}
+
+std::vector<X3V3Lens> scaleLensesToImage(const std::vector<X3V3Lens>& lenses,
+                                         int width, int height) {
+  std::vector<X3V3Lens> scaled;
+  scaled.reserve(lenses.size());
+  for (const auto& lens : lenses) {
+    scaled.emplace_back(scaleLensToImage(lens, width, height));
+  }
+  return scaled;
+}
+
+std::string serializeV3Offset(const std::vector<X3V3Lens>& lenses,
+                              const std::string& flag) {
+  std::ostringstream os;
+  os << std::setprecision(17);
+  os << lenses.size();
+  for (const auto& l : lenses) {
+    os << '_' << l.xi << '_' << l.fx << '_' << l.fy << '_' << l.cx << '_'
+       << l.cy << '_' << l.yaw << '_' << l.pitch << '_' << l.roll << '_'
+       << l.tx << '_' << l.ty << '_' << l.tz << '_' << l.k1 << '_' << l.k2
+       << '_' << l.k3 << '_' << l.p1 << '_' << l.p2 << '_' << l.width << '_'
+       << l.height << '_' << l.lens_type;
+  }
+  os << '_' << flag;
+  return os.str();
 }
 
 TargetMapping makeMapping(const X3V3Lens& lens, int target_width,
@@ -782,18 +841,60 @@ void validateCameraSelection(const std::vector<CameraExport>& cameras,
   }
 }
 
+
+basalt::X3V3Lens toSharedLens(const X3V3Lens& lens) {
+  basalt::X3V3Lens out;
+  out.xi = lens.xi;
+  out.fx = lens.fx;
+  out.fy = lens.fy;
+  out.cx = lens.cx;
+  out.cy = lens.cy;
+  out.yaw = lens.yaw;
+  out.pitch = lens.pitch;
+  out.roll = lens.roll;
+  out.tx = lens.tx;
+  out.ty = lens.ty;
+  out.tz = lens.tz;
+  out.k1 = lens.k1;
+  out.k2 = lens.k2;
+  out.k3 = lens.k3;
+  out.p1 = lens.p1;
+  out.p2 = lens.p2;
+  out.width = lens.width;
+  out.height = lens.height;
+  out.lens_type = lens.lens_type;
+  return out;
+}
+
+basalt::X3FocalSearchOptions makeDsFocalSearchOptions(const Options& options) {
+  basalt::X3FocalSearchOptions search;
+  search.min_f = options.ds_min_f;
+  search.max_f = options.ds_max_f;
+  search.valid_margin_px = options.ds_valid_margin_px;
+  search.min_valid_fraction = options.ds_min_valid_fraction;
+  search.safety_scale = options.ds_safety_scale;
+  return search;
+}
+
+struct CameraIntrinsicsOut {
+  bool is_ds = false;
+  Kb4FitResult kb4;
+  basalt::X3DoubleSphere ds;
+  double ds_valid_fraction = 0.0;
+};
+
 CalibrationDiagnostics writeCalibrationJson(
     const fs::path& output_path, const std::vector<CameraExport>& cameras,
-    const std::vector<X3V3Lens>& lenses, int target_width, int target_height,
-    double imu_update_rate_hz, int64_t cam_time_offset_ns,
-    const Options& options) {
+    const std::vector<X3V3Lens>& lenses, int src_width, int src_height,
+    int target_width, int target_height, double imu_update_rate_hz,
+    int64_t cam_time_offset_ns, const Options& options) {
   validateCameraSelection(cameras, lenses);
   const Eigen::Matrix3d R_imu_body = adjustedRImuBody(lenses);
 
   std::ofstream os(output_path / "calibration.json");
   if (!os.is_open()) throw std::runtime_error("Unable to write calibration.json");
 
-  std::vector<Kb4FitResult> intrinsics;
+  std::vector<CameraIntrinsicsOut> intrinsics;
   std::vector<BasaltCameraExtrinsic> extrinsics;
   intrinsics.reserve(cameras.size());
   extrinsics.reserve(cameras.size());
@@ -802,22 +903,48 @@ CalibrationDiagnostics writeCalibrationJson(
     const size_t physical_cam_id = static_cast<size_t>(camera.cam_index);
     const X3V3Lens& lens = lenses.at(physical_cam_id);
 
-    intrinsics.emplace_back(
-        fitKb4(lens, makeMapping(lens, target_width, target_height),
-               options));
+    CameraIntrinsicsOut intr;
+    if (options.camera_model == "kb4") {
+      intr.kb4 = fitKb4(lens, makeMapping(lens, target_width, target_height),
+                        options);
+      const auto& fit = intr.kb4;
+      std::cout << "KB4 fit cam" << camera.cam_index << ": samples="
+                << fit.samples << " iterations=" << fit.iterations
+                << " initial_rms_px=" << fit.initial_error.rms_px
+                << " final_rms_px=" << fit.final_error.rms_px
+                << " median_px=" << fit.final_error.median_px
+                << " max_px=" << fit.final_error.max_px
+                << " robust_cost=" << fit.initial_cost << "->" << fit.final_cost
+                << std::endl;
+    } else if (options.camera_model == "ds_remap") {
+      intr.is_ds = true;
+      const basalt::X3V3Lens raw_lens = basalt::scaleX3LensToImage(
+          toSharedLens(lens), src_width, src_height);
+      intr.ds = basalt::makeDefaultX3DoubleSphere(
+          raw_lens, target_width, target_height, options.ds_mode, options.ds_xi,
+          options.ds_alpha);
+      const basalt::X3FocalSearchOptions search =
+          makeDsFocalSearchOptions(options);
+      intr.ds = basalt::chooseX3DoubleSphereFocal(
+          intr.ds, raw_lens, Eigen::Matrix3d::Identity(), search);
+      const basalt::X3RemapMaps maps = basalt::buildX3OffsetToDsRemap(
+          raw_lens, intr.ds, Eigen::Matrix3d::Identity(), search.valid_margin_px);
+      intr.ds_valid_fraction = maps.valid_fraction;
+      std::cout << "DS remap cam" << camera.cam_index << ": raw=" << src_width
+                << "x" << src_height << " virtual=" << intr.ds.width << "x"
+                << intr.ds.height << " fx=" << intr.ds.fx
+                << " fy=" << intr.ds.fy << " cx=" << intr.ds.cx
+                << " cy=" << intr.ds.cy << " xi=" << intr.ds.xi
+                << " alpha=" << intr.ds.alpha
+                << " valid_fraction=" << intr.ds_valid_fraction << std::endl;
+    } else {
+      throw std::runtime_error("Unsupported --x3-camera-model: " +
+                               options.camera_model);
+    }
+
+    intrinsics.emplace_back(intr);
     extrinsics.emplace_back(
         v3LensToBasaltTic(lens, physical_cam_id, lenses.size(), R_imu_body));
-
-    const auto& fit = intrinsics.back();
-    std::cout << "KB4 fit cam" << camera.cam_index << ": samples="
-              << fit.samples
-              << " iterations=" << fit.iterations
-              << " initial_rms_px=" << fit.initial_error.rms_px
-              << " final_rms_px=" << fit.final_error.rms_px
-              << " median_px=" << fit.final_error.median_px
-              << " max_px=" << fit.final_error.max_px
-              << " robust_cost=" << fit.initial_cost << "->" << fit.final_cost
-              << std::endl;
   }
 
   CalibrationDiagnostics diagnostics;
@@ -864,13 +991,22 @@ CalibrationDiagnostics writeCalibrationJson(
 
   os << "    \"intrinsics\": [\n";
   for (size_t i = 0; i < intrinsics.size(); ++i) {
-    const auto& p = intrinsics[i].params;
-    os << "      {\"camera_type\": \"kb4\", \"intrinsics\": {"
-       << "\"fx\": " << p[0] << ", \"fy\": " << p[1]
-       << ", \"cx\": " << p[2] << ", \"cy\": " << p[3]
-       << ", \"k1\": " << p[4] << ", \"k2\": " << p[5]
-       << ", \"k3\": " << p[6] << ", \"k4\": " << p[7]
-       << "}}";
+    if (intrinsics[i].is_ds) {
+      const auto& ds = intrinsics[i].ds;
+      os << "      {\"camera_type\": \"ds\", \"intrinsics\": {"
+         << "\"fx\": " << ds.fx << ", \"fy\": " << ds.fy
+         << ", \"cx\": " << ds.cx << ", \"cy\": " << ds.cy
+         << ", \"xi\": " << ds.xi << ", \"alpha\": " << ds.alpha
+         << "}}";
+    } else {
+      const auto& p = intrinsics[i].kb4.params;
+      os << "      {\"camera_type\": \"kb4\", \"intrinsics\": {"
+         << "\"fx\": " << p[0] << ", \"fy\": " << p[1]
+         << ", \"cx\": " << p[2] << ", \"cy\": " << p[3]
+         << ", \"k1\": " << p[4] << ", \"k2\": " << p[5]
+         << ", \"k3\": " << p[6] << ", \"k4\": " << p[7]
+         << "}}";
+    }
     os << (i + 1 == intrinsics.size() ? "\n" : ",\n");
   }
   os << "    ],\n";
@@ -906,6 +1042,47 @@ void writeV3OffsetFile(const fs::path& output_path, const std::string& v3_offset
   std::ofstream os(output_path / "x3_v3_offset.txt");
   if (!os.is_open()) throw std::runtime_error("Unable to write x3_v3_offset.txt");
   os << v3_offset << '\n';
+}
+
+
+void writeV3OffsetJson(const fs::path& output_path,
+                       const std::vector<X3V3Lens>& lenses,
+                       const std::string& v3_flag) {
+  std::ofstream os(output_path / "x3_v3_offset.json");
+  if (!os.is_open()) {
+    throw std::runtime_error("Unable to write x3_v3_offset.json");
+  }
+
+  os << std::setprecision(17);
+  os << "{\n  \"v3_flag\": \"" << jsonEscape(v3_flag) << "\",\n";
+  os << "  \"lenses\": [\n";
+  for (size_t i = 0; i < lenses.size(); ++i) {
+    const auto& l = lenses[i];
+    os << "    {"
+       << "\"cam_index\": " << i
+       << ", \"xi\": " << l.xi
+       << ", \"fx\": " << l.fx
+       << ", \"fy\": " << l.fy
+       << ", \"cx\": " << l.cx
+       << ", \"cy\": " << l.cy
+       << ", \"yaw\": " << l.yaw
+       << ", \"pitch\": " << l.pitch
+       << ", \"roll\": " << l.roll
+       << ", \"tx\": " << l.tx
+       << ", \"ty\": " << l.ty
+       << ", \"tz\": " << l.tz
+       << ", \"k1\": " << l.k1
+       << ", \"k2\": " << l.k2
+       << ", \"k3\": " << l.k3
+       << ", \"p1\": " << l.p1
+       << ", \"p2\": " << l.p2
+       << ", \"width\": " << l.width
+       << ", \"height\": " << l.height
+       << ", \"lens_type\": " << l.lens_type
+       << "}";
+    os << (i + 1 == lenses.size() ? "\n" : ",\n");
+  }
+  os << "  ]\n}\n";
 }
 
 cv::Mat resizeForExport(const cv::Mat& frame, double resize_ratio) {
@@ -1095,6 +1272,7 @@ void writeDatasetManifest(const fs::path& output_path, const Options& options,
   os << "  \"source_dataset_path\": \"" << jsonEscape(options.dataset_path) << "\",\n";
   os << "  \"metadata_file\": \"" << jsonEscape(metadata_file.string()) << "\",\n";
   os << "  \"camera_type\": \"" << jsonEscape(camera_type) << "\",\n";
+  os << "  \"calibration_camera_model\": \"" << jsonEscape(options.camera_model) << "\",\n";
   os << "  \"firmware\": \"" << jsonEscape(firmware) << "\",\n";
   os << "  \"serial_number\": \"" << jsonEscape(serial_number) << "\",\n";
   os << "  \"v3_offset_file\": \"x3_v3_offset.txt\",\n";
@@ -1151,6 +1329,12 @@ int run(const Options& options) {
       options.time_reference != "frame_pts") {
     throw std::runtime_error("--x3-time-reference must be exposure_center or frame_pts");
   }
+  if (options.camera_model != "kb4" && options.camera_model != "ds_remap") {
+    throw std::runtime_error("--x3-camera-model must be kb4 or ds_remap");
+  }
+  if (options.ds_width <= 0 || options.ds_height <= 0) {
+    throw std::runtime_error("--x3-ds-width/height must be positive");
+  }
 
   const fs::path dataset_path(options.dataset_path);
   const fs::path output_path(options.output_path);
@@ -1184,7 +1368,6 @@ int run(const Options& options) {
   }
   std::string v3_flag;
   const std::vector<X3V3Lens> lenses = parseV3Offset(v3_offset, v3_flag);
-  writeV3OffsetFile(output_path, v3_offset);
 
   std::vector<GyroDataItem_t> gyro_items;
   std::vector<ExposureDataItem_t> exposure_items;
@@ -1239,10 +1422,19 @@ int run(const Options& options) {
     frame_count = std::min(frame_count, camera.usable_frame_count);
   }
 
-  const int target_width =
+  const int export_width =
       std::max(1, static_cast<int>(std::llround(src_width * options.resize_ratio)));
-  const int target_height =
+  const int export_height =
       std::max(1, static_cast<int>(std::llround(src_height * options.resize_ratio)));
+  const int target_width =
+      options.camera_model == "ds_remap" ? options.ds_width : export_width;
+  const int target_height =
+      options.camera_model == "ds_remap" ? options.ds_height : export_height;
+
+  const std::vector<X3V3Lens> export_lenses =
+      scaleLensesToImage(lenses, export_width, export_height);
+  writeV3OffsetFile(output_path, serializeV3Offset(export_lenses, v3_flag));
+  writeV3OffsetJson(output_path, export_lenses, v3_flag);
 
   std::vector<int64_t> raw_imu_ts;
   raw_imu_ts.reserve(gyro_items.size());
@@ -1254,7 +1446,8 @@ int run(const Options& options) {
 
   std::cout << "X3 export: metadata=" << metadata_file << " frames="
             << frame_count << " fps=" << fps << " source=" << src_width
-            << "x" << src_height << " target=" << target_width << "x"
+            << "x" << src_height << " export=" << export_width << "x"
+            << export_height << " calib=" << target_width << "x"
             << target_height << " imu_samples=" << gyro_items.size()
             << " imu_raw_median_dt=" << medianRawDt(raw_imu_ts)
             << " imu_rate_hz=" << imu_rate_hz
@@ -1262,8 +1455,8 @@ int run(const Options& options) {
             << " serial=" << parser->GetSerialNumber() << std::endl;
 
   const CalibrationDiagnostics calibration_diagnostics = writeCalibrationJson(
-      output_path, cameras, lenses, target_width, target_height, imu_rate_hz,
-      options.cam_time_offset_ns, options);
+      output_path, cameras, export_lenses, export_width, export_height, target_width,
+      target_height, imu_rate_hz, options.cam_time_offset_ns, options);
 
   std::map<int64_t, int64_t> exposure_by_image_t_ns;
   const std::vector<int64_t> image_timestamps = buildImageTimestamps(
@@ -1325,6 +1518,28 @@ int main(int argc, char** argv) {
                  "Huber threshold in pixels used for KB4 fitting");
   app.add_option("--max-iters", options.max_iters,
                  "Maximum LM iterations used for KB4 fitting");
+  app.add_option("--x3-camera-model", options.camera_model,
+                 "Calibration model to write: kb4 or ds_remap");
+  app.add_option("--x3-ds-width", options.ds_width,
+                 "Virtual DoubleSphere remap image width for ds_remap");
+  app.add_option("--x3-ds-height", options.ds_height,
+                 "Virtual DoubleSphere remap image height for ds_remap");
+  app.add_option("--x3-ds-mode", options.ds_mode,
+                 "Virtual DS parameter mode: ucm_like, safe_default, or manual");
+  app.add_option("--x3-ds-xi", options.ds_xi,
+                 "Manual virtual DS xi when --x3-ds-mode=manual");
+  app.add_option("--x3-ds-alpha", options.ds_alpha,
+                 "Virtual DS alpha; used directly for ucm_like/manual");
+  app.add_option("--x3-ds-min-f", options.ds_min_f,
+                 "Minimum focal length for virtual DS focal search");
+  app.add_option("--x3-ds-max-f", options.ds_max_f,
+                 "Maximum focal length for virtual DS focal search");
+  app.add_option("--x3-ds-valid-margin-px", options.ds_valid_margin_px,
+                 "Raw-image margin required for valid remap pixels");
+  app.add_option("--x3-ds-min-valid-fraction", options.ds_min_valid_fraction,
+                 "Minimum sampled valid fraction during DS focal search");
+  app.add_option("--x3-ds-safety-scale", options.ds_safety_scale,
+                 "Scale applied to the chosen DS focal length");
   app.add_flag("--overwrite", options.overwrite,
                "Allow writing into a non-empty output directory");
 
