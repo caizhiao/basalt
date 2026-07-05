@@ -59,6 +59,9 @@ class LinearizationAbsQR : public LinearizationBase<Scalar_, POSE_SIZE_> {
 
   Scalar linearizeProblem(bool* numerically_valid = nullptr) override;
 
+  size_t getNumericalFailureLandmarks(
+      std::unordered_set<KeypointId>& failed_landmark_ids) const override;
+
   void performQR() override;
 
   void setPoseDamping(const Scalar lambda);

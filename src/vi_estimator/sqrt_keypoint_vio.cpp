@@ -52,7 +52,10 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 #include <tbb/parallel_for.h>
 #include <tbb/parallel_reduce.h>
 
+#include <algorithm>
 #include <chrono>
+#include <cmath>
+#include <limits>
 
 namespace basalt {
 
@@ -64,6 +67,10 @@ SqrtKeypointVioEstimator<Scalar_>::SqrtKeypointVioEstimator(
       frames_after_kf(0),
       g(g_.cast<Scalar>()),
       initialized(false),
+      init_state_t_ns(0),
+      init_vel_w_i(Vec3::Zero()),
+      init_bg(Vec3::Zero()),
+      init_ba(Vec3::Zero()),
       config(config_),
       lambda(config_.vio_lm_lambda_initial),
       min_lambda(config_.vio_lm_lambda_min),
@@ -126,24 +133,381 @@ SqrtKeypointVioEstimator<Scalar_>::SqrtKeypointVioEstimator(
 }
 
 template <class Scalar_>
-void SqrtKeypointVioEstimator<Scalar_>::initialize(
-    int64_t t_ns, const Sophus::SE3d& T_w_i, const Eigen::Vector3d& vel_w_i,
-    const Eigen::Vector3d& bg, const Eigen::Vector3d& ba) {
-  initialized = true;
-  T_w_i_init = T_w_i.cast<Scalar>();
+bool SqrtKeypointVioEstimator<Scalar_>::useBufferedInit() const {
+  return config.vio_init_mode == "buffered";
+}
+
+template <class Scalar_>
+void SqrtKeypointVioEstimator<Scalar_>::appendInitImuSamples(
+    const std::vector<typename ImuData<Scalar>::Ptr>& samples) {
+  for (const auto& sample : samples) init_imu_buffer.emplace_back(sample);
+}
+
+template <class Scalar_>
+void SqrtKeypointVioEstimator<Scalar_>::appendInitFrame(
+    const OpticalFlowResult::Ptr& frame) {
+  init_frame_buffer.emplace_back(frame);
+  trimInitBuffers(frame->t_ns);
+}
+
+template <class Scalar_>
+void SqrtKeypointVioEstimator<Scalar_>::trimInitBuffers(int64_t newest_t_ns) {
+  if (config.vio_init_max_window_s <= 0.0) return;
+
+  const int64_t max_window_ns =
+      static_cast<int64_t>(config.vio_init_max_window_s * 1e9);
+  const int64_t min_t_ns = newest_t_ns - max_window_ns;
+
+  while (!init_frame_buffer.empty() && init_frame_buffer.front() &&
+         init_frame_buffer.front()->t_ns < min_t_ns) {
+    init_frame_buffer.pop_front();
+  }
+  while (!init_imu_buffer.empty() && init_imu_buffer.front() &&
+         init_imu_buffer.front()->t_ns < min_t_ns) {
+    init_imu_buffer.pop_front();
+  }
+}
+
+template <class Scalar_>
+typename SqrtKeypointVioEstimator<Scalar_>::InitQualityStats
+SqrtKeypointVioEstimator<Scalar_>::computeInitQualityStats() const {
+  InitQualityStats stats;
+  stats.frame_count = init_frame_buffer.size();
+  stats.imu_sample_count = init_imu_buffer.size();
+
+  if (init_frame_buffer.empty()) {
+    stats.reject_reason = "no_frames";
+    return stats;
+  }
+
+  const int64_t first_t_ns = init_frame_buffer.front()->t_ns;
+  const int64_t last_t_ns = init_frame_buffer.back()->t_ns;
+  stats.window_s = static_cast<double>(last_t_ns - first_t_ns) * 1e-9;
+
+  size_t cam_count = 0;
+  for (const auto& frame : init_frame_buffer) {
+    cam_count = std::max(cam_count, frame->observations.size());
+  }
+  stats.tracks_by_cam.assign(cam_count, 0);
+  stats.tracks_with_min_length_by_cam.assign(cam_count, 0);
+  stats.median_parallax_by_cam.assign(cam_count, Scalar(0));
+
+  struct TrackInfo {
+    size_t count = 0;
+    Vec2 first_pos = Vec2::Zero();
+    Scalar max_parallax = 0;
+    bool has_first = false;
+  };
+
+  std::vector<std::unordered_map<KeypointId, TrackInfo>> tracks(cam_count);
+  for (const auto& frame : init_frame_buffer) {
+    for (size_t cam_id = 0; cam_id < frame->observations.size(); cam_id++) {
+      for (const auto& kv_obs : frame->observations[cam_id]) {
+        TrackInfo& track = tracks[cam_id][kv_obs.first];
+        const Vec2 pos = kv_obs.second.translation().template cast<Scalar>();
+        if (!track.has_first) {
+          track.first_pos = pos;
+          track.has_first = true;
+        } else {
+          track.max_parallax =
+              std::max(track.max_parallax, (pos - track.first_pos).norm());
+        }
+        track.count++;
+      }
+    }
+  }
+
+  std::vector<Scalar> parallax_all;
+  const size_t min_track_length =
+      static_cast<size_t>(std::max(1, config.vio_init_min_track_length));
+  for (size_t cam_id = 0; cam_id < tracks.size(); cam_id++) {
+    std::vector<Scalar> parallax_cam;
+    stats.tracks_by_cam[cam_id] = tracks[cam_id].size();
+    stats.tracks_total += tracks[cam_id].size();
+
+    for (const auto& kv_track : tracks[cam_id]) {
+      const TrackInfo& track = kv_track.second;
+      if (track.count >= min_track_length) {
+        stats.tracks_with_min_length++;
+        stats.tracks_with_min_length_by_cam[cam_id]++;
+        parallax_cam.emplace_back(track.max_parallax);
+        parallax_all.emplace_back(track.max_parallax);
+      }
+    }
+
+    if (!parallax_cam.empty()) {
+      const size_t mid = parallax_cam.size() / 2;
+      std::nth_element(parallax_cam.begin(), parallax_cam.begin() + mid,
+                       parallax_cam.end());
+      stats.median_parallax_by_cam[cam_id] = parallax_cam[mid];
+    }
+  }
+
+  if (!parallax_all.empty()) {
+    const size_t mid = parallax_all.size() / 2;
+    std::nth_element(parallax_all.begin(), parallax_all.begin() + mid,
+                     parallax_all.end());
+    stats.median_parallax_px = parallax_all[mid];
+  }
+
+  const size_t min_frames =
+      static_cast<size_t>(std::max(1, config.vio_init_min_frames));
+  const size_t min_imu_samples =
+      static_cast<size_t>(std::max(0, config.vio_init_min_imu_samples));
+  const size_t min_tracks_total =
+      static_cast<size_t>(std::max(0, config.vio_init_min_tracks_total));
+  const size_t min_tracks_per_cam =
+      static_cast<size_t>(std::max(0, config.vio_init_min_tracks_per_cam));
+
+  if (stats.window_s < config.vio_init_min_window_s) {
+    stats.reject_reason = "short_window";
+  } else if (stats.frame_count < min_frames) {
+    stats.reject_reason = "few_frames";
+  } else if (stats.imu_sample_count < min_imu_samples) {
+    stats.reject_reason = "few_imu";
+  } else if (stats.tracks_with_min_length < min_tracks_total) {
+    stats.reject_reason = "few_tracks";
+  } else if (stats.median_parallax_px <
+             Scalar(config.vio_init_min_parallax_px)) {
+    stats.reject_reason = "low_parallax";
+  } else if (min_tracks_per_cam > 0 && cam_count > 0) {
+    size_t good_cams = 0;
+    for (size_t cam_id = 0; cam_id < cam_count; cam_id++) {
+      if (stats.tracks_with_min_length_by_cam[cam_id] >= min_tracks_per_cam)
+        good_cams++;
+    }
+
+    const bool no_overlap_multicam =
+        config.optical_flow_rig_mode == "no_overlap_multicam";
+    const size_t required_good_cams = no_overlap_multicam ? 1 : cam_count;
+    if (good_cams < required_good_cams) {
+      stats.reject_reason = "few_tracks_per_cam";
+    }
+  }
+
+  return stats;
+}
+
+template <class Scalar_>
+bool SqrtKeypointVioEstimator<Scalar_>::computeInitImuMean(
+    double window_s, int64_t t_ns, Vec3& accel_mean, Vec3& gyro_mean,
+    size_t& sample_count) const {
+  accel_mean.setZero();
+  gyro_mean.setZero();
+  sample_count = 0;
+
+  const bool use_window = window_s > 0.0;
+  const int64_t min_t_ns = use_window
+                               ? t_ns - static_cast<int64_t>(window_s * 1e9)
+                               : std::numeric_limits<int64_t>::min();
+
+  for (const auto& sample : init_imu_buffer) {
+    if (!sample || sample->t_ns < min_t_ns || sample->t_ns > t_ns) continue;
+    accel_mean += sample->accel;
+    gyro_mean += sample->gyro;
+    sample_count++;
+  }
+
+  if (sample_count == 0) {
+    for (auto it = init_imu_buffer.rbegin(); it != init_imu_buffer.rend();
+         ++it) {
+      if (*it && (*it)->t_ns <= t_ns) {
+        accel_mean = (*it)->accel;
+        gyro_mean = (*it)->gyro;
+        sample_count = 1;
+        break;
+      }
+    }
+  }
+
+  if (sample_count == 0) return false;
+
+  if (sample_count > 1) {
+    accel_mean /= Scalar(sample_count);
+    gyro_mean /= Scalar(sample_count);
+  }
+
+  return accel_mean.array().isFinite().all() &&
+         gyro_mean.array().isFinite().all() && accel_mean.norm() > Scalar(1e-6);
+}
+
+template <class Scalar_>
+typename SqrtKeypointVioEstimator<Scalar_>::InitBootstrap
+SqrtKeypointVioEstimator<Scalar_>::computeInitBootstrap(
+    const OpticalFlowResult::Ptr& curr_frame, const Vec3& fallback_bg,
+    const Vec3& fallback_ba) {
+  InitBootstrap result;
+  result.bg = fallback_bg;
+  result.ba = fallback_ba;
+
+  const InitQualityStats quality = computeInitQualityStats();
+  stats_sums_.add("vio_init_window_s", quality.window_s).format("s");
+  stats_sums_.add("vio_init_frames", static_cast<double>(quality.frame_count))
+      .format("count");
+  stats_sums_
+      .add("vio_init_imu_samples",
+           static_cast<double>(quality.imu_sample_count))
+      .format("count");
+  stats_sums_
+      .add("vio_init_tracks_total", static_cast<double>(quality.tracks_total))
+      .format("count");
+  stats_sums_
+      .add("vio_init_tracks_min_length",
+           static_cast<double>(quality.tracks_with_min_length))
+      .format("count");
+  stats_sums_
+      .add("vio_init_median_parallax_px",
+           static_cast<double>(quality.median_parallax_px))
+      .format("px");
+  for (size_t cam_id = 0; cam_id < quality.tracks_by_cam.size(); cam_id++) {
+    stats_sums_
+        .add(fmt::format("vio_init_tracks_cam{}", cam_id),
+             static_cast<double>(quality.tracks_by_cam[cam_id]))
+        .format("count");
+    stats_sums_
+        .add(fmt::format("vio_init_tracks_min_length_cam{}", cam_id),
+             static_cast<double>(quality.tracks_with_min_length_by_cam[cam_id]))
+        .format("count");
+    stats_sums_
+        .add(fmt::format("vio_init_median_parallax_px_cam{}", cam_id),
+             static_cast<double>(quality.median_parallax_by_cam[cam_id]))
+        .format("px");
+  }
+
+  if (!quality.reject_reason.empty()) {
+    if (config.vio_debug || config.vio_extended_logging) {
+      std::cout << "Buffered VIO init waiting: " << quality.reject_reason
+                << " frames " << quality.frame_count << " window_s "
+                << quality.window_s << " imu " << quality.imu_sample_count
+                << " tracks_len " << quality.tracks_with_min_length
+                << " parallax_px " << quality.median_parallax_px << std::endl;
+    }
+    return result;
+  }
+
+  result.accepted = true;
+
+  const int64_t static_window_ns =
+      static_cast<int64_t>(config.vio_init_static_window_s * 1e9);
+  const int64_t min_t_ns = curr_frame->t_ns - static_window_ns;
+
+  std::vector<typename ImuData<Scalar>::Ptr> static_samples;
+  for (const auto& sample : init_imu_buffer) {
+    if (sample && sample->t_ns >= min_t_ns &&
+        sample->t_ns <= curr_frame->t_ns) {
+      static_samples.emplace_back(sample);
+    }
+  }
+
+  result.imu_sample_count = static_samples.size();
+  if (static_samples.empty()) {
+    for (auto it = init_imu_buffer.rbegin(); it != init_imu_buffer.rend();
+         ++it) {
+      if (*it) {
+        result.accel_mean = (*it)->accel;
+        result.gyro_mean = (*it)->gyro;
+        result.imu_sample_count = 1;
+        break;
+      }
+    }
+    return result;
+  }
+
+  for (const auto& sample : static_samples) {
+    result.accel_mean += sample->accel;
+    result.gyro_mean += sample->gyro;
+  }
+  result.accel_mean /= Scalar(static_samples.size());
+  result.gyro_mean /= Scalar(static_samples.size());
+
+  for (const auto& sample : static_samples) {
+    result.accel_std += (sample->accel - result.accel_mean).cwiseAbs2();
+    result.gyro_std += (sample->gyro - result.gyro_mean).cwiseAbs2();
+  }
+  result.accel_std =
+      (result.accel_std / Scalar(static_samples.size())).cwiseSqrt();
+  result.gyro_std =
+      (result.gyro_std / Scalar(static_samples.size())).cwiseSqrt();
+
+  const Scalar accel_norm = result.accel_mean.norm();
+  const Scalar gravity_norm = g.norm();
+  const bool enough_static_samples =
+      static_samples.size() >=
+      static_cast<size_t>(std::max(1, config.vio_init_static_min_samples));
+  const bool static_gyro = result.gyro_std.maxCoeff() <
+                           Scalar(config.vio_init_static_gyro_std_thresh);
+  const bool static_accel = result.accel_std.maxCoeff() <
+                            Scalar(config.vio_init_static_accel_std_thresh);
+  const bool gravity_norm_ok =
+      std::abs(accel_norm - gravity_norm) <
+      Scalar(config.vio_init_static_accel_norm_tolerance);
+  const bool bias_norm_ok =
+      result.gyro_mean.norm() < Scalar(config.vio_init_max_bg_norm) &&
+      fallback_ba.norm() < Scalar(config.vio_init_max_ba_norm);
+
+  result.static_bootstrap = enough_static_samples && static_gyro &&
+                            static_accel && gravity_norm_ok && bias_norm_ok;
+  if (result.static_bootstrap) {
+    result.bg = result.gyro_mean;
+  }
+
+  return result;
+}
+
+template <class Scalar_>
+void SqrtKeypointVioEstimator<Scalar_>::setupInitialState(
+    int64_t t_ns, const SE3& T_w_i, const Vec3& vel_w_i, const Vec3& bg,
+    const Vec3& ba, size_t imu_init_count, const Vec3& accel_init,
+    const Vec3& gyro_mean, bool static_bootstrap) {
+  T_w_i_init = T_w_i;
+  init_state_t_ns = t_ns;
+  init_vel_w_i = vel_w_i;
+  init_bg = bg;
+  init_ba = ba;
 
   last_state_t_ns = t_ns;
-  imu_meas[t_ns] = IntegratedImuMeasurement<Scalar>(t_ns, bg.cast<Scalar>(),
-                                                    ba.cast<Scalar>());
-  frame_states[t_ns] = PoseVelBiasStateWithLin<Scalar>(
-      t_ns, T_w_i_init, vel_w_i.cast<Scalar>(), bg.cast<Scalar>(),
-      ba.cast<Scalar>(), true);
+  imu_meas[t_ns] = IntegratedImuMeasurement<Scalar>(t_ns, bg, ba);
+  frame_states[t_ns] =
+      PoseVelBiasStateWithLin<Scalar>(t_ns, T_w_i_init, vel_w_i, bg, ba, true);
 
   marg_data.order.abs_order_map[t_ns] = std::make_pair(0, POSE_VEL_BIAS_SIZE);
   marg_data.order.total_size = POSE_VEL_BIAS_SIZE;
   marg_data.order.items = 1;
-
   nullspace_marg_data.order = marg_data.order;
+
+  std::cout << "Setting up filter: t_ns " << last_state_t_ns << std::endl;
+  std::cout << "IMU init samples " << imu_init_count << " accel_init "
+            << accel_init.transpose() << " gyro_mean " << gyro_mean.transpose()
+            << " static_bootstrap " << static_bootstrap << std::endl;
+  std::cout << "T_w_i\n" << T_w_i_init.matrix() << std::endl;
+  std::cout << "vel_w_i " << vel_w_i.transpose() << " bg " << bg.transpose()
+            << " ba " << ba.transpose() << std::endl;
+
+  stats_sums_.add("vio_init_static_bootstrap", static_bootstrap ? 1.0 : 0.0)
+      .format("bool");
+  stats_sums_.add("vio_init_bg_norm", static_cast<double>(bg.norm()))
+      .format("none");
+  stats_sums_.add("vio_init_ba_norm", static_cast<double>(ba.norm()))
+      .format("none");
+  stats_sums_.add("vio_init_accel_norm", static_cast<double>(accel_init.norm()))
+      .format("none");
+  stats_sums_.add("vio_init_gyro_norm", static_cast<double>(gyro_mean.norm()))
+      .format("none");
+
+  if (config.vio_debug || config.vio_extended_logging) {
+    logMargNullspace();
+  }
+
+  initialized = true;
+}
+
+template <class Scalar_>
+void SqrtKeypointVioEstimator<Scalar_>::initialize(
+    int64_t t_ns, const Sophus::SE3d& T_w_i, const Eigen::Vector3d& vel_w_i,
+    const Eigen::Vector3d& bg, const Eigen::Vector3d& ba) {
+  setupInitialState(t_ns, T_w_i.cast<Scalar>(), vel_w_i.cast<Scalar>(),
+                    bg.cast<Scalar>(), ba.cast<Scalar>(), 0, Vec3::Zero(),
+                    Vec3::Zero(), false);
 
   initialize(bg, ba);
 }
@@ -195,16 +559,51 @@ void SqrtKeypointVioEstimator<Scalar_>::initialize(const Eigen::Vector3d& bg_,
         }
         if (!data) break;
 
+        appendInitImuSamples(init_imu_samples);
+        appendInitFrame(curr_frame);
+
         Vec3 vel_w_i_init;
         vel_w_i_init.setZero();
 
         Vec3 accel_init = data->accel;
         Vec3 gyro_mean = data->gyro;
+        Vec3 bg_for_init = bg;
+        Vec3 ba_for_init = ba;
+        bool static_bootstrap = false;
         size_t imu_init_count = 1;
-        if (config.vio_init_imu_avg_window_s > 0.0 &&
-            !init_imu_samples.empty()) {
-          const int64_t window_ns = static_cast<int64_t>(
-              config.vio_init_imu_avg_window_s * 1e9);
+
+        if (useBufferedInit()) {
+          const InitBootstrap bootstrap =
+              computeInitBootstrap(curr_frame, bg, ba);
+          if (!bootstrap.accepted) {
+            prev_frame.reset();
+            meas.reset();
+            continue;
+          }
+
+          static_bootstrap = bootstrap.static_bootstrap;
+          bg_for_init = bootstrap.bg;
+          ba_for_init = bootstrap.ba;
+
+          if (static_bootstrap) {
+            accel_init = bootstrap.accel_mean;
+            gyro_mean = bootstrap.gyro_mean;
+            imu_init_count = bootstrap.imu_sample_count;
+          } else if (!computeInitImuMean(config.vio_init_imu_avg_window_s,
+                                         curr_frame->t_ns, accel_init,
+                                         gyro_mean, imu_init_count)) {
+            if (config.vio_debug || config.vio_extended_logging) {
+              std::cout << "Buffered VIO init waiting: bad_imu_init"
+                        << std::endl;
+            }
+            prev_frame.reset();
+            meas.reset();
+            continue;
+          }
+        } else if (config.vio_init_imu_avg_window_s > 0.0 &&
+                   !init_imu_samples.empty()) {
+          const int64_t window_ns =
+              static_cast<int64_t>(config.vio_init_imu_avg_window_s * 1e9);
           const int64_t min_t_ns = curr_frame->t_ns - window_ns;
 
           accel_init.setZero();
@@ -227,32 +626,14 @@ void SqrtKeypointVioEstimator<Scalar_>::initialize(const Eigen::Vector3d& bg_,
           }
         }
 
-        T_w_i_init.setQuaternion(Eigen::Quaternion<Scalar>::FromTwoVectors(
-            accel_init, Vec3::UnitZ()));
+        SE3 T_w_i_init_local;
+        T_w_i_init_local.setQuaternion(
+            Eigen::Quaternion<Scalar>::FromTwoVectors(accel_init,
+                                                      Vec3::UnitZ()));
 
-        last_state_t_ns = curr_frame->t_ns;
-        imu_meas[last_state_t_ns] =
-            IntegratedImuMeasurement<Scalar>(last_state_t_ns, bg, ba);
-        frame_states[last_state_t_ns] = PoseVelBiasStateWithLin<Scalar>(
-            last_state_t_ns, T_w_i_init, vel_w_i_init, bg, ba, true);
-
-        marg_data.order.abs_order_map[last_state_t_ns] =
-            std::make_pair(0, POSE_VEL_BIAS_SIZE);
-        marg_data.order.total_size = POSE_VEL_BIAS_SIZE;
-        marg_data.order.items = 1;
-
-        std::cout << "Setting up filter: t_ns " << last_state_t_ns << std::endl;
-        std::cout << "IMU init samples " << imu_init_count
-                  << " accel_init " << accel_init.transpose()
-                  << " gyro_mean " << gyro_mean.transpose() << std::endl;
-        std::cout << "T_w_i\n" << T_w_i_init.matrix() << std::endl;
-        std::cout << "vel_w_i " << vel_w_i_init.transpose() << std::endl;
-
-        if (config.vio_debug || config.vio_extended_logging) {
-          logMargNullspace();
-        }
-
-        initialized = true;
+        setupInitialState(curr_frame->t_ns, T_w_i_init_local, vel_w_i_init,
+                          bg_for_init, ba_for_init, imu_init_count, accel_init,
+                          gyro_mean, static_bootstrap);
       }
 
       if (prev_frame) {
@@ -376,8 +757,7 @@ bool SqrtKeypointVioEstimator<Scalar_>::measure(
           ? config.vio_no_overlap_reference_cam
           : 0;
   const bool delay_secondary =
-      no_overlap_multicam &&
-      config.vio_no_overlap_secondary_start_frame > 0 &&
+      no_overlap_multicam && config.vio_no_overlap_secondary_start_frame > 0 &&
       current_measure_frame <
           static_cast<size_t>(config.vio_no_overlap_secondary_start_frame);
 
@@ -449,14 +829,14 @@ bool SqrtKeypointVioEstimator<Scalar_>::measure(
 
     stats_sums_.add(fmt::format("raw_keypoints_cam{}", i), raw_by_cam[i])
         .format("count");
-    stats_sums_.add(fmt::format("active_keypoints_cam{}", i),
-                    active_by_cam[i])
+    stats_sums_.add(fmt::format("active_keypoints_cam{}", i), active_by_cam[i])
         .format("count");
-    stats_sums_.add(fmt::format("connected_keypoints_cam{}", i),
-                    connected_by_cam[i])
+    stats_sums_
+        .add(fmt::format("connected_keypoints_cam{}", i), connected_by_cam[i])
         .format("count");
-    stats_sums_.add(fmt::format("unconnected_keypoints_cam{}", i),
-                    unconnected_by_cam[i])
+    stats_sums_
+        .add(fmt::format("unconnected_keypoints_cam{}", i),
+             unconnected_by_cam[i])
         .format("count");
   }
   stats_sums_.add("raw_keypoints", raw_total).format("count");
@@ -465,10 +845,10 @@ bool SqrtKeypointVioEstimator<Scalar_>::measure(
   stats_sums_.add("unconnected_keypoints", unconnected_total).format("count");
   stats_sums_.add("connected_keypoints_for_kf", connected_for_kf)
       .format("count");
-  stats_sums_.add("unconnected_keypoints_for_kf",
-                  static_cast<double>(unconnected_obs.size()))
+  stats_sums_
+      .add("unconnected_keypoints_for_kf",
+           static_cast<double>(unconnected_obs.size()))
       .format("count");
-
 
   // Save only active observations so future triangulation and marginalization
   // use the same camera set that entered this VIO frame.
@@ -485,9 +865,8 @@ bool SqrtKeypointVioEstimator<Scalar_>::measure(
     std::cout << "connected_for_kf " << connected_for_kf
               << " unconnected_for_kf " << unconnected_obs.size();
     for (size_t i = 0; i < connected_by_cam.size(); i++) {
-      std::cout << " cam" << i << " raw " << raw_by_cam[i]
-                << " active " << active_by_cam[i]
-                << " connected " << connected_by_cam[i]
+      std::cout << " cam" << i << " raw " << raw_by_cam[i] << " active "
+                << active_by_cam[i] << " connected " << connected_by_cam[i]
                 << " unconnected " << unconnected_by_cam[i];
     }
     std::cout << std::endl;
@@ -505,8 +884,8 @@ bool SqrtKeypointVioEstimator<Scalar_>::measure(
       TimeCamId tcidl(opt_flow_meas->t_ns, 0);
       Vec2 p0;
       bool found_host = false;
-      for (size_t cam_id = 0; cam_id < active_opt_flow_meas->observations.size();
-           cam_id++) {
+      for (size_t cam_id = 0;
+           cam_id < active_opt_flow_meas->observations.size(); cam_id++) {
         auto it = active_opt_flow_meas->observations[cam_id].find(lm_id);
         if (it != active_opt_flow_meas->observations[cam_id].end()) {
           tcidl = TimeCamId(opt_flow_meas->t_ns, cam_id);
@@ -627,15 +1006,34 @@ bool SqrtKeypointVioEstimator<Scalar_>::measure(
   }
 
   for (size_t i = 0; i < landmarks_by_host_cam.size(); i++) {
-    stats_sums_.add(fmt::format("landmarks_host_cam{}", i),
-                    landmarks_by_host_cam[i])
+    stats_sums_
+        .add(fmt::format("landmarks_host_cam{}", i), landmarks_by_host_cam[i])
         .format("count");
-    stats_sums_.add(fmt::format("observations_target_cam{}", i),
-                    observations_by_target_cam[i])
+    stats_sums_
+        .add(fmt::format("observations_target_cam{}", i),
+             observations_by_target_cam[i])
         .format("count");
   }
 
   optimize_and_marg(num_points_connected, lost_landmaks);
+
+  if (init_state_t_ns > 0 && last_state_t_ns >= init_state_t_ns &&
+      last_state_t_ns - init_state_t_ns <= static_cast<int64_t>(10e9)) {
+    const PoseVelBiasState<Scalar>& state =
+        frame_states.at(last_state_t_ns).getState();
+    stats_sums_
+        .add("vio_early_vel_delta_norm",
+             static_cast<double>((state.vel_w_i - init_vel_w_i).norm()))
+        .format("none");
+    stats_sums_
+        .add("vio_early_bg_delta_norm",
+             static_cast<double>((state.bias_gyro - init_bg).norm()))
+        .format("none");
+    stats_sums_
+        .add("vio_early_ba_delta_norm",
+             static_cast<double>((state.bias_accel - init_ba).norm()))
+        .format("none");
+  }
 
   if (out_state_queue) {
     PoseVelBiasStateWithLin p = frame_states.at(last_state_t_ns);
@@ -1163,7 +1561,7 @@ void SqrtKeypointVioEstimator<Scalar_>::marginalize(
 }
 
 template <class Scalar_>
-void SqrtKeypointVioEstimator<Scalar_>::optimize() {
+bool SqrtKeypointVioEstimator<Scalar_>::optimize() {
   if (config.vio_debug) {
     std::cout << "=================================" << std::endl;
   }
@@ -1264,10 +1662,36 @@ void SqrtKeypointVioEstimator<Scalar_>::optimize() {
         // linearize residuals
         bool numerically_valid;
         error_total = lqr->linearizeProblem(&numerically_valid);
-        BASALT_ASSERT_STREAM(
-            numerically_valid,
-            "did not expect numerical failure during linearization");
         stats.add("linearizeProblem", t.reset()).format("ms");
+        if (!numerically_valid) {
+          std::unordered_set<KeypointId> failed_landmarks;
+          const size_t num_failed =
+              lqr->getNumericalFailureLandmarks(failed_landmarks);
+          stats_sums_
+              .add("vio_numerical_failure_landmarks",
+                   static_cast<double>(num_failed))
+              .format("count");
+
+          if (!failed_landmarks.empty()) {
+            std::cerr << "Numerical failure during VIO linearization; removing "
+                      << failed_landmarks.size() << " landmarks and skipping "
+                      << "optimization for frame " << last_state_t_ns
+                      << std::endl;
+            for (const KeypointId lm_id : failed_landmarks) {
+              if (lmdb.landmarkExists(lm_id)) lmdb.removeLandmark(lm_id);
+            }
+          } else {
+            std::cerr << "Numerical failure during VIO linearization without "
+                         "identifiable landmark; skipping optimization for "
+                         "frame "
+                      << last_state_t_ns << std::endl;
+          }
+
+          stats.add("optimize", timer_total.elapsed()).format("ms");
+          stats_all_.merge_all(stats);
+          stats_sums_.merge_sums(stats);
+          return false;
+        }
 
         //        // compute pose jacobian norm squared for Jacobian scaling
         //        if (scale_Jp) {
@@ -1578,14 +2002,17 @@ void SqrtKeypointVioEstimator<Scalar_>::optimize() {
       std::cout << "=================================" << std::endl;
     }
   }
+
+  return true;
 }
 
 template <class Scalar_>
 void SqrtKeypointVioEstimator<Scalar_>::optimize_and_marg(
     const std::map<int64_t, int>& num_points_connected,
     const std::unordered_set<KeypointId>& lost_landmaks) {
-  optimize();
-  marginalize(num_points_connected, lost_landmaks);
+  if (optimize()) {
+    marginalize(num_points_connected, lost_landmaks);
+  }
 }
 
 template <class Scalar_>

@@ -71,6 +71,22 @@ VioConfig::VioConfig() {
   vio_obs_huber_thresh = 1.0;
   vio_min_triangulation_dist = 0.05;
   vio_init_imu_avg_window_s = 0.0;
+  vio_init_mode = "immediate";
+  vio_init_min_window_s = 2.0;
+  vio_init_max_window_s = 5.0;
+  vio_init_min_frames = 6;
+  vio_init_min_tracks_total = 150;
+  vio_init_min_tracks_per_cam = 50;
+  vio_init_min_track_length = 4;
+  vio_init_min_parallax_px = 15.0;
+  vio_init_min_imu_samples = 20;
+  vio_init_static_window_s = 1.0;
+  vio_init_static_min_samples = 50;
+  vio_init_static_gyro_std_thresh = 0.02;
+  vio_init_static_accel_std_thresh = 0.2;
+  vio_init_static_accel_norm_tolerance = 0.5;
+  vio_init_max_bg_norm = 0.5;
+  vio_init_max_ba_norm = 2.0;
   vio_no_overlap_reference_cam = 0;
   vio_no_overlap_secondary_start_frame = 0;
   //  vio_outlier_threshold = 3.0;
@@ -138,27 +154,76 @@ void VioConfig::load(const std::string& filename) {
     std::stringstream buffer;
     buffer << config_file.rdbuf();
     const std::string text = buffer.str();
-    const std::string key = "\"config.optical_flow_rig_mode\"";
-    const size_t key_pos = text.find(key);
-    if (key_pos != std::string::npos) {
+
+    auto read_value = [&](const std::string& name) -> std::string {
+      const std::string key = "\"" + name + "\"";
+      const size_t key_pos = text.find(key);
+      if (key_pos == std::string::npos) return {};
       const size_t colon_pos = text.find(':', key_pos + key.size());
-      const size_t value_begin = text.find('\"', colon_pos);
-      const size_t value_end =
-          value_begin == std::string::npos
-              ? std::string::npos
-              : text.find('\"', value_begin + 1);
-      if (colon_pos != std::string::npos && value_begin != std::string::npos &&
-          value_end != std::string::npos) {
-        optical_flow_rig_mode =
-            text.substr(value_begin + 1, value_end - value_begin - 1);
+      if (colon_pos == std::string::npos) return {};
+      size_t value_begin = text.find_first_not_of(" \t\r\n", colon_pos + 1);
+      if (value_begin == std::string::npos) return {};
+
+      if (text[value_begin] == '"') {
+        const size_t value_end = text.find('"', value_begin + 1);
+        if (value_end == std::string::npos) return {};
+        return text.substr(value_begin + 1, value_end - value_begin - 1);
       }
-    }
+
+      const size_t value_end = text.find_first_of(",}\r\n", value_begin);
+      return text.substr(value_begin, value_end - value_begin);
+    };
+
+    auto read_string = [&](const std::string& name, std::string& value) {
+      const std::string parsed = read_value(name);
+      if (!parsed.empty()) value = parsed;
+    };
+    auto read_double = [&](const std::string& name, double& value) {
+      const std::string parsed = read_value(name);
+      if (!parsed.empty()) value = std::stod(parsed);
+    };
+    auto read_int = [&](const std::string& name, int& value) {
+      const std::string parsed = read_value(name);
+      if (!parsed.empty()) value = std::stoi(parsed);
+    };
+
+    read_string("config.optical_flow_rig_mode", optical_flow_rig_mode);
+    read_double("config.vio_init_imu_avg_window_s", vio_init_imu_avg_window_s);
+    read_string("config.vio_init_mode", vio_init_mode);
+    read_double("config.vio_init_min_window_s", vio_init_min_window_s);
+    read_double("config.vio_init_max_window_s", vio_init_max_window_s);
+    read_int("config.vio_init_min_frames", vio_init_min_frames);
+    read_int("config.vio_init_min_tracks_total", vio_init_min_tracks_total);
+    read_int("config.vio_init_min_tracks_per_cam", vio_init_min_tracks_per_cam);
+    read_int("config.vio_init_min_track_length", vio_init_min_track_length);
+    read_double("config.vio_init_min_parallax_px", vio_init_min_parallax_px);
+    read_int("config.vio_init_min_imu_samples", vio_init_min_imu_samples);
+    read_double("config.vio_init_static_window_s", vio_init_static_window_s);
+    read_int("config.vio_init_static_min_samples", vio_init_static_min_samples);
+    read_double("config.vio_init_static_gyro_std_thresh",
+                vio_init_static_gyro_std_thresh);
+    read_double("config.vio_init_static_accel_std_thresh",
+                vio_init_static_accel_std_thresh);
+    read_double("config.vio_init_static_accel_norm_tolerance",
+                vio_init_static_accel_norm_tolerance);
+    read_double("config.vio_init_max_bg_norm", vio_init_max_bg_norm);
+    read_double("config.vio_init_max_ba_norm", vio_init_max_ba_norm);
+    read_int("config.vio_no_overlap_reference_cam",
+             vio_no_overlap_reference_cam);
+    read_int("config.vio_no_overlap_secondary_start_frame",
+             vio_no_overlap_secondary_start_frame);
   }
 
   if (optical_flow_rig_mode != "stereo_overlap" &&
       optical_flow_rig_mode != "no_overlap_multicam") {
     std::cerr << "Unsupported config.optical_flow_rig_mode "
               << optical_flow_rig_mode << std::endl;
+    std::abort();
+  }
+
+  if (vio_init_mode != "immediate" && vio_init_mode != "buffered") {
+    std::cerr << "Unsupported config.vio_init_mode " << vio_init_mode
+              << std::endl;
     std::abort();
   }
 }
@@ -217,9 +282,6 @@ void serialize(Archive& ar, basalt::VioConfig& config) {
   ar(CEREAL_NVP(config.vio_obs_std_dev));
   ar(CEREAL_NVP(config.vio_obs_huber_thresh));
   ar(CEREAL_NVP(config.vio_min_triangulation_dist));
-  ar(CEREAL_NVP(config.vio_init_imu_avg_window_s));
-  ar(CEREAL_NVP(config.vio_no_overlap_reference_cam));
-  ar(CEREAL_NVP(config.vio_no_overlap_secondary_start_frame));
 
   ar(CEREAL_NVP(config.vio_enforce_realtime));
 

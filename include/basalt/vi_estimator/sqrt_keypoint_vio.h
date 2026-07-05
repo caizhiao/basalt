@@ -34,7 +34,9 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 */
 #pragma once
 
+#include <deque>
 #include <thread>
+#include <unordered_map>
 
 #include <basalt/imu/preintegration.h>
 #include <basalt/utils/time_utils.hpp>
@@ -125,7 +127,7 @@ class SqrtKeypointVioEstimator : public VioEstimatorBase,
 
   void marginalize(const std::map<int64_t, int>& num_points_connected,
                    const std::unordered_set<KeypointId>& lost_landmaks);
-  void optimize();
+  bool optimize();
 
   void debug_finalize() override;
 
@@ -214,6 +216,48 @@ class SqrtKeypointVioEstimator : public VioEstimatorBase,
   using BundleAdjustmentBase<Scalar>::huber_thresh;
   using BundleAdjustmentBase<Scalar>::calib;
 
+  struct InitQualityStats {
+    size_t frame_count = 0;
+    size_t imu_sample_count = 0;
+    double window_s = 0.0;
+    size_t tracks_total = 0;
+    size_t tracks_with_min_length = 0;
+    Scalar median_parallax_px = 0;
+    std::vector<size_t> tracks_by_cam;
+    std::vector<size_t> tracks_with_min_length_by_cam;
+    std::vector<Scalar> median_parallax_by_cam;
+    std::string reject_reason;
+  };
+
+  struct InitBootstrap {
+    bool accepted = false;
+    bool static_bootstrap = false;
+    size_t imu_sample_count = 0;
+    Vec3 accel_mean = Vec3::Zero();
+    Vec3 gyro_mean = Vec3::Zero();
+    Vec3 accel_std = Vec3::Zero();
+    Vec3 gyro_std = Vec3::Zero();
+    Vec3 vel_w_i = Vec3::Zero();
+    Vec3 bg = Vec3::Zero();
+    Vec3 ba = Vec3::Zero();
+  };
+
+  bool useBufferedInit() const;
+  void appendInitImuSamples(
+      const std::vector<typename ImuData<Scalar>::Ptr>& samples);
+  void appendInitFrame(const OpticalFlowResult::Ptr& frame);
+  void trimInitBuffers(int64_t newest_t_ns);
+  InitQualityStats computeInitQualityStats() const;
+  bool computeInitImuMean(double window_s, int64_t t_ns, Vec3& accel_mean,
+                          Vec3& gyro_mean, size_t& sample_count) const;
+  InitBootstrap computeInitBootstrap(const OpticalFlowResult::Ptr& curr_frame,
+                                     const Vec3& fallback_bg,
+                                     const Vec3& fallback_ba);
+  void setupInitialState(int64_t t_ns, const SE3& T_w_i, const Vec3& vel_w_i,
+                         const Vec3& bg, const Vec3& ba, size_t imu_init_count,
+                         const Vec3& accel_init, const Vec3& gyro_mean,
+                         bool static_bootstrap);
+
  private:
   bool take_kf;
   int frames_after_kf;
@@ -246,6 +290,13 @@ class SqrtKeypointVioEstimator : public VioEstimatorBase,
   bool initialized;
   bool opt_started;
   size_t measure_frame_counter;
+  int64_t init_state_t_ns;
+  Vec3 init_vel_w_i;
+  Vec3 init_bg;
+  Vec3 init_ba;
+
+  std::deque<OpticalFlowResult::Ptr> init_frame_buffer;
+  std::deque<typename ImuData<Scalar>::Ptr> init_imu_buffer;
 
   VioConfig config;
 

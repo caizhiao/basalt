@@ -2,6 +2,8 @@
 
 #include <Eigen/Dense>
 
+#include <unordered_set>
+
 #include <basalt/vi_estimator/ba_base.h>
 #include <basalt/linearization/landmark_block.hpp>
 #include <basalt/utils/time_utils.hpp>
@@ -27,6 +29,12 @@ class LinearizationBase {
   virtual void log_problem_stats(ExecutionStats& stats) const = 0;
 
   virtual Scalar linearizeProblem(bool* numerically_valid = nullptr) = 0;
+
+  virtual size_t getNumericalFailureLandmarks(
+      std::unordered_set<KeypointId>& landmark_ids) const {
+    (void)landmark_ids;
+    return 0;
+  }
 
   virtual void performQR() = 0;
 

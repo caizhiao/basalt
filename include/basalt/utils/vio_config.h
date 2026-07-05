@@ -73,6 +73,22 @@ struct VioConfig {
   double vio_obs_huber_thresh;
   double vio_min_triangulation_dist;
   double vio_init_imu_avg_window_s;
+  std::string vio_init_mode;
+  double vio_init_min_window_s;
+  double vio_init_max_window_s;
+  int vio_init_min_frames;
+  int vio_init_min_tracks_total;
+  int vio_init_min_tracks_per_cam;
+  int vio_init_min_track_length;
+  double vio_init_min_parallax_px;
+  int vio_init_min_imu_samples;
+  double vio_init_static_window_s;
+  int vio_init_static_min_samples;
+  double vio_init_static_gyro_std_thresh;
+  double vio_init_static_accel_std_thresh;
+  double vio_init_static_accel_norm_tolerance;
+  double vio_init_max_bg_norm;
+  double vio_init_max_ba_norm;
   int vio_no_overlap_reference_cam;
   int vio_no_overlap_secondary_start_frame;
 

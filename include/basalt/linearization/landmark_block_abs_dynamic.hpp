@@ -23,6 +23,7 @@ class LandmarkBlockAbsDynamic : public LandmarkBlock<Scalar> {
   // Guard against numerically meaningless near-zero-depth updates. New VIO
   // landmarks are admitted with inv_dist < 3, so this is only a sanity limit.
   static constexpr Scalar kMaxInvDist = Scalar(100);
+  static constexpr Scalar kMaxDirectionNorm = Scalar(1e6);
 
   inline bool isNumericalFailure() const override {
     return state == State::NumericalFailure;
@@ -338,8 +339,7 @@ class LandmarkBlockAbsDynamic : public LandmarkBlock<Scalar> {
     const Scalar updated_inv_dist =
         std::max(Scalar(0), lm_ptr->inv_dist + inc[2]);
 
-    if (!inc.array().isFinite().all() ||
-        !updated_direction.array().isFinite().all() ||
+    if (!inc.array().isFinite().all() || !isValidDirection(updated_direction) ||
         !isValidInvDist(updated_inv_dist)) {
       logNumericalFailure("rejecting landmark update", updated_direction,
                           updated_inv_dist);
@@ -574,6 +574,11 @@ class LandmarkBlockAbsDynamic : public LandmarkBlock<Scalar> {
            inv_dist <= kMaxInvDist;
   }
 
+  static inline bool isValidDirection(const Vec2& direction) {
+    return direction.array().isFinite().all() &&
+           direction.norm() <= kMaxDirectionNorm;
+  }
+
   inline void logNumericalFailure(const char* context, const Vec2& direction,
                                   Scalar inv_dist) const {
     if (numerical_failure_logged) return;
@@ -597,9 +602,8 @@ class LandmarkBlockAbsDynamic : public LandmarkBlock<Scalar> {
   }
 
   inline bool sanitizeLandmarkForLinearization() {
-    if (!lm_ptr->direction.array().isFinite().all() ||
-        !std::isfinite(lm_ptr->inv_dist) ||
-        lm_ptr->inv_dist < Scalar(0)) {
+    if (!isValidDirection(lm_ptr->direction) ||
+        !std::isfinite(lm_ptr->inv_dist) || lm_ptr->inv_dist < Scalar(0)) {
       logNumericalFailure("invalid landmark before linearization",
                           lm_ptr->direction, lm_ptr->inv_dist);
       state = State::NumericalFailure;

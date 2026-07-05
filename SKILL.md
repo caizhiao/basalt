@@ -1,0 +1,182 @@
+# Insta360 X3 Basalt 开发 Skill
+
+## 适用场景
+
+当后续开发、调试或运行命令涉及 Insta360 X3、`.insv`、`x3_jpeg`、`x3`、X3 offset、KB4 拟合、DoubleSphere/DS remap、双目 VIO 时，优先参考本 skill。
+
+目标是让开发者先识别当前工程支持哪些 X3 输入组合，以及目前最核心、最常用的组合是什么，避免混用图像格式、相机模型和 VIO 参数。
+
+## 当前工程中的 X3 入口
+
+- 原始 `.insv` 在线读取：`--dataset-type x3`
+- 已解码 JPEG 数据集读取：`--dataset-type x3_jpeg`
+- `.insv` 到 JPEG 数据集导出工具：`./relwithdebinfo/basalt_x3_export`
+- VIO 主程序：`./relwithdebinfo/basalt_vio`
+- X3 JPEG 数据集会包含：
+  - `cam0/data/*.jpg`, `cam0/data.csv`, `cam0/exposure.csv`
+  - `cam1/data/*.jpg`, `cam1/data.csv`, `cam1/exposure.csv`
+  - `imu0/data.csv`
+  - `calibration.json`
+  - `dataset.json`
+  - `x3_v3_offset.txt`
+  - `x3_v3_offset.json`
+
+## 两种数据形式
+
+### 1. `.insv` 原始文件
+
+使用 `--dataset-type x3`。VIO 运行时直接从 `.insv` 读取视频帧和 metadata/IMU。
+
+特点：
+
+- 输入目录是原始 X3 `.insv` 文件目录。
+- `--x3-cam-index` 只能选单个物理镜头 `0` 或 `1`。
+- `--x3-resize-ratio` 在读取端生效，默认 `0.25`。
+- 可选 `--x3-remap-model ds_remap` 进行在线 DS remap。
+- 适合快速验证原始数据读取，但当前主工作流不是它。
+
+### 2. 解码后的 JPEG 数据集
+
+使用 `--dataset-type x3_jpeg`。这是当前最主要使用的数据形式。
+
+特点：
+
+- 先用 `basalt_x3_export` 从 `.insv` 生成 JPEG、IMU、曝光时间、offset 文件和 Basalt calibration。
+- VIO 读取已经落盘的 JPEG 文件，稳定性和可复现性更好。
+- `--x3-cam-index -1` 表示读取所有 `cam*/data.csv` 中存在的相机，当前双目 VIO 主流程使用这个选项。
+- `--x3-cam-index 0` 或 `1` 表示只读取单个物理相机，并同步裁剪 calibration 为单目。
+
+## 两种相机模型组合
+
+### 组合 A：X3 offset 拟合成 Basalt KB4
+
+这是当前核心组合。
+
+数据流：
+
+```text
+.insv
+  -> basalt_x3_export 解码并 resize 原始单镜头鱼眼图
+  -> 用 X3 v3 offset 对 resize 后图像拟合 Basalt KB4 intrinsics
+  -> 输出 resized raw fisheye JPEG + kb4 calibration.json
+  -> basalt_vio --dataset-type x3_jpeg
+```
+
+关键点：
+
+- `basalt_x3_export` 默认 `--x3-camera-model kb4`，不需要显式传入。
+- 图像仍是 resize 后的原始鱼眼图，不是 DS remap 后的虚拟图。
+- `calibration.json` 中 `camera_type` 为 `kb4`。
+- VIO 命令不要加 `--x3-remap-model ds_remap`。
+- 图像分辨率、KB4 内参、`calibration.json` 中 `resolution` 必须对应同一个 resize ratio。
+
+当前主导出命令：
+
+```bash
+./relwithdebinfo/basalt_x3_export \
+  --dataset-path /media/nio/HDD/Project/insta/data/raw/VID_20260704_16 \
+  --output-path /media/nio/HDD/Project/insta/data/jpeg/VID_20260704_16_resize0_25 \
+  --x3-cam-index all \
+  --x3-resize-ratio 0.25 \
+  --x3-time-reference exposure_center \
+  --overwrite
+```
+
+当前主双目 VIO 命令：
+
+```bash
+./relwithdebinfo/basalt_vio \
+  --show-gui true \
+  --dataset-path /media/nio/HDD/Project/insta/data/jpeg/VID_20260704_16_resize0_25/ \
+  --dataset-type x3_jpeg \
+  --cam-calib /media/nio/HDD/Project/insta/data/jpeg/VID_20260704_16_resize0_25/calibration.json \
+  --config-path ../data/x3_dual_no_overlap_vio_config.json \
+  --x3-cam-index -1 \
+  --save-trajectory tum
+```
+
+### 组合 B：X3 offset remap 成 Basalt DS
+
+这是 DS 虚拟相机组合，用于把 X3 原始鱼眼通过 offset inverse remap 成 Basalt 原生 `ds` / DoubleSphere 模型。
+
+数据流：
+
+```text
+.insv
+  -> basalt_x3_export 解码并 resize 原始单镜头鱼眼图
+  -> 输出 ds calibration.json + x3_v3_offset.txt
+  -> basalt_vio --dataset-type x3_jpeg --x3-remap-model ds_remap
+  -> 读取端按 calibration.json 的 DS intrinsics 在线 remap 图像
+```
+
+关键点：
+
+- 导出时需要显式使用 `--x3-camera-model ds_remap`。
+- `calibration.json` 中 `camera_type` 为 `ds`，intrinsics 为 `fx, fy, cx, cy, xi, alpha`。
+- 如果 JPEG 仍是 export 写出的 resized raw fisheye 图，VIO 端必须加 `--x3-remap-model ds_remap`。
+- `x3_jpeg` 的 DS remap 会读取 `x3_v3_offset.txt`，根据首帧图像尺寸把 offset 缩放到实际 JPEG 分辨率，再构建 `virtual DS pixel -> raw fisheye pixel` 的 inverse remap map。
+- DS calibration 的相机数量必须和 VIO 选择的相机数量一致。双目用 `--x3-cam-index -1`，单目用 `0` 或 `1`。
+
+示例命令骨架：
+
+```bash
+./relwithdebinfo/basalt_x3_export \
+  --dataset-path <raw_insv_dir> \
+  --output-path <jpeg_ds_dir> \
+  --x3-cam-index all \
+  --x3-resize-ratio 0.25 \
+  --x3-time-reference exposure_center \
+  --x3-camera-model ds_remap \
+  --overwrite
+
+./relwithdebinfo/basalt_vio \
+  --show-gui true \
+  --dataset-path <jpeg_ds_dir>/ \
+  --dataset-type x3_jpeg \
+  --cam-calib <jpeg_ds_dir>/calibration.json \
+  --config-path ../data/x3_dual_no_overlap_vio_config.json \
+  --x3-cam-index -1 \
+  --x3-remap-model ds_remap \
+  --save-trajectory tum
+```
+
+## 当前最核心组合
+
+默认优先使用：
+
+```text
+x3_jpeg + 双目 cam0/cam1 + resized raw fisheye JPEG + kb4 calibration.json
+```
+
+也就是：
+
+- 数据集由 `basalt_x3_export` 从 `.insv` 离线生成。
+- `--x3-resize-ratio 0.25`。
+- `--x3-time-reference exposure_center`。
+- `basalt_x3_export` 使用默认 `--x3-camera-model kb4`。
+- `basalt_vio` 使用 `--dataset-type x3_jpeg`。
+- 双目使用 `--x3-cam-index -1`。
+- config 使用 `../data/x3_dual_no_overlap_vio_config.json`。
+- 轨迹保存使用 `--save-trajectory tum`。
+
+## 开发注意事项
+
+- 不要把 KB4 calibration 和 DS-remapped 图像混用。
+- 不要把 DS calibration 直接用于未开启 `--x3-remap-model ds_remap` 的 resized raw fisheye JPEG。
+- 修改时间戳逻辑时，明确使用 `exposure_center` 还是 `frame_pts`；当前主流程使用 `exposure_center`。
+- 修改 resize 或 remap 逻辑时，必须同步检查 `calibration.json` 的 `resolution`、图像实际尺寸、offset 缩放后的 `fx/fy/cx/cy`。
+- 修改双目外参时，保留 X3 v3 offset 到 Basalt `T_imu_cam` 的方向约定：Basalt 中 `T_imu_cam` 表示 camera coordinates 到 IMU frame。
+- `x3_jpeg` 双目会只保留所有选中相机共同存在的 image timestamps。
+- X3 内部 IMU 时间戳来自 metadata/JPEG 导出结果；VIO 会根据数据集 IMU timestamp 估计并覆盖 calibration 中的 `imu_update_rate`。
+- 编译开发时优先使用 `-j9`，不要沿用默认 `-j4`；本工程编译等待时间较长，`-j4` 会明显拖慢迭代。
+
+## 相关源码位置
+
+- `src/x3_export.cpp`：`.insv` 到 `x3_jpeg` 数据集导出、KB4 拟合、DS calibration 生成、IMU/曝光/manifest 写出。
+- `src/io/dataset_io_x3.cpp`：`x3` 和 `x3_jpeg` dataset reader，JPEG timestamp 对齐、IMU 读取、在线 DS remap。
+- `include/basalt/io/dataset_io_x3.h`：X3 dataset options。
+- `include/basalt/io/x3_offset_remap.h` 和 `src/io/x3_offset_remap.cpp`：X3 v3 offset 解析、projection、DS unprojection、remap map 构建。
+- `src/vio.cpp`：`basalt_vio` 中 X3 CLI 参数解析和 dataset options 转发。
+- `scripts/fit_x3_v3_to_kb4.py`：独立 KB4 拟合脚本，可作为标定/拟合逻辑参考。
+- `test/src/test_x3_offset_remap.cpp`：X3 offset 与 DS remap 相关单元测试。
+- `x3_offset_to_basalt_ds_remap_codex_plan.md`：早期 DS remap 设计方案和数学背景。

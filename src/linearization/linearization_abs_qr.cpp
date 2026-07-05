@@ -268,6 +268,19 @@ Scalar LinearizationAbsQR<Scalar, POSE_SIZE>::linearizeProblem(
 }
 
 template <typename Scalar, int POSE_SIZE>
+size_t LinearizationAbsQR<Scalar, POSE_SIZE>::getNumericalFailureLandmarks(
+    std::unordered_set<KeypointId>& failed_landmark_ids) const {
+  size_t num_failures = 0;
+  for (size_t i = 0; i < landmark_blocks.size(); i++) {
+    if (landmark_blocks[i] && landmark_blocks[i]->isNumericalFailure()) {
+      failed_landmark_ids.emplace(landmark_ids[i]);
+      num_failures++;
+    }
+  }
+  return num_failures;
+}
+
+template <typename Scalar, int POSE_SIZE>
 void LinearizationAbsQR<Scalar, POSE_SIZE>::performQR() {
   auto body = [&](const tbb::blocked_range<size_t>& range) {
     for (size_t r = range.begin(); r != range.end(); ++r) {
