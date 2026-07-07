@@ -38,6 +38,7 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 #include <cmath>
 #include <condition_variable>
 #include <ctime>
+#include <deque>
 #include <fstream>
 #include <iomanip>
 #include <iostream>
@@ -95,6 +96,9 @@ bool prev_step();
 void draw_plots();
 void drain_vio_plot_queue();
 basalt::VioVisualizationData::Ptr get_vis_data_snapshot(int64_t t_ns);
+basalt::VioVisualizationData::Ptr make_lightweight_vis_data(
+    const basalt::VioVisualizationData::Ptr& data);
+void store_vis_data_snapshot(const basalt::VioVisualizationData::Ptr& data);
 void select_single_camera_calibration(size_t cam_id);
 std::vector<basalt::X3DoubleSphere> getCalibrationDsCameras();
 void alignButton();
@@ -289,6 +293,9 @@ pangolin::OpenGlRenderState camera;
 // Visualization variables
 tbb::concurrent_unordered_map<int64_t, basalt::VioVisualizationData::Ptr>
     vis_map;
+std::deque<int64_t> vis_history_order;
+std::mutex vis_map_mutex;
+size_t gui_vis_history = 300;
 
 tbb::concurrent_bounded_queue<basalt::VioVisualizationData::Ptr> out_vis_queue;
 tbb::concurrent_bounded_queue<basalt::PoseVelBiasState<double>::Ptr>
@@ -451,6 +458,7 @@ int main(int argc, char** argv) {
   int num_threads = 0;
   bool use_imu = true;
   bool use_double = false;
+  size_t gui_vis_history_arg = gui_vis_history;
   int x3_cam_index = 0;
   double x3_resize_ratio = 0.25;
   std::string x3_time_reference = "exposure_center";
@@ -498,6 +506,9 @@ int main(int argc, char** argv) {
   app.add_option("--use-imu", use_imu, "Use IMU.");
   app.add_option("--use-double", use_double, "Use double not float.");
   app.add_option(
+      "--gui-vis-history", gui_vis_history_arg,
+      "Number of recent GUI visualization snapshots to keep. 0 keeps all snapshots.");
+  app.add_option(
       "--max-frames", max_frames,
       "Limit number of frames to process from dataset (0 means unlimited)");
   app.add_option("--x3-cam-index", x3_cam_index,
@@ -537,6 +548,8 @@ int main(int argc, char** argv) {
     return app.exit(e);
   }
 
+  gui_vis_history = gui_vis_history_arg;
+
   std::unique_ptr<ScopedSpdlogStreams> log_redirect;
   try {
     run_output_dir = createRunOutputDir(output_path);
@@ -549,6 +562,12 @@ int main(int argc, char** argv) {
 
   std::cout << "basalt_vio output directory: " << run_output_dir.string()
             << std::endl;
+  if (show_gui) {
+    std::cout << "GUI visualization history: "
+              << (gui_vis_history == 0 ? std::string("unlimited")
+                                       : std::to_string(gui_vis_history))
+              << " snapshots" << std::endl;
+  }
 
   if (!result_path.empty()) {
     const basalt::fs::path resolved_result_path = resolveOutputPath(result_path);
@@ -730,7 +749,7 @@ int main(int argc, char** argv) {
         out_vis_queue.pop(data);
 
         if (data.get()) {
-          vis_map[data->t_ns] = data;
+          store_vis_data_snapshot(data);
         } else {
           break;
         }
@@ -1311,9 +1330,43 @@ std::vector<basalt::X3DoubleSphere> getCalibrationDsCameras() {
 }
 
 basalt::VioVisualizationData::Ptr get_vis_data_snapshot(int64_t t_ns) {
+  std::lock_guard<std::mutex> lock(vis_map_mutex);
   auto it = vis_map.find(t_ns);
   if (it == vis_map.end()) return nullptr;
   return it->second;
+}
+
+basalt::VioVisualizationData::Ptr make_lightweight_vis_data(
+    const basalt::VioVisualizationData::Ptr& data) {
+  if (!data) return nullptr;
+
+  basalt::VioVisualizationData::Ptr result(new basalt::VioVisualizationData(*data));
+  if (data->opt_flow_res) {
+    basalt::OpticalFlowResult::Ptr opt_flow(
+        new basalt::OpticalFlowResult(*data->opt_flow_res));
+    opt_flow->input_images.reset();
+    result->opt_flow_res = opt_flow;
+  }
+
+  return result;
+}
+
+void store_vis_data_snapshot(const basalt::VioVisualizationData::Ptr& data) {
+  basalt::VioVisualizationData::Ptr lightweight = make_lightweight_vis_data(data);
+  if (!lightweight) return;
+
+  std::lock_guard<std::mutex> lock(vis_map_mutex);
+  const bool is_new = vis_map.find(lightweight->t_ns) == vis_map.end();
+  vis_map[lightweight->t_ns] = lightweight;
+
+  if (gui_vis_history == 0 || !is_new) return;
+
+  vis_history_order.emplace_back(lightweight->t_ns);
+  while (vis_history_order.size() > gui_vis_history) {
+    const int64_t old_t_ns = vis_history_order.front();
+    vis_history_order.pop_front();
+    vis_map.unsafe_erase(old_t_ns);
+  }
 }
 
 bool next_step() {

@@ -1239,6 +1239,40 @@ SqrtKeypointVioEstimator<Scalar_>::computeInitBootstrap(
   stats_sums_.add("vio_init_reference_cam", quality.reference_cam)
       .format("none");
 
+  auto log_init_camera_quality = [&]() {
+    std::cout << " per_cam_quality";
+    for (size_t cam_id = 0; cam_id < quality.tracks_by_cam.size(); cam_id++) {
+      const bool enough_tracks =
+          config.vio_init_min_tracks_per_cam <= 0 ||
+          quality.tracks_with_min_length_by_cam[cam_id] >=
+              static_cast<size_t>(config.vio_init_min_tracks_per_cam);
+      const bool enough_parallax =
+          config.vio_init_min_parallax_px <= 0 ||
+          quality.median_parallax_by_cam[cam_id] >=
+              Scalar(config.vio_init_min_parallax_px);
+
+      std::cout << " cam" << cam_id << "{tracks "
+                << quality.tracks_by_cam[cam_id] << " tracks_min_len "
+                << quality.tracks_with_min_length_by_cam[cam_id]
+                << " median_parallax_px "
+                << quality.median_parallax_by_cam[cam_id]
+                << " median_track_len "
+                << quality.median_track_length_by_cam[cam_id] << " score "
+                << quality.camera_score_by_cam[cam_id] << " active "
+                << (quality.camera_active_by_cam[cam_id] ? 1 : 0);
+      if (!quality.camera_active_by_cam[cam_id]) {
+        std::cout << " fail";
+        if (!enough_tracks) std::cout << ":tracks";
+        if (!enough_parallax) std::cout << ":parallax";
+      }
+      std::cout << "}";
+    }
+    std::cout << " thresholds{min_tracks_per_cam "
+              << config.vio_init_min_tracks_per_cam << " min_track_length "
+              << config.vio_init_min_track_length << " min_parallax_px "
+              << config.vio_init_min_parallax_px << "}";
+  };
+
   if (quality.window_s >= config.vio_init_min_window_s) {
     const InitBootstrap static_bootstrap =
         computeStaticInitBootstrap(curr_frame->t_ns, fallback_bg, fallback_ba);
@@ -1293,7 +1327,9 @@ SqrtKeypointVioEstimator<Scalar_>::computeInitBootstrap(
                 << " parallax_px " << quality.median_parallax_px
                 << " keyframes " << quality.selected_keyframe_t_ns.size()
                 << " active_cams " << quality.active_camera_count
-                << " reference_cam " << quality.reference_cam << std::endl;
+                << " reference_cam " << quality.reference_cam;
+      log_init_camera_quality();
+      std::cout << std::endl;
     }
     return result;
   }
@@ -1328,6 +1364,19 @@ SqrtKeypointVioEstimator<Scalar_>::computeInitBootstrap(
       for (size_t cam_id = 0; cam_id < init_active_cams.size(); cam_id++) {
         if (init_active_cams[cam_id]) candidate_cams.emplace_back(cam_id);
       }
+    }
+
+    if (config.vio_debug || config.vio_extended_logging) {
+      std::cout << "Buffered VIO no-overlap init candidate selection:"
+                << " configured_reference_cam "
+                << config.vio_no_overlap_reference_cam << " candidate_cams "
+                << candidate_cams.size() << " active_mask";
+      for (size_t cam_id = 0; cam_id < init_active_cams.size(); ++cam_id) {
+        std::cout << " cam" << cam_id << "="
+                  << (init_active_cams[cam_id] ? 1 : 0);
+      }
+      log_init_camera_quality();
+      std::cout << std::endl;
     }
 
     InitHypothesis best;

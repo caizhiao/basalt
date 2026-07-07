@@ -30,7 +30,7 @@
         "config.vio_init_min_tracks_total": 150,
         "config.vio_init_min_tracks_per_cam": 50,
         "config.vio_init_min_track_length": 4,
-        "config.vio_init_min_parallax_px": 10.0,
+        "config.vio_init_min_parallax_px": 6.0,
         "config.vio_init_min_imu_samples": 20,
         "config.vio_init_static_window_s": 1.0,
         "config.vio_init_static_min_samples": 50,
