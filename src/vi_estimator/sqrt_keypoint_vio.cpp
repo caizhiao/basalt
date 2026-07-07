@@ -1083,6 +1083,99 @@ SqrtKeypointVioEstimator<Scalar_>::computeMetricInit(
 
 template <class Scalar_>
 typename SqrtKeypointVioEstimator<Scalar_>::InitBootstrap
+SqrtKeypointVioEstimator<Scalar_>::computeStaticInitBootstrap(
+    int64_t t_ns, const Vec3& fallback_bg, const Vec3& fallback_ba) const {
+  InitBootstrap result;
+  result.t_ns = t_ns;
+  result.bg = fallback_bg;
+  result.ba = fallback_ba;
+
+  const int64_t static_window_ns =
+      static_cast<int64_t>(config.vio_init_static_window_s * 1e9);
+  const int64_t min_t_ns = t_ns - static_window_ns;
+
+  std::vector<typename ImuData<Scalar>::Ptr> static_samples;
+  for (const auto& sample : init_imu_buffer) {
+    if (sample && sample->t_ns >= min_t_ns && sample->t_ns <= t_ns) {
+      static_samples.emplace_back(sample);
+    }
+  }
+
+  result.imu_sample_count = static_samples.size();
+  if (static_samples.empty()) {
+    for (auto it = init_imu_buffer.rbegin(); it != init_imu_buffer.rend();
+         ++it) {
+      if (*it) {
+        result.accel_mean = (*it)->accel;
+        result.gyro_mean = (*it)->gyro;
+        result.imu_sample_count = 1;
+        break;
+      }
+    }
+    return result;
+  }
+
+  for (const auto& sample : static_samples) {
+    result.accel_mean += sample->accel;
+    result.gyro_mean += sample->gyro;
+  }
+  result.accel_mean /= Scalar(static_samples.size());
+  result.gyro_mean /= Scalar(static_samples.size());
+
+  for (const auto& sample : static_samples) {
+    result.accel_std += (sample->accel - result.accel_mean).cwiseAbs2();
+    result.gyro_std += (sample->gyro - result.gyro_mean).cwiseAbs2();
+  }
+  result.accel_std =
+      (result.accel_std / Scalar(static_samples.size())).cwiseSqrt();
+  result.gyro_std =
+      (result.gyro_std / Scalar(static_samples.size())).cwiseSqrt();
+
+  const Scalar accel_norm = result.accel_mean.norm();
+  const Scalar gravity_norm = g.norm();
+  const bool enough_static_samples =
+      static_samples.size() >=
+      static_cast<size_t>(std::max(1, config.vio_init_static_min_samples));
+  const bool static_gyro = result.gyro_std.maxCoeff() <
+                           Scalar(config.vio_init_static_gyro_std_thresh);
+  const bool static_accel = result.accel_std.maxCoeff() <
+                            Scalar(config.vio_init_static_accel_std_thresh);
+  const bool gravity_norm_ok =
+      std::abs(accel_norm - gravity_norm) <
+      Scalar(config.vio_init_static_accel_norm_tolerance);
+  const bool bias_norm_ok =
+      result.gyro_mean.norm() < Scalar(config.vio_init_max_bg_norm) &&
+      fallback_ba.norm() < Scalar(config.vio_init_max_ba_norm);
+
+  if (config.vio_debug || config.vio_extended_logging) {
+    std::cout << "Buffered VIO static check: t_ns " << t_ns << " samples "
+              << result.imu_sample_count << " accel_mean "
+              << result.accel_mean.transpose() << " accel_std "
+              << result.accel_std.transpose() << " accel_norm "
+              << accel_norm << " gravity_error "
+              << std::abs(accel_norm - gravity_norm) << " gyro_mean "
+              << result.gyro_mean.transpose() << " gyro_std "
+              << result.gyro_std.transpose() << " gates samples "
+              << enough_static_samples << " gyro " << static_gyro
+              << " accel " << static_accel << " gravity_norm "
+              << gravity_norm_ok << " bias " << bias_norm_ok << std::endl;
+  }
+
+  result.static_bootstrap = enough_static_samples && static_gyro &&
+                            static_accel && gravity_norm_ok && bias_norm_ok;
+  if (result.static_bootstrap) {
+    result.accepted = true;
+    result.bg = result.gyro_mean;
+    result.T_w_i.setQuaternion(
+        Eigen::Quaternion<Scalar>::FromTwoVectors(result.accel_mean,
+                                                  Vec3::UnitZ()));
+  }
+
+  return result;
+}
+
+template <class Scalar_>
+typename SqrtKeypointVioEstimator<Scalar_>::InitBootstrap
 SqrtKeypointVioEstimator<Scalar_>::computeInitBootstrap(
     const OpticalFlowResult::Ptr& curr_frame, const Vec3& fallback_bg,
     const Vec3& fallback_ba) {
@@ -1145,6 +1238,51 @@ SqrtKeypointVioEstimator<Scalar_>::computeInitBootstrap(
       .format("count");
   stats_sums_.add("vio_init_reference_cam", quality.reference_cam)
       .format("none");
+
+  if (quality.window_s >= config.vio_init_min_window_s) {
+    const InitBootstrap static_bootstrap =
+        computeStaticInitBootstrap(curr_frame->t_ns, fallback_bg, fallback_ba);
+    if (static_bootstrap.accepted) {
+      const size_t cam_count = curr_frame ? curr_frame->observations.size() : 0;
+      init_active_cams.assign(cam_count, 1);
+      init_reference_cam = cam_count > 0 ? 0 : -1;
+      if (config.vio_no_overlap_reference_cam >= 0 &&
+          config.vio_no_overlap_reference_cam < static_cast<int>(cam_count)) {
+        std::fill(init_active_cams.begin(), init_active_cams.end(), 0);
+        init_active_cams[config.vio_no_overlap_reference_cam] = 1;
+        init_reference_cam = config.vio_no_overlap_reference_cam;
+      }
+      backend_active_cams = init_active_cams;
+      init_visual_result = VisualRigInitResult();
+      init_metric_result = InitMetricResult();
+      pending_init_landmarks.clear();
+
+      stats_sums_.add("vio_init_selected_cam", init_reference_cam)
+          .format("none");
+      for (size_t cam_id = 0; cam_id < backend_active_cams.size(); ++cam_id) {
+        stats_sums_
+            .add(fmt::format("vio_init_backend_active_cam{}", cam_id),
+                 backend_active_cams[cam_id] ? 1.0 : 0.0)
+            .format("bool");
+      }
+
+      if (config.vio_debug || config.vio_extended_logging) {
+        std::cout << "Buffered VIO static init accepted: samples "
+                  << static_bootstrap.imu_sample_count << " selected_cam "
+                  << init_reference_cam << " active_mask";
+        for (size_t cam_id = 0; cam_id < backend_active_cams.size(); ++cam_id) {
+          std::cout << " cam" << cam_id << "="
+                    << (backend_active_cams[cam_id] ? 1 : 0);
+        }
+        std::cout << " accel_mean " << static_bootstrap.accel_mean.transpose()
+                  << " accel_std " << static_bootstrap.accel_std.transpose()
+                  << " gyro_mean " << static_bootstrap.gyro_mean.transpose()
+                  << " gyro_std " << static_bootstrap.gyro_std.transpose()
+                  << std::endl;
+      }
+      return static_bootstrap;
+    }
+  }
 
   if (!quality.reject_reason.empty()) {
     if (config.vio_debug || config.vio_extended_logging) {
@@ -1220,6 +1358,19 @@ SqrtKeypointVioEstimator<Scalar_>::computeInitBootstrap(
                static_cast<double>(hyp.visual.relative_pose_inliers))
           .format("count");
 
+      if (config.vio_debug || config.vio_extended_logging) {
+        std::cout << "Buffered VIO visual init candidate cam " << cam_id
+                  << " accepted " << hyp.visual.accepted << " reason "
+                  << (hyp.visual.accepted ? "accepted"
+                                          : hyp.visual.reject_reason)
+                  << " poses " << hyp.visual.pose_count << " landmarks "
+                  << hyp.visual.landmark_count << " positive_depth_ratio "
+                  << hyp.visual.positive_depth_ratio << " reproj_rmse_px "
+                  << hyp.visual.reprojection_rmse_px
+                  << " relative_pose_inliers "
+                  << hyp.visual.relative_pose_inliers << std::endl;
+      }
+
       if (!hyp.visual.accepted) {
         best_wait_reason = hyp.visual.reject_reason;
         continue;
@@ -1246,6 +1397,19 @@ SqrtKeypointVioEstimator<Scalar_>::computeInitBootstrap(
             .add(fmt::format("vio_init_metric_condition_cam{}", cam_id),
                  hyp.metric.condition)
             .format("none");
+
+        if (config.vio_debug || config.vio_extended_logging) {
+          std::cout << "Buffered VIO metric init candidate cam " << cam_id
+                    << " accepted " << hyp.metric.accepted << " reason "
+                    << (hyp.metric.accepted ? "accepted"
+                                            : hyp.metric.reject_reason)
+                    << " t_ns " << hyp.metric.t_ns << " current_t_ns "
+                    << curr_frame->t_ns << " scale " << hyp.metric.scale
+                    << " gravity_norm " << hyp.metric.gravity_norm
+                    << " gravity_error " << hyp.metric.gravity_error
+                    << " residual " << hyp.metric.residual
+                    << " condition " << hyp.metric.condition << std::endl;
+        }
 
         if (!hyp.metric.accepted || hyp.metric.t_ns != curr_frame->t_ns) {
           best_wait_reason = hyp.metric.accepted ? "metric_not_current"
@@ -1276,7 +1440,12 @@ SqrtKeypointVioEstimator<Scalar_>::computeInitBootstrap(
       if (config.vio_debug || config.vio_extended_logging) {
         std::cout << "Buffered VIO init waiting: " << best_wait_reason
                   << " candidate_cams " << candidate_cams.size()
-                  << std::endl;
+                  << " active_mask";
+        for (size_t cam_id = 0; cam_id < init_active_cams.size(); ++cam_id) {
+          std::cout << " cam" << cam_id << "="
+                    << (init_active_cams[cam_id] ? 1 : 0);
+        }
+        std::cout << std::endl;
       }
       return result;
     }
@@ -1302,6 +1471,15 @@ SqrtKeypointVioEstimator<Scalar_>::computeInitBootstrap(
     stats_sums_.add("vio_init_selected_cam", init_reference_cam)
         .format("none");
     stats_sums_.add("vio_init_hypothesis_score", best.score).format("none");
+    if (config.vio_debug || config.vio_extended_logging) {
+      std::cout << "Buffered VIO init selected_cam " << init_reference_cam
+                << " hypothesis_score " << best.score << " backend_mask";
+      for (size_t cam_id = 0; cam_id < backend_active_cams.size(); ++cam_id) {
+        std::cout << " cam" << cam_id << "="
+                  << (backend_active_cams[cam_id] ? 1 : 0);
+      }
+      std::cout << std::endl;
+    }
     stats_sums_
         .add("vio_init_visual_accepted", init_visual_result.accepted ? 1.0 : 0.0)
         .format("bool");
@@ -1397,68 +1575,17 @@ SqrtKeypointVioEstimator<Scalar_>::computeInitBootstrap(
               << init_visual_result.reprojection_rmse_px << std::endl;
   }
 
-  const int64_t static_window_ns =
-      static_cast<int64_t>(config.vio_init_static_window_s * 1e9);
-  const int64_t min_t_ns = curr_frame->t_ns - static_window_ns;
-
-  std::vector<typename ImuData<Scalar>::Ptr> static_samples;
-  for (const auto& sample : init_imu_buffer) {
-    if (sample && sample->t_ns >= min_t_ns &&
-        sample->t_ns <= curr_frame->t_ns) {
-      static_samples.emplace_back(sample);
-    }
-  }
-
-  result.imu_sample_count = static_samples.size();
-  if (static_samples.empty()) {
-    for (auto it = init_imu_buffer.rbegin(); it != init_imu_buffer.rend();
-         ++it) {
-      if (*it) {
-        result.accel_mean = (*it)->accel;
-        result.gyro_mean = (*it)->gyro;
-        result.imu_sample_count = 1;
-        break;
-      }
-    }
-    return result;
-  }
-
-  for (const auto& sample : static_samples) {
-    result.accel_mean += sample->accel;
-    result.gyro_mean += sample->gyro;
-  }
-  result.accel_mean /= Scalar(static_samples.size());
-  result.gyro_mean /= Scalar(static_samples.size());
-
-  for (const auto& sample : static_samples) {
-    result.accel_std += (sample->accel - result.accel_mean).cwiseAbs2();
-    result.gyro_std += (sample->gyro - result.gyro_mean).cwiseAbs2();
-  }
-  result.accel_std =
-      (result.accel_std / Scalar(static_samples.size())).cwiseSqrt();
-  result.gyro_std =
-      (result.gyro_std / Scalar(static_samples.size())).cwiseSqrt();
-
-  const Scalar accel_norm = result.accel_mean.norm();
-  const Scalar gravity_norm = g.norm();
-  const bool enough_static_samples =
-      static_samples.size() >=
-      static_cast<size_t>(std::max(1, config.vio_init_static_min_samples));
-  const bool static_gyro = result.gyro_std.maxCoeff() <
-                           Scalar(config.vio_init_static_gyro_std_thresh);
-  const bool static_accel = result.accel_std.maxCoeff() <
-                            Scalar(config.vio_init_static_accel_std_thresh);
-  const bool gravity_norm_ok =
-      std::abs(accel_norm - gravity_norm) <
-      Scalar(config.vio_init_static_accel_norm_tolerance);
-  const bool bias_norm_ok =
-      result.gyro_mean.norm() < Scalar(config.vio_init_max_bg_norm) &&
-      fallback_ba.norm() < Scalar(config.vio_init_max_ba_norm);
-
-  result.static_bootstrap = enough_static_samples && static_gyro &&
-                            static_accel && gravity_norm_ok && bias_norm_ok;
+  const InitBootstrap static_bootstrap =
+      computeStaticInitBootstrap(curr_frame->t_ns, fallback_bg, fallback_ba);
+  result.imu_sample_count = static_bootstrap.imu_sample_count;
+  result.accel_mean = static_bootstrap.accel_mean;
+  result.gyro_mean = static_bootstrap.gyro_mean;
+  result.accel_std = static_bootstrap.accel_std;
+  result.gyro_std = static_bootstrap.gyro_std;
+  result.static_bootstrap = static_bootstrap.static_bootstrap;
   if (result.static_bootstrap) {
-    result.bg = result.gyro_mean;
+    result.bg = static_bootstrap.bg;
+    result.T_w_i = static_bootstrap.T_w_i;
   }
 
   return result;
@@ -2348,6 +2475,15 @@ bool SqrtKeypointVioEstimator<Scalar_>::measure(
     std::cout << std::endl;
   }
 
+  const bool take_kf_now = take_kf;
+  int triang_candidates = 0;
+  int triang_no_host = 0;
+  int triang_too_few_obs = 0;
+  int triang_unproject_fail = 0;
+  int triang_low_baseline = 0;
+  int triang_bad_depth = 0;
+  int triang_accepted = 0;
+
   if (take_kf) {
     // Triangulate new points from their owning camera track, not from a fixed
     // cam0 host. This keeps no-overlap multi-camera tracks LocalMap-ready.
@@ -2357,6 +2493,7 @@ bool SqrtKeypointVioEstimator<Scalar_>::measure(
 
     int num_points_added = 0;
     for (int lm_id : unconnected_obs) {
+      triang_candidates++;
       TimeCamId tcidl(opt_flow_meas->t_ns, 0);
       Vec2 p0;
       bool found_host = false;
@@ -2370,7 +2507,10 @@ bool SqrtKeypointVioEstimator<Scalar_>::measure(
           break;
         }
       }
-      if (!found_host) continue;
+      if (!found_host) {
+        triang_no_host++;
+        continue;
+      }
 
       // Find all observations.
       std::map<TimeCamId, KeypointObservation<Scalar>> kp_obs;
@@ -2389,6 +2529,11 @@ bool SqrtKeypointVioEstimator<Scalar_>::measure(
             kp_obs[tcido] = kobs;
           }
         }
+      }
+
+      if (kp_obs.size() < 2) {
+        triang_too_few_obs++;
+        continue;
       }
 
       // Triangulate.
@@ -2410,14 +2555,20 @@ bool SqrtKeypointVioEstimator<Scalar_>::measure(
         Vec4 p0_3d, p1_3d;
         bool valid1 = calib.intrinsics[tcidl.cam_id].unproject(p0, p0_3d);
         bool valid2 = calib.intrinsics[tcido.cam_id].unproject(p1, p1_3d);
-        if (!valid1 || !valid2) continue;
+        if (!valid1 || !valid2) {
+          triang_unproject_fail++;
+          continue;
+        }
 
         SE3 T_i0_i1 = getPoseStateWithLin(tcidl.frame_id).getPose().inverse() *
                       getPoseStateWithLin(tcido.frame_id).getPose();
         SE3 T_0_1 = calib.T_i_c[tcidl.cam_id].inverse() * T_i0_i1 *
                     calib.T_i_c[tcido.cam_id];
 
-        if (T_0_1.translation().squaredNorm() < min_triang_distance2) continue;
+        if (T_0_1.translation().squaredNorm() < min_triang_distance2) {
+          triang_low_baseline++;
+          continue;
+        }
 
         Vec4 p0_triangulated = triangulate(p0_3d.template head<3>(),
                                            p1_3d.template head<3>(), T_0_1);
@@ -2432,7 +2583,10 @@ bool SqrtKeypointVioEstimator<Scalar_>::measure(
           lmdb.addLandmark(lm_id, kpt_pos);
 
           num_points_added++;
+          triang_accepted++;
           valid_kp = true;
+        } else {
+          triang_bad_depth++;
         }
       }
 
@@ -2489,6 +2643,56 @@ bool SqrtKeypointVioEstimator<Scalar_>::measure(
         .add(fmt::format("observations_target_cam{}", i),
              observations_by_target_cam[i])
         .format("count");
+  }
+
+  stats_sums_.add("triangulation_candidates", triang_candidates)
+      .format("count");
+  stats_sums_.add("triangulation_no_host", triang_no_host).format("count");
+  stats_sums_.add("triangulation_too_few_obs", triang_too_few_obs)
+      .format("count");
+  stats_sums_.add("triangulation_unproject_fail", triang_unproject_fail)
+      .format("count");
+  stats_sums_.add("triangulation_low_baseline", triang_low_baseline)
+      .format("count");
+  stats_sums_.add("triangulation_bad_depth", triang_bad_depth)
+      .format("count");
+  stats_sums_.add("triangulation_accepted", triang_accepted).format("count");
+  stats_sums_.add("lost_landmarks", static_cast<double>(lost_landmaks.size()))
+      .format("count");
+
+  const bool log_tracking =
+      config.vio_debug ||
+      (config.vio_extended_logging &&
+       (init_state_t_ns <= 0 ||
+        last_state_t_ns - init_state_t_ns <= static_cast<int64_t>(10e9) ||
+        take_kf_now));
+  if (log_tracking) {
+    std::cout << "VIO tracking frame t_ns " << last_state_t_ns
+              << " measure_frame " << current_measure_frame
+              << " raw " << raw_total << " active " << active_total
+              << " connected " << connected_total << " unconnected "
+              << unconnected_total << " connected_for_kf "
+              << connected_for_kf << " unconnected_for_kf "
+              << unconnected_obs.size() << " take_kf " << take_kf_now
+              << " frames_after_kf " << frames_after_kf
+              << " num_tracks_for_kf " << num_tracks_for_kf
+              << " lmdb_landmarks " << lmdb.numLandmarks()
+              << " lmdb_observations " << lmdb.numObservations()
+              << " lost_landmarks " << lost_landmaks.size()
+              << " init_injected " << init_landmarks_injected
+              << " triang candidates " << triang_candidates
+              << " accepted " << triang_accepted << " no_host "
+              << triang_no_host << " too_few_obs " << triang_too_few_obs
+              << " unproject_fail " << triang_unproject_fail
+              << " low_baseline " << triang_low_baseline
+              << " bad_depth " << triang_bad_depth << " backend_mask";
+    for (size_t i = 0; i < backend_active_by_cam.size(); i++) {
+      std::cout << " cam" << i << "=" << backend_active_by_cam[i]
+                << " raw" << raw_by_cam[i] << " active" << active_by_cam[i]
+                << " connected" << connected_by_cam[i] << " unconnected"
+                << unconnected_by_cam[i];
+    }
+    std::cout << std::endl;
   }
 
   optimize_and_marg(num_points_connected, lost_landmaks);

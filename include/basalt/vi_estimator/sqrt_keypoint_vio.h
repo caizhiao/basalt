@@ -318,6 +318,9 @@ class SqrtKeypointVioEstimator : public VioEstimatorBase,
   InitQualityStats computeInitQualityStats() const;
   bool computeInitImuMean(double window_s, int64_t t_ns, Vec3& accel_mean,
                           Vec3& gyro_mean, size_t& sample_count) const;
+  InitBootstrap computeStaticInitBootstrap(int64_t t_ns,
+                                           const Vec3& fallback_bg,
+                                           const Vec3& fallback_ba) const;
   InitBootstrap computeInitBootstrap(const OpticalFlowResult::Ptr& curr_frame,
                                      const Vec3& fallback_bg,
                                      const Vec3& fallback_ba);
