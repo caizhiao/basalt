@@ -379,6 +379,13 @@ RUN set -euxo pipefail \
     \) -exec perl -0pi -e 's#\$\{_IMPORT_PREFIX\}/include#/usr/local/include#g; s#/usr/local/include;/usr/local/include(?=[;"\n])#/usr/local/include#g; s#INTERFACE_INCLUDE_DIRECTORIES "/include"#INTERFACE_INCLUDE_DIRECTORIES "/usr/local/include"#g; s#"/include;#"/usr/local/include;#g; s#;/include(?=[;"\n])##g' {} + \
     && ldconfig
 
+RUN set -euxo pipefail \
+    && apt-get update \
+    && apt-get install -y --no-install-recommends \
+      libspdlog-dev \
+    && apt-get clean \
+    && rm -rf /var/lib/apt/lists/*
+
 USER ${USERNAME}
 
 ENV HOME=/home/${USERNAME}

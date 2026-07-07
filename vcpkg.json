@@ -11,6 +11,7 @@
     "cli11",
     "eigen3",
     "fmt",
+    "spdlog",
     "gtest",
     "magic-enum",
     "nlohmann-json",

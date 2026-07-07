@@ -40,7 +40,7 @@ curl -LsSf https://gitlab.com/VladyslavUsenko/basalt/-/raw/master/scripts/instal
 The installer places binaries in `~/.local/bin`, libraries in `~/.local/lib`, and data files in `~/.local/etc/basalt`.
 
 ### Source installation (X3-first presets)
-The default presets are system-first and build the trimmed X3 workflow: `basalt_x3_export`, `basalt_vio`, and the X3 offset/remap tests. The project Dockerfile installs these dependencies into the system prefix and builds a minimal OpenCV 4.12.0 from source for the X3 workflow. For a manual system-first environment, install CMake (>= 3.24), Ninja, a C++ compiler, and compatible system development packages for OpenCV, TBB, Pangolin, Eigen, fmt, CLI11, magic-enum, nlohmann-json, opengv, GTest, basalt-headers, and InstaMetadataSDK.
+The default presets are system-first and build the trimmed X3 workflow: `basalt_x3_export`, `basalt_vio`, and the X3 offset/remap tests. The project Dockerfile installs these dependencies into the system prefix and builds a minimal OpenCV 4.12.0 from source for the X3 workflow. For a manual system-first environment, install CMake (>= 3.24), Ninja, a C++ compiler, and compatible system development packages for OpenCV, TBB, Pangolin, Eigen, fmt, spdlog, CLI11, magic-enum, nlohmann-json, opengv, GTest, basalt-headers, and InstaMetadataSDK.
 ```
 git clone --recursive https://gitlab.com/VladyslavUsenko/basalt.git
 cd basalt

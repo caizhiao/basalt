@@ -37,10 +37,21 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 #include <chrono>
 #include <cmath>
 #include <condition_variable>
+#include <ctime>
+#include <fstream>
+#include <iomanip>
 #include <iostream>
+#include <memory>
+#include <sstream>
+#include <stdexcept>
 #include <thread>
+#include <utility>
 
 #include <fmt/format.h>
+
+#include <spdlog/sinks/basic_file_sink.h>
+#include <spdlog/sinks/stdout_color_sinks.h>
+#include <spdlog/spdlog.h>
 
 #include <sophus/se3.hpp>
 
@@ -68,6 +79,7 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 #include <basalt/utils/system_utils.h>
 #include <basalt/utils/vis_utils.h>
+#include <basalt/utils/filesystem.h>
 #include <basalt/utils/format.hpp>
 #include <basalt/utils/time_utils.hpp>
 
@@ -88,6 +100,150 @@ std::vector<basalt::X3DoubleSphere> getCalibrationDsCameras();
 void alignButton();
 void alignDeviceButton();
 void saveTrajectoryButton();
+
+namespace {
+
+basalt::fs::path run_output_dir(".");
+
+std::string timestampString() {
+  const std::time_t now = std::time(nullptr);
+  std::tm tm{};
+#if defined(_WIN32)
+  localtime_s(&tm, &now);
+#else
+  localtime_r(&now, &tm);
+#endif
+
+  std::ostringstream os;
+  os << std::put_time(&tm, "%Y%m%d-%H%M%S");
+  return os.str();
+}
+
+basalt::fs::path createRunOutputDir(const std::string& output_path) {
+  const basalt::fs::path base_dir =
+      output_path.empty() ? basalt::fs::path(".") : basalt::fs::path(output_path);
+  basalt::fs::create_directories(base_dir);
+
+  const std::string base_name = "basalt_vio-" + timestampString();
+  for (int suffix = 0; suffix < 1000; ++suffix) {
+    const std::string dir_name =
+        suffix == 0 ? base_name : fmt::format("{}-{:02d}", base_name, suffix);
+    basalt::fs::path candidate = base_dir / dir_name;
+    if (basalt::fs::create_directory(candidate)) return candidate;
+  }
+
+  throw std::runtime_error(
+      "Unable to create a unique basalt_vio output directory");
+}
+
+basalt::fs::path pathInRunOutputDir(const std::string& filename) {
+  return run_output_dir / filename;
+}
+
+basalt::fs::path resolveOutputPath(const std::string& path) {
+  basalt::fs::path p(path);
+  if (p.is_absolute()) return p;
+  return run_output_dir / p;
+}
+
+void createParentDirectory(const basalt::fs::path& path) {
+  const basalt::fs::path parent = path.parent_path();
+  if (!parent.empty()) basalt::fs::create_directories(parent);
+}
+
+class SpdlogStreamBuf : public std::streambuf {
+ public:
+  SpdlogStreamBuf(std::shared_ptr<spdlog::logger> logger,
+                  spdlog::level::level_enum level)
+      : logger_(std::move(logger)), level_(level) {}
+
+  ~SpdlogStreamBuf() override { flushLine(); }
+
+ protected:
+  int overflow(int ch) override {
+    if (ch == traits_type::eof()) return traits_type::not_eof(ch);
+
+    if (ch == '\n') {
+      flushLine();
+    } else {
+      line_.push_back(static_cast<char>(ch));
+    }
+    return ch;
+  }
+
+  int sync() override {
+    flushLine();
+    return 0;
+  }
+
+ private:
+  void flushLine() {
+    if (line_.empty()) return;
+    logger_->log(level_, "{}", line_);
+    line_.clear();
+  }
+
+  std::shared_ptr<spdlog::logger> logger_;
+  spdlog::level::level_enum level_;
+  std::string line_;
+};
+
+class ScopedSpdlogStreams {
+ public:
+  ScopedSpdlogStreams(std::shared_ptr<spdlog::logger> stdout_logger,
+                      std::shared_ptr<spdlog::logger> stderr_logger)
+      : cout_buf_(std::move(stdout_logger), spdlog::level::info),
+        cerr_buf_(std::move(stderr_logger), spdlog::level::err),
+        old_cout_buf_(std::cout.rdbuf(&cout_buf_)),
+        old_cerr_buf_(std::cerr.rdbuf(&cerr_buf_)) {}
+
+  ~ScopedSpdlogStreams() {
+    cout_buf_.pubsync();
+    cerr_buf_.pubsync();
+    std::cout.rdbuf(old_cout_buf_);
+    std::cerr.rdbuf(old_cerr_buf_);
+    spdlog::shutdown();
+  }
+
+ private:
+  SpdlogStreamBuf cout_buf_;
+  SpdlogStreamBuf cerr_buf_;
+  std::streambuf* old_cout_buf_;
+  std::streambuf* old_cerr_buf_;
+};
+
+std::unique_ptr<ScopedSpdlogStreams> initLogging(
+    const basalt::fs::path& output_dir) {
+  const basalt::fs::path log_path = output_dir / "basalt_vio.log";
+
+  auto file_sink =
+      std::make_shared<spdlog::sinks::basic_file_sink_mt>(log_path.string(),
+                                                          true);
+  file_sink->set_pattern("[%Y-%m-%d %H:%M:%S.%e] [%l] %v");
+
+  auto stdout_sink = std::make_shared<spdlog::sinks::stdout_color_sink_mt>();
+  stdout_sink->set_pattern("%v");
+
+  auto stderr_sink = std::make_shared<spdlog::sinks::stderr_color_sink_mt>();
+  stderr_sink->set_pattern("%v");
+
+  auto stdout_logger = std::make_shared<spdlog::logger>(
+      "basalt_vio_stdout", spdlog::sinks_init_list{stdout_sink, file_sink});
+  auto stderr_logger = std::make_shared<spdlog::logger>(
+      "basalt_vio_stderr", spdlog::sinks_init_list{stderr_sink, file_sink});
+
+  stdout_logger->set_level(spdlog::level::info);
+  stderr_logger->set_level(spdlog::level::err);
+  stdout_logger->flush_on(spdlog::level::info);
+  stderr_logger->flush_on(spdlog::level::err);
+
+  spdlog::register_logger(stdout_logger);
+  spdlog::register_logger(stderr_logger);
+
+  return std::make_unique<ScopedSpdlogStreams>(stdout_logger, stderr_logger);
+}
+
+}  // namespace
 
 // Pangolin variables
 constexpr int UI_WIDTH = 200;
@@ -288,9 +444,10 @@ int main(int argc, char** argv) {
   std::string dataset_path;
   std::string dataset_type;
   std::string config_path;
+  std::string output_path = ".";
   std::string result_path;
   std::string trajectory_fmt;
-  bool trajectory_groundtruth;
+  bool trajectory_groundtruth = false;
   int num_threads = 0;
   bool use_imu = true;
   bool use_double = false;
@@ -328,6 +485,8 @@ int main(int argc, char** argv) {
 
   app.add_option("--print-queue", print_queue, "Print queue.");
   app.add_option("--config-path", config_path, "Path to config file.");
+  app.add_option("--output-path", output_path,
+                 "Base output directory for this run. A timestamped basalt_vio-* directory will be created inside it.");
   app.add_option("--result-path", result_path,
                  "Path to result file where the system will write RMSE ATE.");
   app.add_option("--num-threads", num_threads, "Number of threads.");
@@ -376,6 +535,32 @@ int main(int argc, char** argv) {
     app.parse(argc, argv);
   } catch (const CLI::ParseError& e) {
     return app.exit(e);
+  }
+
+  std::unique_ptr<ScopedSpdlogStreams> log_redirect;
+  try {
+    run_output_dir = createRunOutputDir(output_path);
+    log_redirect = initLogging(run_output_dir);
+  } catch (const std::exception& e) {
+    std::cerr << "Failed to initialize basalt_vio output directory/logging: "
+              << e.what() << std::endl;
+    return 1;
+  }
+
+  std::cout << "basalt_vio output directory: " << run_output_dir.string()
+            << std::endl;
+
+  if (!result_path.empty()) {
+    const basalt::fs::path resolved_result_path = resolveOutputPath(result_path);
+    createParentDirectory(resolved_result_path);
+    result_path = resolved_result_path.string();
+  }
+
+  if (!marg_data_path.empty()) {
+    const basalt::fs::path resolved_marg_data_path =
+        resolveOutputPath(marg_data_path);
+    createParentDirectory(resolved_marg_data_path);
+    marg_data_path = resolved_marg_data_path.string();
   }
 
   // global thread limit is in effect until global_control object is destroyed
@@ -836,7 +1021,7 @@ int main(int argc, char** argv) {
       }
     }
 
-    stats.save_json("stats_vio.json");
+    stats.save_json(pathInRunOutputDir("stats_vio.json").string());
   }
 
   if (!aborted && !trajectory_fmt.empty()) {
@@ -1229,7 +1414,8 @@ void saveTrajectoryButton() {
 
   if (tum_rgbd_fmt) {
     {
-      std::ofstream os("trajectory.txt");
+      const basalt::fs::path trajectory_path = pathInRunOutputDir("trajectory.txt");
+      std::ofstream os(trajectory_path.string());
 
       os << "# timestamp tx ty tz qx qy qz qw" << std::endl;
 
@@ -1247,7 +1433,8 @@ void saveTrajectoryButton() {
     }
 
     if (save_groundtruth) {
-      std::ofstream os("groundtruth.txt");
+      const basalt::fs::path groundtruth_path = pathInRunOutputDir("groundtruth.txt");
+      std::ofstream os(groundtruth_path.string());
 
       os << "# timestamp tx ty tz qx qy qz qw" << std::endl;
 
@@ -1262,10 +1449,11 @@ void saveTrajectoryButton() {
     }
 
     std::cout
-        << "Saved trajectory in TUM RGB-D Dataset format in trajectory.txt"
-        << std::endl;
+        << "Saved trajectory in TUM RGB-D Dataset format in "
+        << pathInRunOutputDir("trajectory.txt").string() << std::endl;
   } else if (euroc_fmt) {
-    std::ofstream os("trajectory.csv");
+    const basalt::fs::path trajectory_path = pathInRunOutputDir("trajectory.csv");
+    std::ofstream os(trajectory_path.string());
 
     os << "#timestamp [ns],p_RS_R_x [m],p_RS_R_y [m],p_RS_R_z [m],q_RS_w "
           "[],q_RS_x [],q_RS_y [],q_RS_z []"
@@ -1280,10 +1468,11 @@ void saveTrajectoryButton() {
          << "," << pose.unit_quaternion().z() << std::endl;
     }
 
-    std::cout << "Saved trajectory in Euroc Dataset format in trajectory.csv"
-              << std::endl;
+    std::cout << "Saved trajectory in Euroc Dataset format in "
+              << trajectory_path.string() << std::endl;
   } else {
-    std::ofstream os("trajectory_kitti.txt");
+    const basalt::fs::path trajectory_path = pathInRunOutputDir("trajectory_kitti.txt");
+    std::ofstream os(trajectory_path.string());
 
     for (size_t i = 0; i < local_vio_t_ns.size(); i++) {
       Eigen::Matrix<double, 3, 4> mat = local_vio_T_w_i[i].matrix3x4();
@@ -1294,7 +1483,7 @@ void saveTrajectoryButton() {
     os.close();
 
     std::cout
-        << "Saved trajectory in KITTI Dataset format in trajectory_kitti.txt"
-        << std::endl;
+        << "Saved trajectory in KITTI Dataset format in "
+        << trajectory_path.string() << std::endl;
   }
 }
