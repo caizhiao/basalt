@@ -66,6 +66,9 @@ std::vector<X3V3Lens> parseX3V3Offset(const std::string& offset,
 X3V3Lens scaleX3LensToImage(const X3V3Lens& lens, int image_width,
                             int image_height);
 
+std::vector<int> resolveX3StitchedCamOrderByCx(
+    const std::vector<X3V3Lens>& lenses);
+
 bool projectX3OffsetV3(const X3V3Lens& lens, const Eigen::Vector3d& ray,
                        Eigen::Vector2d* uv);
 

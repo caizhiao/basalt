@@ -35,6 +35,7 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 #pragma once
 
 #include <deque>
+#include <limits>
 #include <thread>
 #include <unordered_map>
 
@@ -284,6 +285,8 @@ class SqrtKeypointVioEstimator : public VioEstimatorBase,
     std::vector<double> reprojection_rmse_by_cam;
     std::vector<InitLandmarkCandidate> landmark_candidates;
     Eigen::aligned_map<int64_t, SE3> T_w_i_by_t_ns;
+    int reference_cam = -1;
+    double score = std::numeric_limits<double>::infinity();
   };
 
   struct InitMetricResult {
@@ -323,8 +326,10 @@ class SqrtKeypointVioEstimator : public VioEstimatorBase,
   bool integrateInitImuInterval(int64_t start_t_ns, int64_t end_t_ns,
                                 const Vec3& bg, const Vec3& ba,
                                 IntegratedImuMeasurement<Scalar>& meas) const;
-  VisualRigInitResult computeVisualRigInit() const;
-  InitMetricResult computeMetricInit(const Vec3& fallback_bg,
+  VisualRigInitResult computeVisualRigInit(int reference_cam,
+                                            bool reference_cam_only) const;
+  InitMetricResult computeMetricInit(const VisualRigInitResult& visual_result,
+                                     const Vec3& fallback_bg,
                                      const Vec3& fallback_ba) const;
   bool setupInitialWindowState(const InitMetricResult& metric_result,
                                size_t imu_init_count, const Vec3& accel_init,
@@ -379,6 +384,7 @@ class SqrtKeypointVioEstimator : public VioEstimatorBase,
   std::deque<OpticalFlowResult::Ptr> init_keyframe_buffer;
   std::deque<typename ImuData<Scalar>::Ptr> init_imu_buffer;
   std::vector<char> init_active_cams;
+  std::vector<char> backend_active_cams;
   int init_reference_cam = -1;
   VisualRigInitResult init_visual_result;
   InitMetricResult init_metric_result;

@@ -164,14 +164,13 @@ x3_jpeg + 双目 cam0/cam1 + resized raw fisheye JPEG + kb4 calibration.json
 当前 `../data/x3_dual_no_overlap_vio_config.json` 使用 buffered init：
 
 - `config.vio_init_mode` 为 `buffered`，VIO 后端会先缓存 2-5 秒 optical-flow/IMU 数据，再通过质量门控启动。
-- no-overlap 双相机不再依赖固定 `config.vio_no_overlap_secondary_start_frame` 延迟第二相机；该值在 X3 双目配置中保持为 `0`。
+- no-overlap 双相机不再默认固定 cam0：`config.vio_no_overlap_reference_cam=-1` 表示自动评估 active cameras。
+- X3 双目配置默认开启 `config.vio_no_overlap_lock_selected_cam_after_init=true`：初始化阶段分别评估每路相机的 visual+metric hypothesis，选择 score 更好的主相机进入后端；未选中的 secondary camera 暂不参与后端约束，避免 no-overlap 双相机在没有共享 landmarks 时拉坏 metric scale。默认同时保持 `config.vio_no_overlap_reenable_secondary_after_start_frame=false`；需要验证 secondary camera 是否重新压缩 scale 时，才临时打开该实验开关，并配合 `config.vio_no_overlap_secondary_start_frame` 指定重新启用帧号。
 - Milestone B 后，X3 配置启动前会形成 6-15 个初始化 keyframe，并记录每路相机的 long tracks、median parallax、median track length、quality score 和 active 状态。
-- 如果只有一路相机通过 per-camera quality gate，启动时只让通过 gate 的相机进入后端；如果两路都通过，则两路一起参与。
-- Milestone C 后，buffered no-overlap init 会先生成 arbitrary-scale visual rig trajectory，并用它做 visual quality gate；当前 C 不是 full visual-only BA。
-- visual init 使用 reference camera 的跨 keyframe tracks 串联 shared-body pose，并用所有 active cameras 的 tracks 做 triangulation、positive-depth、reprojection gate 和 init landmark candidate 生成。
-- Revised Milestone D 后，X3 no-overlap 可启用 `config.vio_init_metric_initializer`：在 visual gate 通过后，使用 keyframe 间 IMU preintegration 估计 gyro bias，并线性求解 metric scale、gravity 和 keyframe velocities；成功后回填最近 `vio_max_kfs` 个初始化 keyframes 为后端 full states，并用最早回填 state 作为 marginalization prior anchor。
+- Milestone C/D 当前实现是 per-camera visual chain + 线性 inertial alignment：每个候选相机独立生成 arbitrary-scale body pose chain 和 init landmark candidates，再用 IMU preintegration 求 metric scale、gravity、velocities 和 gyro bias；当前仍不是 full visual-only BA 或 inertial-only MAP。
+- Revised Milestone D 后，metric initializer 成功会回填最近 `vio_max_kfs` 个初始化 keyframes 为后端 full states，并用最早回填 state 作为 marginalization prior anchor。
 - Milestone E 当前已实现 init-window landmark injection 路径：candidate 只允许选择已回填且 host/order 兼容的 keyframe，注入前会做 metric depth、观测数和 host guard。X3 no-overlap 配置默认 `config.vio_init_landmark_injection=true`；完整 X3 数据验证中可注入初始化 landmarks，且不再触发 host keyframe / marginalization order 断言。
-- 重点查看的初始化 stats/log 包括 `vio_init_window_s`、`vio_init_keyframes`、`vio_init_active_cams`、`vio_init_reference_cam`、`vio_init_camera_score_cam0/1`、`vio_init_camera_active_cam0/1`、`vio_init_median_parallax_px_cam0/1`、`vio_init_median_track_length_cam0/1`、`vio_init_visual_landmarks`、`vio_init_visual_positive_depth_ratio`、`vio_init_visual_reproj_rmse_px`、`vio_init_metric_scale`、`vio_init_metric_gravity_norm`、`vio_init_metric_residual`、`vio_init_metric_condition`、`vio_init_backend_keyframes`、`vio_init_landmark_candidates`、`vio_init_landmarks_skipped_bad_depth`、`vio_init_landmarks_skipped_host_not_backfilled`、`vio_init_landmarks_skipped_low_obs`、`vio_init_landmarks_injected`。
+- 重点查看的初始化 stats/log 包括 `vio_init_window_s`、`vio_init_keyframes`、`vio_init_active_cams`、`vio_init_reference_cam`、`vio_init_camera_score_cam0/1`、`vio_init_camera_active_cam0/1`、`vio_init_median_parallax_px_cam0/1`、`vio_init_median_track_length_cam0/1`、`vio_init_visual_landmarks`、`vio_init_visual_positive_depth_ratio`、`vio_init_visual_reproj_rmse_px`、`vio_init_selected_cam`、`vio_init_metric_scale_cam0/1`、`vio_init_hypothesis_score_cam0/1`、`vio_init_metric_scale`、`vio_init_metric_gravity_norm`、`vio_init_metric_residual`、`vio_init_metric_condition`、`vio_init_backend_active_cam0/1`、`backend_active_cam0/1`、`backend_active_cams`、`vio_init_backend_keyframes`、`vio_init_landmark_candidates`、`vio_init_landmarks_skipped_bad_depth`、`vio_init_landmarks_skipped_host_not_backfilled`、`vio_init_landmarks_skipped_low_obs`、`vio_init_landmarks_injected`。
 
 
 ## 开发注意事项
@@ -180,7 +179,7 @@ x3_jpeg + 双目 cam0/cam1 + resized raw fisheye JPEG + kb4 calibration.json
 - 不要把 DS calibration 直接用于未开启 `--x3-remap-model ds_remap` 的 resized raw fisheye JPEG。
 - 修改时间戳逻辑时，明确使用 `exposure_center` 还是 `frame_pts`；当前主流程使用 `exposure_center`。
 - 修改 resize 或 remap 逻辑时，必须同步检查 `calibration.json` 的 `resolution`、图像实际尺寸、offset 缩放后的 `fx/fy/cx/cy`。
-- 修改双目外参时，保留 X3 v3 offset 到 Basalt `T_imu_cam` 的方向约定：Basalt 中 `T_imu_cam` 表示 camera coordinates 到 IMU frame。
+- 修改双目外参时，保留 X3 v3 offset 到 Basalt `T_imu_cam` 的方向约定：Basalt 中 `T_imu_cam` 表示 camera coordinates 到 IMU frame；`x3_export` 和 `basalt_vio` 会打印 `R_imu_body`、每路 `T_imu_cam`、`T_cam0_cam1`、`T_cam1_cam0` 与 `cam0_anchor_as_imu_origin`，用于区分 cam-cam 外参错误、cam-IMU lever arm 缺失和 secondary 约束导致的 scale 压缩。
 - `x3_jpeg` 双目会只保留所有选中相机共同存在的 image timestamps。
 - X3 内部 IMU 时间戳来自 metadata/JPEG 导出结果；VIO 会根据数据集 IMU timestamp 估计并覆盖 calibration 中的 `imu_update_rate`。
 - 编译开发默认使用 system-first X3-only preset：`cmake --preset relwithdebinfo && cmake --build --preset relwithdebinfo -j9`。当前 Docker 镜像已把 OpenCV 4.12.0、TBB、Pangolin、Eigen、fmt、CLI11、magic-enum、nlohmann-json、opengv、GTest、basalt-headers 等依赖安装到系统前缀，不需要 vcpkg toolchain。

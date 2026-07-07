@@ -193,14 +193,42 @@ void logX3CalibrationSanity() {
   }
   std::cout << std::endl;
 
+  const double rad_to_deg = 180.0 / std::acos(-1.0);
+  for (size_t i = 0; i < calib.T_i_c.size(); ++i) {
+    const Sophus::SE3d& T_i_c = calib.T_i_c[i];
+    const Eigen::Quaterniond q_i_c(T_i_c.so3().matrix());
+    std::cout << "X3IO: calibration T_imu_cam" << i
+              << " translation_imu=" << T_i_c.translation().transpose()
+              << " q_xyzw=" << q_i_c.x() << " " << q_i_c.y() << " "
+              << q_i_c.z() << " " << q_i_c.w()
+              << " rot_deg_from_identity="
+              << T_i_c.so3().log().norm() * rad_to_deg << std::endl;
+  }
+
+  if (!calib.T_i_c.empty() && calib.T_i_c[0].translation().norm() < 1e-9) {
+    std::cout << "X3IO: calibration cam0_anchor_as_imu_origin=true "
+              << "(T_imu_cam0 translation is zero; real IMU lever arm is not "
+                 "represented)"
+              << std::endl;
+  }
+
   if (calib.T_i_c.size() >= 2) {
-    const Sophus::SE3d T_c0_c1 = calib.T_i_c[0].inverse() * calib.T_i_c[1];
-    const double baseline_m = T_c0_c1.translation().norm();
+    const Sophus::SE3d T_cam0_cam1 =
+        calib.T_i_c[0].inverse() * calib.T_i_c[1];
+    const Sophus::SE3d T_cam1_cam0 =
+        calib.T_i_c[1].inverse() * calib.T_i_c[0];
+    const double baseline_m = T_cam0_cam1.translation().norm();
     const double rotation_deg =
-        T_c0_c1.so3().log().norm() * 180.0 / std::acos(-1.0);
-    std::cout << "X3IO: calibration cam0_to_cam1 baseline=" << baseline_m
+        T_cam0_cam1.so3().log().norm() * rad_to_deg;
+    std::cout << "X3IO: calibration T_cam0_cam1 baseline=" << baseline_m
               << " m relative_rotation=" << rotation_deg << " deg"
-              << " translation_cam0=" << T_c0_c1.translation().transpose()
+              << " translation_cam0=" << T_cam0_cam1.translation().transpose()
+              << std::endl;
+    std::cout << "X3IO: calibration T_cam1_cam0 baseline="
+              << T_cam1_cam0.translation().norm()
+              << " m relative_rotation="
+              << T_cam1_cam0.so3().log().norm() * rad_to_deg << " deg"
+              << " translation_cam1=" << T_cam1_cam0.translation().transpose()
               << std::endl;
   }
 }

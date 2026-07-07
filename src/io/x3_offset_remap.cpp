@@ -161,6 +161,21 @@ X3V3Lens scaleX3LensToImage(const X3V3Lens& lens, int image_width,
   return scaled;
 }
 
+std::vector<int> resolveX3StitchedCamOrderByCx(
+    const std::vector<X3V3Lens>& lenses) {
+  if (lenses.size() != 2) {
+    throw std::runtime_error(
+        "X3 stitched camera order auto-detection expects exactly two lenses");
+  }
+  if (!std::isfinite(lenses[0].cx) || !std::isfinite(lenses[1].cx) ||
+      lenses[0].cx == lenses[1].cx) {
+    throw std::runtime_error(
+        "Cannot auto-detect X3 stitched camera order from invalid lens cx values");
+  }
+  if (lenses[0].cx < lenses[1].cx) return {0, 1};
+  return {1, 0};
+}
+
 bool projectX3OffsetV3(const X3V3Lens& lens, const Eigen::Vector3d& ray,
                        Eigen::Vector2d* uv) {
   if (!uv || !ray.allFinite()) return false;

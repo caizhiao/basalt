@@ -566,9 +566,11 @@ bool SqrtKeypointVioEstimator<Scalar_>::integrateInitImuInterval(
 
 template <class Scalar_>
 typename SqrtKeypointVioEstimator<Scalar_>::VisualRigInitResult
-SqrtKeypointVioEstimator<Scalar_>::computeVisualRigInit() const {
+SqrtKeypointVioEstimator<Scalar_>::computeVisualRigInit(
+    int reference_cam, bool reference_cam_only) const {
   VisualRigInitResult result;
   result.pose_count = init_keyframe_buffer.size();
+  result.reference_cam = reference_cam;
 
   if (init_keyframe_buffer.size() <
       static_cast<size_t>(std::max(1, config.vio_init_min_keyframes))) {
@@ -585,8 +587,8 @@ SqrtKeypointVioEstimator<Scalar_>::computeVisualRigInit() const {
   std::vector<double> reproj_error2_by_cam(cam_count, 0.0);
   std::vector<size_t> reproj_count_by_cam(cam_count, 0);
 
-  if (init_reference_cam < 0 ||
-      init_reference_cam >= static_cast<int>(cam_count)) {
+  if (reference_cam < 0 ||
+      reference_cam >= static_cast<int>(cam_count)) {
     result.reject_reason = "visual_bad_reference_cam";
     return result;
   }
@@ -601,7 +603,7 @@ SqrtKeypointVioEstimator<Scalar_>::computeVisualRigInit() const {
 
       SE3 T_i_prev_i_curr;
       size_t inliers = 0;
-      if (!estimateVisualRelativePose(prev_idx, i, init_reference_cam,
+      if (!estimateVisualRelativePose(prev_idx, i, reference_cam,
                                       T_i_prev_i_curr, inliers)) {
         continue;
       }
@@ -635,6 +637,9 @@ SqrtKeypointVioEstimator<Scalar_>::computeVisualRigInit() const {
     if (cam_id < init_active_cams.size() && !init_active_cams[cam_id]) {
       continue;
     }
+    if (reference_cam_only && static_cast<int>(cam_id) != reference_cam) {
+      continue;
+    }
 
     for (size_t i = 0; i < init_keyframe_buffer.size(); i++) {
       for (size_t j = i + 1; j < init_keyframe_buffer.size(); j++) {
@@ -659,6 +664,9 @@ SqrtKeypointVioEstimator<Scalar_>::computeVisualRigInit() const {
         continue;
       }
       if (cam_id < init_active_cams.size() && !init_active_cams[cam_id]) {
+        continue;
+      }
+      if (reference_cam_only && static_cast<int>(cam_id) != reference_cam) {
         continue;
       }
 
@@ -847,12 +855,13 @@ SqrtKeypointVioEstimator<Scalar_>::computeVisualRigInit() const {
 template <class Scalar_>
 typename SqrtKeypointVioEstimator<Scalar_>::InitMetricResult
 SqrtKeypointVioEstimator<Scalar_>::computeMetricInit(
-    const Vec3& fallback_bg, const Vec3& fallback_ba) const {
+    const VisualRigInitResult& visual_result, const Vec3& fallback_bg,
+    const Vec3& fallback_ba) const {
   InitMetricResult result;
   result.bg = fallback_bg;
   result.ba = fallback_ba;
 
-  if (!init_visual_result.accepted) {
+  if (!visual_result.accepted) {
     result.reject_reason = "metric_visual_not_ready";
     return result;
   }
@@ -861,7 +870,7 @@ SqrtKeypointVioEstimator<Scalar_>::computeMetricInit(
   t_ns.reserve(init_keyframe_buffer.size());
   for (const auto& frame : init_keyframe_buffer) {
     if (!frame) continue;
-    if (init_visual_result.T_w_i_by_t_ns.count(frame->t_ns) == 0) continue;
+    if (visual_result.T_w_i_by_t_ns.count(frame->t_ns) == 0) continue;
     t_ns.emplace_back(frame->t_ns);
   }
 
@@ -873,7 +882,7 @@ SqrtKeypointVioEstimator<Scalar_>::computeMetricInit(
   auto make_pose_state = [&](int64_t t) {
     PoseVelState<Scalar> state;
     state.t_ns = t;
-    state.T_w_i = init_visual_result.T_w_i_by_t_ns.at(t);
+    state.T_w_i = visual_result.T_w_i_by_t_ns.at(t);
     state.vel_w_i.setZero();
     return state;
   };
@@ -965,8 +974,8 @@ SqrtKeypointVioEstimator<Scalar_>::computeMetricInit(
   b.setZero();
 
   for (size_t i = 0; i < interval_count; i++) {
-    const SE3& T0 = init_visual_result.T_w_i_by_t_ns.at(t_ns[i]);
-    const SE3& T1 = init_visual_result.T_w_i_by_t_ns.at(t_ns[i + 1]);
+    const SE3& T0 = visual_result.T_w_i_by_t_ns.at(t_ns[i]);
+    const SE3& T1 = visual_result.T_w_i_by_t_ns.at(t_ns[i + 1]);
     const Mat3 R0_inv = T0.so3().inverse().matrix();
     const Vec3 dp_v = T1.translation() - T0.translation();
     const Scalar dt = Scalar(intervals[i].get_dt_ns()) * Scalar(1e-9);
@@ -1051,7 +1060,7 @@ SqrtKeypointVioEstimator<Scalar_>::computeMetricInit(
   q_align.normalize();
   const Sophus::SO3<Scalar> R_align(q_align.toRotationMatrix());
   for (size_t i = 0; i < pose_count; i++) {
-    const SE3& T_v = init_visual_result.T_w_i_by_t_ns.at(t_ns[i]);
+    const SE3& T_v = visual_result.T_w_i_by_t_ns.at(t_ns[i]);
     SE3 T_metric;
     T_metric.so3() = R_align * T_v.so3();
     T_metric.translation() = R_align * (Scalar(result.scale) * T_v.translation());
@@ -1164,10 +1173,137 @@ SqrtKeypointVioEstimator<Scalar_>::computeInitBootstrap(
   init_reference_cam = quality.reference_cam;
 
   if (config.optical_flow_rig_mode == "no_overlap_multicam") {
-    init_visual_result = computeVisualRigInit();
+    struct InitHypothesis {
+      int cam_id = -1;
+      VisualRigInitResult visual;
+      InitMetricResult metric;
+      double score = std::numeric_limits<double>::infinity();
+    };
+
+    std::vector<int> candidate_cams;
+    if (config.vio_no_overlap_reference_cam >= 0 &&
+        config.vio_no_overlap_reference_cam <
+            static_cast<int>(init_active_cams.size()) &&
+        init_active_cams[config.vio_no_overlap_reference_cam]) {
+      candidate_cams.emplace_back(config.vio_no_overlap_reference_cam);
+    } else {
+      for (size_t cam_id = 0; cam_id < init_active_cams.size(); cam_id++) {
+        if (init_active_cams[cam_id]) candidate_cams.emplace_back(cam_id);
+      }
+    }
+
+    InitHypothesis best;
+    std::string best_wait_reason = "visual_no_candidate_cam";
+    for (int cam_id : candidate_cams) {
+      InitHypothesis hyp;
+      hyp.cam_id = cam_id;
+      hyp.visual = computeVisualRigInit(cam_id, true);
+
+      stats_sums_
+          .add(fmt::format("vio_init_visual_accepted_cam{}", cam_id),
+               hyp.visual.accepted ? 1.0 : 0.0)
+          .format("bool");
+      stats_sums_
+          .add(fmt::format("vio_init_visual_landmarks_cam{}", cam_id),
+               static_cast<double>(hyp.visual.landmark_count))
+          .format("count");
+      stats_sums_
+          .add(fmt::format("vio_init_visual_reproj_rmse_px_cam{}", cam_id),
+               hyp.visual.reprojection_rmse_px)
+          .format("px");
+      stats_sums_
+          .add(fmt::format("vio_init_visual_positive_depth_ratio_cam{}", cam_id),
+               hyp.visual.positive_depth_ratio)
+          .format("ratio");
+      stats_sums_
+          .add(fmt::format("vio_init_visual_relative_pose_inliers_cam{}", cam_id),
+               static_cast<double>(hyp.visual.relative_pose_inliers))
+          .format("count");
+
+      if (!hyp.visual.accepted) {
+        best_wait_reason = hyp.visual.reject_reason;
+        continue;
+      }
+
+      if (config.vio_init_metric_initializer) {
+        hyp.metric = computeMetricInit(hyp.visual, fallback_bg, fallback_ba);
+        stats_sums_
+            .add(fmt::format("vio_init_metric_accepted_cam{}", cam_id),
+                 hyp.metric.accepted ? 1.0 : 0.0)
+            .format("bool");
+        stats_sums_.add(fmt::format("vio_init_metric_scale_cam{}", cam_id),
+                        hyp.metric.scale)
+            .format("none");
+        stats_sums_
+            .add(fmt::format("vio_init_metric_gravity_norm_cam{}", cam_id),
+                 hyp.metric.gravity_norm)
+            .format("none");
+        stats_sums_
+            .add(fmt::format("vio_init_metric_residual_cam{}", cam_id),
+                 hyp.metric.residual)
+            .format("none");
+        stats_sums_
+            .add(fmt::format("vio_init_metric_condition_cam{}", cam_id),
+                 hyp.metric.condition)
+            .format("none");
+
+        if (!hyp.metric.accepted || hyp.metric.t_ns != curr_frame->t_ns) {
+          best_wait_reason = hyp.metric.accepted ? "metric_not_current"
+                                                 : hyp.metric.reject_reason;
+          continue;
+        }
+
+        hyp.score = hyp.metric.residual +
+                    0.25 * hyp.visual.reprojection_rmse_px +
+                    1e-6 * hyp.metric.condition -
+                    1e-4 * static_cast<double>(hyp.visual.landmark_count);
+      } else {
+        hyp.score = hyp.visual.reprojection_rmse_px -
+                    1e-3 * static_cast<double>(hyp.visual.landmark_count) -
+                    1e-5 * static_cast<double>(hyp.visual.relative_pose_inliers);
+      }
+
+      stats_sums_.add(fmt::format("vio_init_hypothesis_score_cam{}", cam_id),
+                      hyp.score)
+          .format("none");
+
+      if (!std::isfinite(best.score) || hyp.score < best.score) {
+        best = std::move(hyp);
+      }
+    }
+
+    if (!std::isfinite(best.score)) {
+      if (config.vio_debug || config.vio_extended_logging) {
+        std::cout << "Buffered VIO init waiting: " << best_wait_reason
+                  << " candidate_cams " << candidate_cams.size()
+                  << std::endl;
+      }
+      return result;
+    }
+
+    init_reference_cam = best.cam_id;
+    init_visual_result = best.visual;
+    init_metric_result = best.metric;
+    backend_active_cams = init_active_cams;
+    if (config.vio_no_overlap_lock_selected_cam_after_init &&
+        init_reference_cam >= 0 &&
+        init_reference_cam < static_cast<int>(backend_active_cams.size())) {
+      std::fill(backend_active_cams.begin(), backend_active_cams.end(), 0);
+      backend_active_cams[init_reference_cam] = 1;
+    }
+
+    for (size_t cam_id = 0; cam_id < backend_active_cams.size(); ++cam_id) {
+      stats_sums_
+          .add(fmt::format("vio_init_backend_active_cam{}", cam_id),
+               backend_active_cams[cam_id] ? 1.0 : 0.0)
+          .format("bool");
+    }
+
+    stats_sums_.add("vio_init_selected_cam", init_reference_cam)
+        .format("none");
+    stats_sums_.add("vio_init_hypothesis_score", best.score).format("none");
     stats_sums_
-        .add("vio_init_visual_accepted",
-             init_visual_result.accepted ? 1.0 : 0.0)
+        .add("vio_init_visual_accepted", init_visual_result.accepted ? 1.0 : 0.0)
         .format("bool");
     stats_sums_
         .add("vio_init_visual_poses",
@@ -1189,32 +1325,8 @@ SqrtKeypointVioEstimator<Scalar_>::computeInitBootstrap(
         .add("vio_init_visual_reproj_rmse_px",
              init_visual_result.reprojection_rmse_px)
         .format("px");
-    for (size_t cam_id = 0;
-         cam_id < init_visual_result.landmarks_by_cam.size(); cam_id++) {
-      stats_sums_
-          .add(fmt::format("vio_init_visual_landmarks_cam{}", cam_id),
-               static_cast<double>(init_visual_result.landmarks_by_cam[cam_id]))
-          .format("count");
-      stats_sums_
-          .add(fmt::format("vio_init_visual_reproj_rmse_px_cam{}", cam_id),
-               init_visual_result.reprojection_rmse_by_cam[cam_id])
-          .format("px");
-    }
-
-    if (!init_visual_result.accepted) {
-      if (config.vio_debug || config.vio_extended_logging) {
-        std::cout << "Buffered VIO init waiting: "
-                  << init_visual_result.reject_reason << " visual_poses "
-                  << init_visual_result.pose_count << " visual_landmarks "
-                  << init_visual_result.landmark_count << " positive_depth "
-                  << init_visual_result.positive_depth_ratio << " rmse_px "
-                  << init_visual_result.reprojection_rmse_px << std::endl;
-      }
-      return result;
-    }
 
     if (config.vio_init_metric_initializer) {
-      init_metric_result = computeMetricInit(fallback_bg, fallback_ba);
       const InitMetricResult& metric_result = init_metric_result;
       stats_sums_
           .add("vio_init_metric_accepted", metric_result.accepted ? 1.0 : 0.0)
@@ -1244,19 +1356,6 @@ SqrtKeypointVioEstimator<Scalar_>::computeInitBootstrap(
                static_cast<double>(metric_result.pending_landmarks.size()))
           .format("count");
 
-      if (!metric_result.accepted || metric_result.t_ns != curr_frame->t_ns) {
-        if (config.vio_debug || config.vio_extended_logging) {
-          std::cout << "Buffered VIO init waiting: "
-                    << (metric_result.accepted ? "metric_not_current"
-                                               : metric_result.reject_reason)
-                    << " metric_scale " << metric_result.scale
-                    << " gravity_norm " << metric_result.gravity_norm
-                    << " residual " << metric_result.residual << " condition "
-                    << metric_result.condition << std::endl;
-        }
-        return result;
-      }
-
       result.accepted = true;
       result.static_bootstrap = false;
       result.metric_bootstrap = true;
@@ -1272,7 +1371,8 @@ SqrtKeypointVioEstimator<Scalar_>::computeInitBootstrap(
 
       if (config.vio_debug || config.vio_extended_logging) {
         std::cout << "Buffered VIO metric init accepted: t_ns "
-                  << metric_result.t_ns << " scale " << metric_result.scale
+                  << metric_result.t_ns << " selected_cam "
+                  << init_reference_cam << " scale " << metric_result.scale
                   << " gravity_norm " << metric_result.gravity_norm
                   << " residual " << metric_result.residual << " condition "
                   << metric_result.condition << " vel_w_i "
@@ -1283,6 +1383,7 @@ SqrtKeypointVioEstimator<Scalar_>::computeInitBootstrap(
     }
   } else {
     init_visual_result = VisualRigInitResult();
+    backend_active_cams = init_active_cams;
   }
 
   result.accepted = true;
@@ -1291,7 +1392,7 @@ SqrtKeypointVioEstimator<Scalar_>::computeInitBootstrap(
     std::cout << "Buffered VIO init accepted: keyframes "
               << init_keyframe_buffer.size() << " active_cams "
               << quality.active_camera_count << " reference_cam "
-              << quality.reference_cam << " visual_landmarks "
+              << init_reference_cam << " visual_landmarks "
               << init_visual_result.landmark_count << " visual_rmse_px "
               << init_visual_result.reprojection_rmse_px << std::endl;
   }
@@ -1454,7 +1555,8 @@ bool SqrtKeypointVioEstimator<Scalar_>::setupInitialWindowState(
       if (config.optical_flow_rig_mode == "no_overlap_multicam") {
         for (size_t cam_id = 0; cam_id < active_frame->observations.size();
              cam_id++) {
-          if (cam_id < init_active_cams.size() && !init_active_cams[cam_id]) {
+          if (cam_id < backend_active_cams.size() &&
+              !backend_active_cams[cam_id]) {
             active_frame->observations[cam_id].clear();
             if (cam_id < active_frame->pyramid_levels.size()) {
               active_frame->pyramid_levels[cam_id].clear();
@@ -2000,8 +2102,8 @@ size_t SqrtKeypointVioEstimator<Scalar_>::injectPendingInitLandmarks(
       continue;
     }
     if (config.optical_flow_rig_mode == "no_overlap_multicam" &&
-        pending.cam_id < init_active_cams.size() &&
-        !init_active_cams[pending.cam_id]) {
+        pending.cam_id < backend_active_cams.size() &&
+        !backend_active_cams[pending.cam_id]) {
       continue;
     }
 
@@ -2094,8 +2196,7 @@ bool SqrtKeypointVioEstimator<Scalar_>::measure(
           ? init_reference_cam
           : configured_reference_cam;
   const bool delay_secondary =
-      no_overlap_multicam && !useBufferedInit() &&
-      config.vio_no_overlap_secondary_start_frame > 0 &&
+      no_overlap_multicam && config.vio_no_overlap_secondary_start_frame > 0 &&
       current_measure_frame <
           static_cast<size_t>(config.vio_no_overlap_secondary_start_frame);
 
@@ -2116,15 +2217,35 @@ bool SqrtKeypointVioEstimator<Scalar_>::measure(
   std::unordered_set<int> unconnected_obs;
   std::vector<int> raw_by_cam(opt_flow_meas->observations.size(), 0);
   std::vector<int> active_by_cam(opt_flow_meas->observations.size(), 0);
+  std::vector<int> backend_active_by_cam(opt_flow_meas->observations.size(), 0);
   std::vector<int> connected_by_cam(opt_flow_meas->observations.size(), 0);
   std::vector<int> unconnected_by_cam(opt_flow_meas->observations.size(), 0);
+
+  const size_t secondary_reenable_frame =
+      config.vio_no_overlap_secondary_start_frame > 0
+          ? static_cast<size_t>(config.vio_no_overlap_secondary_start_frame)
+          : 0;
+  const bool reenable_secondary_after_start =
+      no_overlap_multicam && useBufferedInit() &&
+      config.vio_no_overlap_reenable_secondary_after_start_frame &&
+      current_measure_frame >= secondary_reenable_frame;
+
   for (size_t i = 0; i < active_opt_flow_meas->observations.size(); i++) {
     raw_by_cam[i] = static_cast<int>(opt_flow_meas->observations[i].size());
     bool cam_active = !delay_secondary || static_cast<int>(i) == reference_cam;
-    if (no_overlap_multicam && useBufferedInit() &&
-        i < init_active_cams.size()) {
-      cam_active = init_active_cams[i];
+    if (no_overlap_multicam && useBufferedInit()) {
+      const std::vector<char>& active_cam_mask =
+          reenable_secondary_after_start
+              ? init_active_cams
+              : (backend_active_cams.empty() ? init_active_cams
+                                             : backend_active_cams);
+      if (i < active_cam_mask.size()) {
+        cam_active = cam_active && active_cam_mask[i];
+      } else {
+        cam_active = false;
+      }
     }
+    backend_active_by_cam[i] = cam_active ? 1 : 0;
     if (!cam_active) {
       active_opt_flow_meas->observations[i].clear();
       if (i < active_opt_flow_meas->pyramid_levels.size()) {
@@ -2168,16 +2289,21 @@ bool SqrtKeypointVioEstimator<Scalar_>::measure(
 
   int raw_total = 0;
   int active_total = 0;
+  int backend_active_total = 0;
   int connected_total = 0;
   int unconnected_total = 0;
   for (size_t i = 0; i < raw_by_cam.size(); i++) {
     raw_total += raw_by_cam[i];
     active_total += active_by_cam[i];
+    backend_active_total += backend_active_by_cam[i];
     connected_total += connected_by_cam[i];
     unconnected_total += unconnected_by_cam[i];
 
     stats_sums_.add(fmt::format("raw_keypoints_cam{}", i), raw_by_cam[i])
         .format("count");
+    stats_sums_
+        .add(fmt::format("backend_active_cam{}", i), backend_active_by_cam[i])
+        .format("bool");
     stats_sums_.add(fmt::format("active_keypoints_cam{}", i), active_by_cam[i])
         .format("count");
     stats_sums_
@@ -2190,6 +2316,7 @@ bool SqrtKeypointVioEstimator<Scalar_>::measure(
   }
   stats_sums_.add("raw_keypoints", raw_total).format("count");
   stats_sums_.add("active_keypoints", active_total).format("count");
+  stats_sums_.add("backend_active_cams", backend_active_total).format("count");
   stats_sums_.add("connected_keypoints", connected_total).format("count");
   stats_sums_.add("unconnected_keypoints", unconnected_total).format("count");
   stats_sums_.add("connected_keypoints_for_kf", connected_for_kf)

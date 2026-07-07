@@ -107,6 +107,8 @@ struct VioConfig {
   double vio_init_inertial_max_condition;
   int vio_no_overlap_reference_cam;
   int vio_no_overlap_secondary_start_frame;
+  bool vio_no_overlap_lock_selected_cam_after_init;
+  bool vio_no_overlap_reenable_secondary_after_start_frame;
 
   bool vio_enforce_realtime;
 

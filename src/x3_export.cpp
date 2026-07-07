@@ -48,6 +48,8 @@ struct Options {
   std::string dataset_path;
   std::string output_path;
   std::string cam_index = "all";
+  std::string input_layout = "auto";
+  std::string stitched_cam_order = "auto";
   double resize_ratio = 0.25;
   std::string time_reference = "exposure_center";
   int64_t cam_time_offset_ns = 0;
@@ -72,9 +74,18 @@ struct Options {
   double ds_safety_scale = 1.02;
 };
 
+struct VideoSegment {
+  fs::path video_path;
+  int usable_frame_count = 0;
+  int source_width = 0;
+  int source_height = 0;
+};
+
 struct CameraExport {
   int cam_index = 0;
-  fs::path video_path;
+  std::vector<VideoSegment> segments;
+  cv::Rect source_roi;
+  bool use_source_roi = false;
   int usable_frame_count = 0;
 };
 
@@ -241,6 +252,116 @@ std::vector<int> parseCamSelection(const std::string& selection) {
   }
   std::sort(result.begin(), result.end());
   return result;
+}
+
+bool fileNameContains(const fs::path& path, const std::string& token) {
+  return path.filename().string().find(token) != std::string::npos;
+}
+
+std::vector<int> parseManualStitchedCamOrder(const std::string& order) {
+  std::vector<int> result;
+  std::stringstream ss(order);
+  std::string item;
+  while (std::getline(ss, item, ',')) {
+    if (item.empty()) continue;
+    result.emplace_back(std::stoi(item));
+  }
+  if (result.size() != 2 ||
+      !((result[0] == 0 && result[1] == 1) ||
+        (result[0] == 1 && result[1] == 0))) {
+    throw std::runtime_error("--x3-stitched-cam-order must be auto, 0,1, or 1,0");
+  }
+  return result;
+}
+
+std::string stitchedCamOrderToString(const std::vector<int>& order) {
+  if (order.size() != 2) {
+    throw std::runtime_error("Resolved stitched camera order must contain two cameras");
+  }
+  return std::to_string(order[0]) + "," + std::to_string(order[1]);
+}
+
+std::vector<int> resolveStitchedCamOrder(
+    const std::string& requested_order, const std::vector<X3V3Lens>& lenses) {
+  const std::string order = lower(requested_order);
+  if (order != "auto") return parseManualStitchedCamOrder(requested_order);
+
+  std::vector<basalt::X3V3Lens> shared_lenses;
+  shared_lenses.reserve(lenses.size());
+  for (const auto& lens : lenses) {
+    basalt::X3V3Lens shared;
+    shared.xi = lens.xi;
+    shared.fx = lens.fx;
+    shared.fy = lens.fy;
+    shared.cx = lens.cx;
+    shared.cy = lens.cy;
+    shared.yaw = lens.yaw;
+    shared.pitch = lens.pitch;
+    shared.roll = lens.roll;
+    shared.tx = lens.tx;
+    shared.ty = lens.ty;
+    shared.tz = lens.tz;
+    shared.k1 = lens.k1;
+    shared.k2 = lens.k2;
+    shared.k3 = lens.k3;
+    shared.p1 = lens.p1;
+    shared.p2 = lens.p2;
+    shared.width = lens.width;
+    shared.height = lens.height;
+    shared.lens_type = lens.lens_type;
+    shared_lenses.emplace_back(shared);
+  }
+  return basalt::resolveX3StitchedCamOrderByCx(shared_lenses);
+}
+
+cv::Rect stitchedRoiForCam(int cam_index, int source_width, int source_height,
+                           const std::vector<int>& stitched_cam_order) {
+  if (source_width <= 0 || source_height <= 0 || source_width % 2 != 0) {
+    throw std::runtime_error("Invalid stitched video dimensions " +
+                             std::to_string(source_width) + "x" +
+                             std::to_string(source_height));
+  }
+  const int lens_width = source_width / 2;
+  if (lens_width != source_height) {
+    throw std::runtime_error("Stitched X3 layout expects two square fisheye "
+                             "images, got source resolution " +
+                             std::to_string(source_width) + "x" +
+                             std::to_string(source_height));
+  }
+
+  const auto it =
+      std::find(stitched_cam_order.begin(), stitched_cam_order.end(), cam_index);
+  if (it == stitched_cam_order.end()) {
+    throw std::runtime_error("Camera index " + std::to_string(cam_index) +
+                             " is not present in stitched camera order");
+  }
+  const int position =
+      static_cast<int>(std::distance(stitched_cam_order.begin(), it));
+  return cv::Rect(position * lens_width, 0, lens_width, source_height);
+}
+
+std::string detectInputLayout(const std::string& requested_layout,
+                              const std::vector<fs::path>& insv_files,
+                              int first_video_width, int first_video_height,
+                              size_t lens_count) {
+  const std::string layout = lower(requested_layout);
+  if (layout != "auto" && layout != "legacy_dual_file" &&
+      layout != "dual_fisheye_stitched") {
+    throw std::runtime_error(
+        "--x3-input-layout must be auto, legacy_dual_file, or dual_fisheye_stitched");
+  }
+  if (layout != "auto") return layout;
+
+  bool has_cam10_file = false;
+  for (const auto& file : insv_files) {
+    has_cam10_file = has_cam10_file || fileNameContains(file, "_10_");
+  }
+
+  if (!has_cam10_file && lens_count >= 2 && first_video_width > 0 &&
+      first_video_height > 0 && first_video_width == 2 * first_video_height) {
+    return "dual_fisheye_stitched";
+  }
+  return "legacy_dual_file";
 }
 
 int64_t roundToNs(double seconds) {
@@ -890,6 +1011,9 @@ CalibrationDiagnostics writeCalibrationJson(
     int64_t cam_time_offset_ns, const Options& options) {
   validateCameraSelection(cameras, lenses);
   const Eigen::Matrix3d R_imu_body = adjustedRImuBody(lenses);
+  std::cout << "X3 export: R_imu_body rows=[" << R_imu_body.row(0) << "] ["
+            << R_imu_body.row(1) << "] [" << R_imu_body.row(2) << "]"
+            << std::endl;
 
   std::ofstream os(output_path / "calibration.json");
   if (!os.is_open()) throw std::runtime_error("Unable to write calibration.json");
@@ -943,8 +1067,16 @@ CalibrationDiagnostics writeCalibrationJson(
     }
 
     intrinsics.emplace_back(intr);
-    extrinsics.emplace_back(
-        v3LensToBasaltTic(lens, physical_cam_id, lenses.size(), R_imu_body));
+    BasaltCameraExtrinsic extrinsic =
+        v3LensToBasaltTic(lens, physical_cam_id, lenses.size(), R_imu_body);
+    std::cout << "X3 export: cam" << camera.cam_index
+              << " raw_T_0_n=" << lens.tx << " " << lens.ty << " "
+              << lens.tz
+              << " T_imu_cam_translation=" << extrinsic.t_i_c.transpose()
+              << " q_xyzw=" << extrinsic.q_i_c.x() << " "
+              << extrinsic.q_i_c.y() << " " << extrinsic.q_i_c.z() << " "
+              << extrinsic.q_i_c.w() << std::endl;
+    extrinsics.emplace_back(extrinsic);
   }
 
   CalibrationDiagnostics diagnostics;
@@ -953,10 +1085,20 @@ CalibrationDiagnostics writeCalibrationJson(
         rotationAngleDeg(extrinsics[0].R_i_c.transpose() * extrinsics[1].R_i_c);
     diagnostics.baseline_m =
         (extrinsics[1].t_i_c - extrinsics[0].t_i_c).norm();
+    const Eigen::Vector3d t_cam0_cam1 = extrinsics[0].R_i_c.transpose() *
+                                        (extrinsics[1].t_i_c -
+                                         extrinsics[0].t_i_c);
+    const Eigen::Vector3d t_cam1_cam0 = extrinsics[1].R_i_c.transpose() *
+                                        (extrinsics[0].t_i_c -
+                                         extrinsics[1].t_i_c);
 
     std::cout << "X3 export: calibration relative_rotation_deg="
               << diagnostics.relative_rotation_deg
-              << " baseline_m=" << diagnostics.baseline_m << std::endl;
+              << " baseline_m=" << diagnostics.baseline_m
+              << " T_cam0_cam1_translation_cam0="
+              << t_cam0_cam1.transpose()
+              << " T_cam1_cam0_translation_cam1="
+              << t_cam1_cam0.transpose() << std::endl;
 
     if (diagnostics.relative_rotation_deg < 150.0 ||
         diagnostics.relative_rotation_deg > 210.0) {
@@ -1118,6 +1260,39 @@ int findUsableFrameCount(cv::VideoCapture& cap, int reported_frame_count,
                            video_path.string());
 }
 
+VideoSegment probeVideoSegment(const fs::path& video_path, double* fps_out) {
+  cv::VideoCapture probe(video_path.string(), cv::CAP_ANY);
+  if (!probe.isOpened()) {
+    throw std::runtime_error("OpenCV cannot open " + video_path.string());
+  }
+
+  const int reported_frame_count =
+      static_cast<int>(std::llround(probe.get(cv::CAP_PROP_FRAME_COUNT)));
+  const double fps = probe.get(cv::CAP_PROP_FPS);
+  const int width =
+      static_cast<int>(std::llround(probe.get(cv::CAP_PROP_FRAME_WIDTH)));
+  const int height =
+      static_cast<int>(std::llround(probe.get(cv::CAP_PROP_FRAME_HEIGHT)));
+  if (reported_frame_count <= 0 || !(fps > 0.0) || width <= 0 || height <= 0) {
+    throw std::runtime_error("Invalid video metadata for " + video_path.string());
+  }
+
+  VideoSegment segment;
+  segment.video_path = video_path;
+  segment.source_width = width;
+  segment.source_height = height;
+  segment.usable_frame_count =
+      findUsableFrameCount(probe, reported_frame_count, video_path);
+  if (segment.usable_frame_count != reported_frame_count) {
+    std::cout << video_path.filename().string()
+              << ": trimming unreadable tail frames reported="
+              << reported_frame_count
+              << " usable=" << segment.usable_frame_count << std::endl;
+  }
+  if (fps_out) *fps_out = fps;
+  return segment;
+}
+
 std::vector<int64_t> buildImageTimestamps(
     int frame_count, double fps, const ins_metadata::MetaDataParser& parser,
     const std::vector<RawTimelapseItem_t>& frame_time_items,
@@ -1190,11 +1365,6 @@ size_t exportCamera(const CameraExport& camera, const fs::path& output_path,
                     const std::vector<int64_t>& timestamps,
                     const std::map<int64_t, int64_t>& exposure_by_image_t_ns,
                     const Options& options, int& dst_width, int& dst_height) {
-  cv::VideoCapture cap(camera.video_path.string(), cv::CAP_ANY);
-  if (!cap.isOpened()) {
-    throw std::runtime_error("OpenCV cannot open " + camera.video_path.string());
-  }
-
   const fs::path cam_dir = output_path / ("cam" + std::to_string(camera.cam_index));
   const fs::path data_dir = cam_dir / "data";
   fs::create_directories(data_dir);
@@ -1215,36 +1385,60 @@ size_t exportCamera(const CameraExport& camera, const fs::path& output_path,
                              : timestamps.size();
 
   size_t written = 0;
-  for (size_t frame_id = 0; frame_id < frame_limit; ++frame_id) {
-    cv::Mat frame;
-    if (!cap.read(frame) || frame.empty()) {
-      std::cout << "cam" << camera.cam_index << ": stopped at unreadable frame "
-                << frame_id << std::endl;
-      break;
+  for (const auto& segment : camera.segments) {
+    if (written >= frame_limit) break;
+
+    cv::VideoCapture cap(segment.video_path.string(), cv::CAP_ANY);
+    if (!cap.isOpened()) {
+      throw std::runtime_error("OpenCV cannot open " + segment.video_path.string());
     }
 
-    cv::Mat resized = resizeForExport(frame, options.resize_ratio);
-    dst_width = resized.cols;
-    dst_height = resized.rows;
+    for (int segment_frame = 0;
+         segment_frame < segment.usable_frame_count && written < frame_limit;
+         ++segment_frame) {
+      cv::Mat frame;
+      if (!cap.read(frame) || frame.empty()) {
+        std::cout << "cam" << camera.cam_index << ": stopped at unreadable frame "
+                  << segment_frame << " from " << segment.video_path << std::endl;
+        break;
+      }
 
-    const std::string filename = frameFileName(frame_id);
-    const fs::path image_path = data_dir / filename;
-    if (!cv::imwrite(image_path.string(), resized, jpeg_params)) {
-      throw std::runtime_error("Failed to write JPEG: " + image_path.string());
-    }
+      cv::Mat camera_frame;
+      if (camera.use_source_roi) {
+        if (camera.source_roi.x < 0 || camera.source_roi.y < 0 ||
+            camera.source_roi.x + camera.source_roi.width > frame.cols ||
+            camera.source_roi.y + camera.source_roi.height > frame.rows) {
+          throw std::runtime_error("Camera ROI is outside frame for " +
+                                   segment.video_path.string());
+        }
+        camera_frame = frame(camera.source_roi);
+      } else {
+        camera_frame = frame;
+      }
 
-    const int64_t t_ns = timestamps[frame_id];
-    data_csv << t_ns << ',' << filename << '\n';
+      cv::Mat resized = resizeForExport(camera_frame, options.resize_ratio);
+      dst_width = resized.cols;
+      dst_height = resized.rows;
 
-    const auto exp_it = exposure_by_image_t_ns.find(t_ns);
-    const int64_t exposure_ns =
-        exp_it == exposure_by_image_t_ns.end() ? 0 : exp_it->second;
-    exposure_csv << t_ns << ',' << exposure_ns << '\n';
+      const std::string filename = frameFileName(written);
+      const fs::path image_path = data_dir / filename;
+      if (!cv::imwrite(image_path.string(), resized, jpeg_params)) {
+        throw std::runtime_error("Failed to write JPEG: " + image_path.string());
+      }
 
-    ++written;
-    if (written % 100 == 0) {
-      std::cout << "cam" << camera.cam_index << ": wrote " << written
-                << " frames" << std::endl;
+      const int64_t t_ns = timestamps[written];
+      data_csv << t_ns << ',' << filename << '\n';
+
+      const auto exp_it = exposure_by_image_t_ns.find(t_ns);
+      const int64_t exposure_ns =
+          exp_it == exposure_by_image_t_ns.end() ? 0 : exp_it->second;
+      exposure_csv << t_ns << ',' << exposure_ns << '\n';
+
+      ++written;
+      if (written % 100 == 0) {
+        std::cout << "cam" << camera.cam_index << ": wrote " << written
+                  << " frames" << std::endl;
+      }
     }
   }
 
@@ -1255,9 +1449,12 @@ size_t exportCamera(const CameraExport& camera, const fs::path& output_path,
 
 void writeDatasetManifest(const fs::path& output_path, const Options& options,
                           const std::vector<CameraExport>& cameras,
-                          int src_width, int src_height, int dst_width,
-                          int dst_height, double fps, size_t imu_count,
-                          size_t image_count, const fs::path& metadata_file,
+                          const std::string& input_layout,
+                          const std::string& resolved_stitched_cam_order,
+                          int src_width, int src_height, int lens_src_width,
+                          int lens_src_height, int dst_width, int dst_height,
+                          double fps, size_t imu_count, size_t image_count,
+                          const fs::path& metadata_file,
                           const std::string& camera_type,
                           const std::string& firmware,
                           const std::string& serial_number,
@@ -1273,6 +1470,10 @@ void writeDatasetManifest(const fs::path& output_path, const Options& options,
   os << "  \"metadata_file\": \"" << jsonEscape(metadata_file.string()) << "\",\n";
   os << "  \"camera_type\": \"" << jsonEscape(camera_type) << "\",\n";
   os << "  \"calibration_camera_model\": \"" << jsonEscape(options.camera_model) << "\",\n";
+  os << "  \"input_layout\": \"" << jsonEscape(input_layout) << "\",\n";
+  os << "  \"stitched_cam_order\": \"" << jsonEscape(options.stitched_cam_order) << "\",\n";
+  os << "  \"resolved_stitched_cam_order\": \""
+     << jsonEscape(resolved_stitched_cam_order) << "\",\n";
   os << "  \"firmware\": \"" << jsonEscape(firmware) << "\",\n";
   os << "  \"serial_number\": \"" << jsonEscape(serial_number) << "\",\n";
   os << "  \"v3_offset_file\": \"x3_v3_offset.txt\",\n";
@@ -1299,16 +1500,34 @@ void writeDatasetManifest(const fs::path& output_path, const Options& options,
   os << "  \"fps\": " << fps << ",\n";
   os << "  \"source_resolution\": [" << src_width << ", " << src_height
      << "],\n";
+  os << "  \"lens_source_resolution\": [" << lens_src_width << ", "
+     << lens_src_height << "],\n";
   os << "  \"image_resolution\": [" << dst_width << ", " << dst_height
      << "],\n";
   os << "  \"num_images_per_camera\": " << image_count << ",\n";
   os << "  \"num_imu_samples\": " << imu_count << ",\n";
   os << "  \"cameras\": [\n";
   for (size_t i = 0; i < cameras.size(); ++i) {
-    os << "    {\"cam_index\": " << cameras[i].cam_index
-       << ", \"video\": \"" << jsonEscape(cameras[i].video_path.string())
-       << "\", \"usable_frame_count\": " << cameras[i].usable_frame_count
-       << "}";
+    const auto& camera = cameras[i];
+    os << "    {\"cam_index\": " << camera.cam_index
+       << ", \"usable_frame_count\": " << camera.usable_frame_count;
+    if (camera.use_source_roi) {
+      os << ", \"source_roi\": [" << camera.source_roi.x << ", "
+         << camera.source_roi.y << ", " << camera.source_roi.width << ", "
+         << camera.source_roi.height << "]";
+    } else {
+      os << ", \"source_roi\": null";
+    }
+    os << ", \"segments\": [";
+    for (size_t j = 0; j < camera.segments.size(); ++j) {
+      const auto& segment = camera.segments[j];
+      os << "{\"video\": \"" << jsonEscape(segment.video_path.string())
+         << "\", \"source_resolution\": [" << segment.source_width << ", "
+         << segment.source_height << "], \"usable_frame_count\": "
+         << segment.usable_frame_count << "}";
+      os << (j + 1 == camera.segments.size() ? "" : ", ");
+    }
+    os << "]}";
     os << (i + 1 == cameras.size() ? "\n" : ",\n");
   }
   os << "  ]\n";
@@ -1338,23 +1557,28 @@ int run(const Options& options) {
 
   const fs::path dataset_path(options.dataset_path);
   const fs::path output_path(options.output_path);
-  if (!fs::exists(dataset_path) || !fs::is_directory(dataset_path)) {
-    throw std::runtime_error("Dataset path does not exist or is not a directory: " +
+  if (!fs::exists(dataset_path)) {
+    throw std::runtime_error("Dataset path does not exist: " +
                              dataset_path.string());
   }
   ensureOutputDirectory(output_path, options.overwrite);
 
-  const std::vector<fs::path> insv_files = listInsvFiles(dataset_path);
+  std::vector<fs::path> insv_files;
+  if (fs::is_regular_file(dataset_path)) {
+    if (lower(dataset_path.extension().string()) != ".insv") {
+      throw std::runtime_error("Dataset file is not an .insv file: " +
+                               dataset_path.string());
+    }
+    insv_files.emplace_back(dataset_path);
+  } else if (fs::is_directory(dataset_path)) {
+    insv_files = listInsvFiles(dataset_path);
+  } else {
+    throw std::runtime_error("Dataset path is not a file or directory: " +
+                             dataset_path.string());
+  }
   if (insv_files.empty()) {
     throw std::runtime_error("No .insv files found in " + dataset_path.string());
   }
-  warnUnpairedInsvFiles(insv_files);
-
-  std::vector<CameraExport> cameras;
-  for (const int cam_index : parseCamSelection(options.cam_index)) {
-    cameras.push_back({cam_index, selectVideoFile(insv_files, cam_index), 0});
-  }
-
   const fs::path metadata_file = selectMetadataOwnerFile(insv_files);
   auto parser = std::make_shared<ins_metadata::MetaDataParser>();
   if (!parser->Parse(metadata_file.string())) {
@@ -1382,50 +1606,117 @@ int run(const Options& options) {
     exposure_by_t_ns[x3TimestampToNs(item.timestamp)] = item.shutter_speed_s;
   }
 
+  double first_video_fps = 0.0;
+  const VideoSegment first_video = probeVideoSegment(insv_files.front(), &first_video_fps);
+  const std::string input_layout = detectInputLayout(
+      options.input_layout, insv_files, first_video.source_width,
+      first_video.source_height, lenses.size());
+  const std::vector<int> selected_cam_indices = parseCamSelection(options.cam_index);
+  std::string resolved_stitched_cam_order = "n/a";
+
+  std::vector<CameraExport> cameras;
   double fps = 0.0;
   int src_width = 0;
   int src_height = 0;
-  int frame_count = std::numeric_limits<int>::max();
-  for (auto& camera : cameras) {
-    cv::VideoCapture probe(camera.video_path.string(), cv::CAP_ANY);
-    if (!probe.isOpened()) {
-      throw std::runtime_error("OpenCV cannot open " + camera.video_path.string());
+  int lens_src_width = 0;
+  int lens_src_height = 0;
+  int frame_count = 0;
+
+  if (input_layout == "legacy_dual_file") {
+    warnUnpairedInsvFiles(insv_files);
+    frame_count = std::numeric_limits<int>::max();
+
+    for (const int cam_index : selected_cam_indices) {
+      double camera_fps = 0.0;
+      VideoSegment segment =
+          probeVideoSegment(selectVideoFile(insv_files, cam_index), &camera_fps);
+      if (fps == 0.0) {
+        fps = camera_fps;
+        src_width = segment.source_width;
+        src_height = segment.source_height;
+        lens_src_width = segment.source_width;
+        lens_src_height = segment.source_height;
+      } else if (std::abs(camera_fps - fps) > 1e-6 ||
+                 segment.source_width != src_width ||
+                 segment.source_height != src_height) {
+        throw std::runtime_error("Legacy dual-file X3 videos have inconsistent metadata");
+      }
+
+      CameraExport camera;
+      camera.cam_index = cam_index;
+      camera.segments.emplace_back(segment);
+      camera.use_source_roi = false;
+      camera.usable_frame_count = segment.usable_frame_count;
+      cameras.emplace_back(camera);
+      frame_count = std::min(frame_count, camera.usable_frame_count);
+    }
+  } else if (input_layout == "dual_fisheye_stitched") {
+    if (lenses.size() < 2) {
+      throw std::runtime_error(
+          "dual_fisheye_stitched input requires at least two V3 offset lenses");
+    }
+    const std::vector<int> stitched_cam_order =
+        resolveStitchedCamOrder(options.stitched_cam_order, lenses);
+    resolved_stitched_cam_order = stitchedCamOrderToString(stitched_cam_order);
+    for (const auto& file : insv_files) {
+      if (fileNameContains(file, "_10_")) {
+        throw std::runtime_error(
+            "dual_fisheye_stitched input should contain only stitched _00_ segments; found " +
+            file.string());
+      }
     }
 
-    const int reported_frame_count =
-        static_cast<int>(std::llround(probe.get(cv::CAP_PROP_FRAME_COUNT)));
-    const double camera_fps = probe.get(cv::CAP_PROP_FPS);
-    const int camera_width =
-        static_cast<int>(std::llround(probe.get(cv::CAP_PROP_FRAME_WIDTH)));
-    const int camera_height =
-        static_cast<int>(std::llround(probe.get(cv::CAP_PROP_FRAME_HEIGHT)));
-    if (reported_frame_count <= 0 || !(camera_fps > 0.0) || camera_width <= 0 ||
-        camera_height <= 0) {
-      throw std::runtime_error("Invalid video metadata for " +
-                               camera.video_path.string());
+    std::vector<VideoSegment> stitched_segments;
+    for (size_t segment_idx = 0; segment_idx < insv_files.size(); ++segment_idx) {
+      double segment_fps = 0.0;
+      VideoSegment segment;
+      if (segment_idx == 0) {
+        segment = first_video;
+        segment_fps = first_video_fps;
+      } else {
+        segment = probeVideoSegment(insv_files[segment_idx], &segment_fps);
+      }
+      if (fps == 0.0) {
+        fps = segment_fps;
+        src_width = segment.source_width;
+        src_height = segment.source_height;
+      } else if (std::abs(segment_fps - fps) > 1e-6 ||
+                 segment.source_width != src_width ||
+                 segment.source_height != src_height) {
+        throw std::runtime_error("Stitched X3 segments have inconsistent video metadata");
+      }
+      stitched_segments.emplace_back(segment);
+      frame_count += segment.usable_frame_count;
     }
 
-    camera.usable_frame_count =
-        findUsableFrameCount(probe, reported_frame_count, camera.video_path);
-    if (camera.usable_frame_count != reported_frame_count) {
-      std::cout << "cam" << camera.cam_index
-                << ": trimming unreadable tail frames reported="
-                << reported_frame_count
-                << " usable=" << camera.usable_frame_count << std::endl;
+    const cv::Rect first_roi =
+        stitchedRoiForCam(selected_cam_indices.front(), src_width, src_height,
+                          stitched_cam_order);
+    lens_src_width = first_roi.width;
+    lens_src_height = first_roi.height;
+    for (const int cam_index : selected_cam_indices) {
+      CameraExport camera;
+      camera.cam_index = cam_index;
+      camera.segments = stitched_segments;
+      camera.source_roi =
+          stitchedRoiForCam(cam_index, src_width, src_height, stitched_cam_order);
+      camera.use_source_roi = true;
+      camera.usable_frame_count = frame_count;
+      cameras.emplace_back(camera);
     }
-
-    if (fps == 0.0) {
-      fps = camera_fps;
-      src_width = camera_width;
-      src_height = camera_height;
-    }
-    frame_count = std::min(frame_count, camera.usable_frame_count);
+  } else {
+    throw std::runtime_error("Unsupported X3 input layout: " + input_layout);
   }
 
-  const int export_width =
-      std::max(1, static_cast<int>(std::llround(src_width * options.resize_ratio)));
-  const int export_height =
-      std::max(1, static_cast<int>(std::llround(src_height * options.resize_ratio)));
+  if (cameras.empty() || frame_count <= 0 || !(fps > 0.0) || src_width <= 0 ||
+      src_height <= 0 || lens_src_width <= 0 || lens_src_height <= 0) {
+    throw std::runtime_error("Failed to initialize X3 export video layout");
+  }
+
+  const int export_width = std::max(
+      1, static_cast<int>(std::llround(lens_src_width * options.resize_ratio)));
+  const int export_height = std::max(
+      1, static_cast<int>(std::llround(lens_src_height * options.resize_ratio)));
   const int target_width =
       options.camera_model == "ds_remap" ? options.ds_width : export_width;
   const int target_height =
@@ -1444,11 +1735,13 @@ int run(const Options& options) {
     throw std::runtime_error("Unable to estimate IMU update rate from metadata");
   }
 
-  std::cout << "X3 export: metadata=" << metadata_file << " frames="
-            << frame_count << " fps=" << fps << " source=" << src_width
-            << "x" << src_height << " export=" << export_width << "x"
-            << export_height << " calib=" << target_width << "x"
-            << target_height << " imu_samples=" << gyro_items.size()
+  std::cout << "X3 export: metadata=" << metadata_file
+            << " input_layout=" << input_layout << " frames=" << frame_count
+            << " fps=" << fps << " source=" << src_width << "x" << src_height
+            << " lens_source=" << lens_src_width << "x" << lens_src_height
+            << " export=" << export_width << "x" << export_height
+            << " calib=" << target_width << "x" << target_height
+            << " imu_samples=" << gyro_items.size()
             << " imu_raw_median_dt=" << medianRawDt(raw_imu_ts)
             << " imu_rate_hz=" << imu_rate_hz
             << " camera_type=" << parser->GetCameraType()
@@ -1475,8 +1768,10 @@ int run(const Options& options) {
                                        dst_height));
   }
 
-  writeDatasetManifest(output_path, options, cameras, src_width, src_height,
-                       dst_width, dst_height, fps, gyro_items.size(), min_images,
+  writeDatasetManifest(output_path, options, cameras, input_layout,
+                       resolved_stitched_cam_order, src_width,
+                       src_height, lens_src_width, lens_src_height, dst_width,
+                       dst_height, fps, gyro_items.size(), min_images,
                        metadata_file, parser->GetCameraType(),
                        parser->GetFireWareVersion(), parser->GetSerialNumber(),
                        v3_flag, calibration_diagnostics);
@@ -1498,6 +1793,10 @@ int main(int argc, char** argv) {
       ->required();
   app.add_option("--x3-cam-index", options.cam_index,
                  "Camera index to export: all, 0, 1, or 0,1");
+  app.add_option("--x3-input-layout", options.input_layout,
+                 "Input video layout: auto, legacy_dual_file, or dual_fisheye_stitched");
+  app.add_option("--x3-stitched-cam-order", options.stitched_cam_order,
+                 "Physical camera order in stitched frames from left to right: auto, 0,1, or 1,0");
   app.add_option("--x3-resize-ratio", options.resize_ratio,
                  "Resize ratio applied before writing JPEG images and calibration");
   app.add_option("--x3-time-reference", options.time_reference,

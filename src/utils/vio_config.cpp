@@ -103,8 +103,10 @@ VioConfig::VioConfig() {
   vio_init_inertial_max_gravity_error = 2.0;
   vio_init_inertial_max_residual = 5.0;
   vio_init_inertial_max_condition = 1e8;
-  vio_no_overlap_reference_cam = 0;
+  vio_no_overlap_reference_cam = -1;
   vio_no_overlap_secondary_start_frame = 0;
+  vio_no_overlap_lock_selected_cam_after_init = false;
+  vio_no_overlap_reenable_secondary_after_start_frame = false;
   //  vio_outlier_threshold = 3.0;
   //  vio_filter_iteration = 4;
   vio_max_iterations = 7;
@@ -261,6 +263,10 @@ void VioConfig::load(const std::string& filename) {
              vio_no_overlap_reference_cam);
     read_int("config.vio_no_overlap_secondary_start_frame",
              vio_no_overlap_secondary_start_frame);
+    read_bool("config.vio_no_overlap_lock_selected_cam_after_init",
+              vio_no_overlap_lock_selected_cam_after_init);
+    read_bool("config.vio_no_overlap_reenable_secondary_after_start_frame",
+              vio_no_overlap_reenable_secondary_after_start_frame);
   }
 
   if (optical_flow_rig_mode != "stereo_overlap" &&
@@ -342,6 +348,10 @@ void serialize(Archive& ar, basalt::VioConfig& config) {
   ar(CEREAL_NVP(config.vio_init_inertial_max_gravity_error));
   ar(CEREAL_NVP(config.vio_init_inertial_max_residual));
   ar(CEREAL_NVP(config.vio_init_inertial_max_condition));
+  ar(CEREAL_NVP(config.vio_no_overlap_reference_cam));
+  ar(CEREAL_NVP(config.vio_no_overlap_secondary_start_frame));
+  ar(CEREAL_NVP(config.vio_no_overlap_lock_selected_cam_after_init));
+  ar(CEREAL_NVP(config.vio_no_overlap_reenable_secondary_after_start_frame));
 
   ar(CEREAL_NVP(config.vio_enforce_realtime));
 

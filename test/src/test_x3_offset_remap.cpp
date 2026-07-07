@@ -51,6 +51,49 @@ TEST(X3OffsetRemap, ScalesV3OffsetThroughFisheyeSquareCrop) {
   EXPECT_EQ(cam1.height, 720);
 }
 
+TEST(X3OffsetRemap, ResolvesStitchedCamOrderByRawCx) {
+  std::string flag;
+  const std::vector<basalt::X3V3Lens> lenses =
+      basalt::parseX3V3Offset(kX3Offset, &flag);
+
+  const std::vector<int> order = basalt::resolveX3StitchedCamOrderByCx(lenses);
+
+  ASSERT_EQ(order.size(), 2);
+  EXPECT_EQ(order[0], 0);
+  EXPECT_EQ(order[1], 1);
+}
+
+TEST(X3OffsetRemap, ResolvesSwappedStitchedCamOrderByRawCx) {
+  std::string flag;
+  std::vector<basalt::X3V3Lens> lenses =
+      basalt::parseX3V3Offset(kX3Offset, &flag);
+  std::swap(lenses[0].cx, lenses[1].cx);
+
+  const std::vector<int> order = basalt::resolveX3StitchedCamOrderByCx(lenses);
+
+  ASSERT_EQ(order.size(), 2);
+  EXPECT_EQ(order[0], 1);
+  EXPECT_EQ(order[1], 0);
+}
+
+TEST(X3OffsetRemap, StitchedDualFisheyeUsesSingleLensCropForIntrinsics) {
+  std::string flag;
+  const std::vector<basalt::X3V3Lens> lenses =
+      basalt::parseX3V3Offset(kX3Offset, &flag);
+
+  const basalt::X3V3Lens cam0 = basalt::scaleX3LensToImage(lenses[0], 480, 480);
+  const basalt::X3V3Lens cam1 = basalt::scaleX3LensToImage(lenses[1], 480, 480);
+
+  EXPECT_NEAR(cam0.cx, 240.0, 1e-12);
+  EXPECT_NEAR(cam0.cy, 240.0, 1e-12);
+  EXPECT_NEAR(cam1.cx, 240.0, 1e-12);
+  EXPECT_NEAR(cam1.cy, 240.0, 1e-12);
+  EXPECT_EQ(cam0.width, 480);
+  EXPECT_EQ(cam0.height, 480);
+  EXPECT_EQ(cam1.width, 480);
+  EXPECT_EQ(cam1.height, 480);
+}
+
 TEST(X3OffsetRemap, DoubleSphereCenterUnprojectsForward) {
   basalt::X3DoubleSphere ds;
   ds.width = 320;

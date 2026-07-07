@@ -573,11 +573,14 @@ x = [s, g_w, v_0, ..., v_N]
 
 当前实现状态：
 
+- 已实现 per-camera no-overlap initialization hypothesis：cam0/cam1 分别生成 visual pose chain 和 metric inertial alignment，记录 `vio_init_metric_scale_cam*`、`vio_init_hypothesis_score_cam*`，选择 score 最优的 `vio_init_selected_cam`。
+- X3 双目配置改为 `config.vio_no_overlap_reference_cam=-1` 自动选择，并默认 `config.vio_no_overlap_lock_selected_cam_after_init=true`；初始化后只让 selected camera 进入后端，secondary camera 暂不参与约束，避免 no-overlap 无共享 landmark 时把后端 scale 拉小。新增 `config.vio_no_overlap_reenable_secondary_after_start_frame=false` 作为实验开关：临时打开后，会在 `config.vio_no_overlap_secondary_start_frame` 之后恢复使用初始化质量门控得到的 active camera mask，用于验证 secondary camera 约束是否再次压缩 scale。
 - 已实现 init-window state/pose 回填：metric initializer 成功后，最近 `vio_max_kfs` 个初始化 keyframes 会作为 full `frame_states` 进入后端，保留对应 active `prev_opt_flow_res`、`kf_ids`、`num_points_kf` 和相邻 keyframe IMU factors。
 - 已修复回填窗口和 Basalt marginalization 的兼容性：init IMU preintegration 补齐到目标 keyframe timestamp；state 转 pose-only keyframe 后会保证进入 prior order 的 pose 已 linearized。
 - 已实现 init-window landmark injection：candidate 保存 visual world point 和窗口观测，只允许使用已回填且 host/order 兼容的 keyframe 作为 host，并记录 bad-depth、host-not-backfilled、low-obs skip stats。
-- X3 no-overlap 配置已默认开启 `config.vio_init_landmark_injection=true`；完整跑通 `VID_20260704_16`，`vio_init_landmarks_injected` 最大 77，未再触发后端断言。
-- 尚未完成 inertial-only MAP refinement、gravity tangent refinement 或 full VI-BA；当前 E 是后端兼容的 landmark 注入 v1。
+- X3 no-overlap 完整跑通 `VID_20260704_16`：selected cam 为 1，new stereo path length 约 18.34m，接近单 cam1 的 19.10m，不再出现旧 stereo 约 3.74m 的显著 scale 压缩。
+- 已加入外参和门控诊断：`x3_export` 打印 `R_imu_body`、raw `T_0_n`、最终 `T_imu_cam` 和双向 cam-cam translation；`basalt_vio` 启动时打印每路 `T_imu_cam`、`cam0_anchor_as_imu_origin`、`T_cam0_cam1`、`T_cam1_cam0`；运行 stats 记录 `vio_init_backend_active_cam*`、`backend_active_cam*`、`backend_active_cams`。
+- 尚未完成 inertial-only MAP refinement、gravity tangent refinement、secondary camera reactivation consistency check 或 full VI-BA；当前 E 是稳定 selected-camera metric 初始化 + 后端兼容 landmark 注入 v1。
 
 ### Milestone F：长期鲁棒性
 
