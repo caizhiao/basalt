@@ -159,6 +159,88 @@ x3_jpeg + 双目 cam0/cam1 + resized raw fisheye JPEG + kb4 calibration.json
 - config 使用 `../data/x3_dual_no_overlap_vio_config.json`。
 - 轨迹保存使用 `--save-trajectory tum`。
 
+## VIO / GT 时间对齐与轨迹精度评测
+
+VIO 轨迹评测分成两个阶段，避免每次调评测参数都重新搜索 time offset。
+
+### 1. 角速度对齐时间戳
+
+使用 `scripts/align_vio_gt_angular_velocity.py`。这个脚本只负责用 VIO 和 GT pose 的角速度幅值相关性估计时间偏移，并输出对齐结果，不再执行轨迹精度评测。
+
+示例：
+
+```bash
+python3 scripts/align_vio_gt_angular_velocity.py \
+  --trajectory <basalt_result>/trajectory.txt \
+  --gt <dataset>/gt \
+  --output-dir <basalt_result>/angular_velocity_alignment
+```
+
+关键输出：
+
+- `alignment_summary.json`：后续轨迹评测必须读取这个文件。
+- `absolute_offset_s`：真实映射使用 `t_gt_epoch_s = t_vio_s + absolute_offset_s`。
+- `offset_s`：相对首帧时间对齐后的 offset，便于人工理解，通常是几十秒量级。
+- `aligned_angular_velocity.csv`、`angular_velocity_alignment.svg`：检查角速度对齐效果。
+- `correlation_vs_offset.csv`、`correlation_vs_offset.svg`：检查 offset 周期性和峰值是否唯一。
+
+注意：如果角速度有明显周期性，不能只看最大 correlation；需要结合 overlap 时间范围、轨迹结束时间差、以及后续轨迹评测 sanity check 判断是否错一个周期。
+
+### 2. 读取对齐结果做轨迹评测
+
+使用 `scripts/evaluate_aligned_vio_gt_trajectory.py`。这个脚本读取 `alignment_summary.json` 中的 `absolute_offset_s`、`trajectory_path`、GT mcap path 和 topic，直接做轨迹评测，不重新搜索 time offset。
+
+示例：
+
+```bash
+python3 scripts/evaluate_aligned_vio_gt_trajectory.py \
+  --alignment-summary <basalt_result>/angular_velocity_alignment/alignment_summary.json
+```
+
+默认输出到 `alignment_summary.json` 所在目录，并把 `trajectory_evaluation` 和 `outputs.trajectory_eval_summary` 写回 summary。需要临时实验不同评测参数时，可以传 `--output-dir /tmp/<name>`，避免覆盖正式结果。
+
+评测流程参考 `compare_standard_pose.cpp` 和 evo：
+
+- 按 `absolute_offset_s` 将 VIO pose 时间映射到 GT epoch 时间。
+- 对 GT pose 按 VIO 时间插值配对。
+- 按 VIO 累计距离跳过 `--eval-skip-distance-m`，默认 `0.0m`。
+- 用跳过后的前 `--align-distance-m` 米轨迹做 SE3 Umeyama 世界系对齐，默认 `5.0m`。
+- 默认开启 `--align-attitude`，估计右侧 body frame 固定旋转差。
+- 默认开启 hand-eye，相对位姿方式估计右侧平移，不用绝对位置残差吸收漂移。
+- 输出 SE3 主指标、Sim3 尺度诊断、hand-eye 对齐指标和 TUM 文件。
+
+常用评测参数：
+
+- `--no-estimate-hand-eye`：关闭 hand-eye，查看纯 SE3 + attitude 对齐结果。
+- `--eval-skip-distance-m <m>`：跳过 VIO 开头初始化不准的距离段。
+- `--align-distance-m <m>`：用多少初始轨迹距离做世界系 SE3 对齐。
+- `--rpe-distance-segments-m 0.1,1,5,10,20,50`：按距离段输出 RPE，默认如此。
+- `--hand-eye-motion-step-s 1.0`：构造相对位姿 hand-eye pair 的时间间隔。
+- `--hand-eye-min-rotation-deg 1.0`：过滤旋转激励过小的 hand-eye pair。
+- `--hand-eye-max-translation-m 0.20`：超过该平移量则 hand-eye 标记 invalid。
+
+hand-eye 默认开启，并在 `trajectory_eval_summary.json` 的 `hand_eye_alignment.quality` 中输出快速诊断：
+
+- `status`: `ok` / `warning` / `invalid`。
+- `warnings` 和 `invalid_reasons`：快速定位是否退化、超阈值或指标变差。
+- `quick_checks`: 平移 norm、rank、condition number、translation residual、rotation residual、used/candidate pair count。
+- `ate_translation_rmse_delta_m`、`rpe_time_translation_rmse_delta_m`、`rpe_distance_translation_rmse_delta_m`：hand-eye 前后指标变化。
+
+判断 hand-eye 是否正常时，重点看：
+
+- `hand_eye_alignment.valid == true` 且 `quality.status == ok`。
+- `translation_norm_m` 在夹具/相机相对安装尺寸的合理范围内。
+- `linear_rank == 3`，`linear_condition_number` 不大，used pair ratio 足够高。
+- hand-eye 后 1m/5m RPE translation RMSE 应下降；如果 1m 和 5m RPE 原本都在类似量级，hand-eye 后同步下降，通常说明原误差主要是固定杆臂/坐标系系统误差。
+- 如果 hand-eye 后 ATE/RPE 变差，或者 quality 有 warning/invalid，应优先检查时间 offset、frame 约定、`--align-attitude`、motion excitation 和 GT pose frame。
+
+常见输出文件：
+
+- `trajectory_eval_summary.json`：轨迹评测主结果。
+- `trajectory_eval_samples.csv`：逐帧 GT/VIO/SE3/Sim3/hand-eye 对齐样本和误差。
+- `aligned_gt.tum`、`aligned_vio.tum`、`hand_eye_aligned_vio.tum`：可用 evo 复核。
+- `trajectory_ate.svg`、`trajectory_ate_rotation.svg`、`trajectory_xy.svg`：可视化检查。
+
 ## X3 双目 no-overlap VIO 初始化
 
 当前 `../data/x3_dual_no_overlap_vio_config.json` 使用 buffered init：

@@ -920,6 +920,110 @@ def rpe_distance_metrics(
     return result
 
 
+def relative_motion_pairs(
+    times: np.ndarray,
+    vio_poses: np.ndarray,
+    gt_poses: np.ndarray,
+    step_s: float,
+    min_rotation_deg: float,
+) -> Tuple[List[np.ndarray], List[np.ndarray], Dict[str, object]]:
+    if step_s <= 0.0:
+        raise ValueError("--hand-eye-motion-step-s must be positive")
+    if min_rotation_deg < 0.0:
+        raise ValueError("--hand-eye-min-rotation-deg must be non-negative")
+    vio_motions: List[np.ndarray] = []
+    gt_motions: List[np.ndarray] = []
+    rejected_small_rotation = 0
+    total_pairs = 0
+    min_rotation_rad = math.radians(min_rotation_deg)
+    for i, t in enumerate(times):
+        j = int(np.searchsorted(times, t + step_s, side="left"))
+        if j >= len(times):
+            break
+        total_pairs += 1
+        vio_rel = invert_pose(vio_poses[i]) @ vio_poses[j]
+        gt_rel = invert_pose(gt_poses[i]) @ gt_poses[j]
+        vio_angle = rot_angle_rad(vio_rel[:3, :3])
+        gt_angle = rot_angle_rad(gt_rel[:3, :3])
+        if max(vio_angle, gt_angle) < min_rotation_rad:
+            rejected_small_rotation += 1
+            continue
+        vio_motions.append(vio_rel)
+        gt_motions.append(gt_rel)
+    diagnostics = {
+        "motion_step_s": step_s,
+        "min_rotation_deg": min_rotation_deg,
+        "candidate_pair_count": int(total_pairs),
+        "used_pair_count": int(len(vio_motions)),
+        "rejected_small_rotation_count": int(rejected_small_rotation),
+    }
+    return vio_motions, gt_motions, diagnostics
+
+
+def estimate_hand_eye_translation_from_relative_motions(
+    vio_motions: Sequence[np.ndarray],
+    gt_motions: Sequence[np.ndarray],
+    r_vio_body_to_gt_body: np.ndarray,
+) -> Tuple[np.ndarray, Dict[str, object]]:
+    if len(vio_motions) != len(gt_motions):
+        raise ValueError("VIO and GT motion pair counts differ")
+    if len(vio_motions) < 3:
+        raise RuntimeError("not enough relative motion pairs to estimate hand-eye translation")
+    lhs_blocks: List[np.ndarray] = []
+    rhs_blocks: List[np.ndarray] = []
+    rotation_residual_deg: List[float] = []
+    for vio_rel, gt_rel in zip(vio_motions, gt_motions):
+        r_a = vio_rel[:3, :3]
+        t_a = vio_rel[:3, 3]
+        r_b = gt_rel[:3, :3]
+        t_b = gt_rel[:3, 3]
+        lhs_blocks.append(r_a - np.eye(3, dtype=np.float64))
+        rhs_blocks.append(r_vio_body_to_gt_body @ t_b - t_a)
+        r_err = (r_a @ r_vio_body_to_gt_body).T @ (r_vio_body_to_gt_body @ r_b)
+        rotation_residual_deg.append(float(math.degrees(rot_angle_rad(r_err))))
+    lhs = np.vstack(lhs_blocks)
+    rhs = np.concatenate(rhs_blocks)
+    t_x, residuals, rank, singular_values = np.linalg.lstsq(lhs, rhs, rcond=None)
+    residual_vec = lhs @ t_x - rhs
+    diagnostics = {
+        "linear_rank": int(rank),
+        "linear_singular_values": [float(v) for v in singular_values],
+        "linear_condition_number": float(singular_values[0] / singular_values[-1])
+        if len(singular_values) > 0 and singular_values[-1] > 1e-12
+        else None,
+        "translation_residual_m": value_stats(residual_vec.reshape(-1)),
+        "motion_rotation_residual_deg": value_stats(
+            np.array(rotation_residual_deg, dtype=np.float64)
+        ),
+        "lstsq_residual_sum": float(residuals[0]) if len(residuals) else 0.0,
+    }
+    return t_x, diagnostics
+
+
+def make_hand_eye_transform(
+    r_vio_body_to_gt_body: np.ndarray, t_vio_body_to_gt_body: np.ndarray
+) -> np.ndarray:
+    return make_transform(r_vio_body_to_gt_body, t_vio_body_to_gt_body)
+
+
+def safe_rmse(metric: Dict[str, object]) -> Optional[float]:
+    value = metric.get("rmse")
+    return float(value) if isinstance(value, (int, float)) else None
+
+
+def rmse_delta(before: Dict[str, object], after: Dict[str, object]) -> Dict[str, Optional[float]]:
+    before_rmse = safe_rmse(before)
+    after_rmse = safe_rmse(after)
+    if before_rmse is None or after_rmse is None:
+        return {"before": before_rmse, "after": after_rmse, "delta": None, "ratio": None}
+    return {
+        "before": before_rmse,
+        "after": after_rmse,
+        "delta": after_rmse - before_rmse,
+        "ratio": after_rmse / before_rmse if before_rmse > 1e-12 else None,
+    }
+
+
 def parse_float_list(text: str) -> List[float]:
     values = []
     for item in text.split(","):
@@ -951,6 +1055,11 @@ def evaluate_trajectory(
     min_eval_samples: int,
     keep_raw_rotation_diagnostic: bool,
     align_attitude: bool,
+    estimate_hand_eye: bool,
+    hand_eye_use_full_trajectory: bool,
+    hand_eye_motion_step_s: float,
+    hand_eye_min_rotation_deg: float,
+    hand_eye_max_translation_m: float,
 ) -> Dict[str, object]:
     mapped_vio_t = vio_pose_t + absolute_offset_s
     valid, paired_gt_positions_all, paired_gt_quats_all = interpolate_poses(
@@ -1017,6 +1126,10 @@ def evaluate_trajectory(
     raw_vio_distance = cumulative_distance(eval_vio_positions)
     aligned_vio_distance = cumulative_distance(aligned_vio_positions)
     sim3_distance = cumulative_distance(sim3_positions)
+    gt_len = float(gt_distance[-1]) if len(gt_distance) else 0.0
+    raw_vio_len = float(raw_vio_distance[-1]) if len(raw_vio_distance) else 0.0
+    aligned_vio_len = float(aligned_vio_distance[-1]) if len(aligned_vio_distance) else 0.0
+    sim3_len = float(sim3_distance[-1]) if len(sim3_distance) else 0.0
     rpe_time = rpe_metrics(eval_gt_t, gt_poses, aligned_vio_poses, rpe_deltas_s)
     rpe_distance = rpe_distance_metrics(
         gt_distance, gt_poses, aligned_vio_poses, rpe_distance_segments_m
@@ -1029,13 +1142,216 @@ def evaluate_trajectory(
             key: value["rotation_deg"] for key, value in raw_rpe.items()
         }
 
+    hand_eye_summary = {"enabled": False}
+    if estimate_hand_eye:
+        if not align_attitude:
+            raise RuntimeError("--estimate-hand-eye requires --align-attitude")
+        align_start_local = align_start_idx - eval_start_idx
+        align_end_local = align_end_idx - eval_start_idx
+        hand_eye_slice = slice(None)
+        hand_eye_scope = "eval"
+        if not hand_eye_use_full_trajectory:
+            hand_eye_slice = slice(align_start_local, align_end_local + 1)
+            hand_eye_scope = "align_window"
+        he_vio_motions, he_gt_motions, he_pair_diag = relative_motion_pairs(
+            eval_gt_t[hand_eye_slice],
+            vio_poses[hand_eye_slice],
+            gt_poses[hand_eye_slice],
+            hand_eye_motion_step_s,
+            hand_eye_min_rotation_deg,
+        )
+
+        hand_eye_valid = True
+        invalid_reasons: List[str] = []
+        hand_eye_translation = np.zeros(3, dtype=np.float64)
+        hand_eye_estimation_diag: Dict[str, object] = {}
+        hand_eye_world_transform = np.array(t_gt_vio_se3, dtype=np.float64, copy=True)
+        hand_eye_attitude_rotation = np.array(
+            attitude_alignment_rotation, dtype=np.float64, copy=True
+        )
+        hand_eye_iteration_count = 3
+        try:
+            for _iteration in range(hand_eye_iteration_count):
+                world_aligned_vio_poses = apply_transform_to_poses(
+                    hand_eye_world_transform, vio_poses
+                )
+                hand_eye_attitude_rotation = average_rotations(
+                    [
+                        world_aligned_vio_poses[i, :3, :3].T @ gt_poses[i, :3, :3]
+                        for i in range(align_start_local, align_end_local + 1)
+                    ]
+                )
+                hand_eye_translation, hand_eye_estimation_diag = (
+                    estimate_hand_eye_translation_from_relative_motions(
+                        he_vio_motions, he_gt_motions, hand_eye_attitude_rotation
+                    )
+                )
+                t_vio_body_to_gt_body = make_hand_eye_transform(
+                    hand_eye_attitude_rotation, hand_eye_translation
+                )
+                hand_eye_local_poses = vio_poses @ t_vio_body_to_gt_body
+                hand_eye_world_r, hand_eye_world_t = umeyama_se3(
+                    hand_eye_local_poses[
+                        align_start_local : align_end_local + 1, :3, 3
+                    ],
+                    eval_gt_positions[align_start_local : align_end_local + 1],
+                )
+                hand_eye_world_transform = make_transform(
+                    hand_eye_world_r, hand_eye_world_t
+                )
+        except RuntimeError as exc:
+            hand_eye_valid = False
+            invalid_reasons.append(str(exc))
+            t_vio_body_to_gt_body = make_hand_eye_transform(
+                hand_eye_attitude_rotation, hand_eye_translation
+            )
+            hand_eye_local_poses = vio_poses @ t_vio_body_to_gt_body
+
+        translation_norm = float(np.linalg.norm(hand_eye_translation))
+        if translation_norm > hand_eye_max_translation_m:
+            hand_eye_valid = False
+            invalid_reasons.append(
+                f"estimated translation norm {translation_norm:.6f} m exceeds "
+                f"--hand-eye-max-translation-m {hand_eye_max_translation_m:.6f} m"
+            )
+        t_vio_body_to_gt_body = make_hand_eye_transform(
+            hand_eye_attitude_rotation, hand_eye_translation
+        )
+        hand_eye_local_poses = vio_poses @ t_vio_body_to_gt_body
+        hand_eye_vio_poses = apply_transform_to_poses(
+            hand_eye_world_transform, hand_eye_local_poses
+        )
+        hand_eye_positions = hand_eye_vio_poses[:, :3, 3]
+        hand_eye_ate_translation, hand_eye_ate_rotation_deg = pose_error_arrays(
+            gt_poses, hand_eye_vio_poses
+        )
+        hand_eye_final_error = float(
+            np.linalg.norm(hand_eye_positions[-1] - eval_gt_positions[-1])
+        )
+        hand_eye_tum_path = output_dir / "hand_eye_aligned_vio.tum"
+        write_tum_trajectory(hand_eye_tum_path, eval_gt_t, hand_eye_vio_poses)
+        hand_eye_rpe_time = rpe_metrics(eval_gt_t, gt_poses, hand_eye_vio_poses, rpe_deltas_s)
+        hand_eye_rpe_distance = rpe_distance_metrics(
+            gt_distance, gt_poses, hand_eye_vio_poses, rpe_distance_segments_m
+        )
+        hand_eye_ate_translation_stats = value_stats(hand_eye_ate_translation)
+        hand_eye_ate_rotation_stats = value_stats(hand_eye_ate_rotation_deg)
+
+        quality_warnings: List[str] = []
+        candidate_pairs = int(he_pair_diag.get("candidate_pair_count", 0))
+        used_pairs = int(he_pair_diag.get("used_pair_count", 0))
+        used_pair_ratio = float(used_pairs / candidate_pairs) if candidate_pairs > 0 else 0.0
+        linear_rank = hand_eye_estimation_diag.get("linear_rank")
+        condition_number = hand_eye_estimation_diag.get("linear_condition_number")
+        rotation_residual = hand_eye_estimation_diag.get("motion_rotation_residual_deg", {})
+        rotation_residual_rmse = safe_rmse(rotation_residual) if isinstance(rotation_residual, dict) else None
+        translation_residual = hand_eye_estimation_diag.get("translation_residual_m", {})
+        translation_residual_rmse = safe_rmse(translation_residual) if isinstance(translation_residual, dict) else None
+
+        if used_pairs < 30:
+            hand_eye_valid = False
+            invalid_reasons.append(f"only {used_pairs} usable hand-eye motion pairs")
+        if linear_rank is not None and int(linear_rank) < 3:
+            hand_eye_valid = False
+            invalid_reasons.append(f"hand-eye translation system rank is {linear_rank}, expected 3")
+        if used_pair_ratio < 0.2:
+            quality_warnings.append(
+                f"low usable motion-pair ratio {used_pair_ratio:.3f}; check motion excitation or min rotation threshold"
+            )
+        if condition_number is not None and float(condition_number) > 100.0:
+            quality_warnings.append(
+                f"ill-conditioned hand-eye translation system: condition_number={condition_number:.3g}"
+            )
+        if rotation_residual_rmse is not None and rotation_residual_rmse > 5.0:
+            quality_warnings.append(
+                f"large hand-eye rotation motion residual rmse {rotation_residual_rmse:.3f} deg"
+            )
+        if translation_residual_rmse is not None and translation_residual_rmse > 0.05:
+            quality_warnings.append(
+                f"large hand-eye translation residual rmse {translation_residual_rmse:.3f} m"
+            )
+        if translation_norm > 0.8 * hand_eye_max_translation_m:
+            quality_warnings.append(
+                f"hand-eye translation norm {translation_norm:.3f} m is close to max threshold {hand_eye_max_translation_m:.3f} m"
+            )
+
+        ate_translation_delta = rmse_delta(
+            value_stats(ate_translation), hand_eye_ate_translation_stats
+        )
+        ate_rotation_delta = rmse_delta(
+            value_stats(ate_rotation_deg), hand_eye_ate_rotation_stats
+        )
+        rpe_time_translation_delta: Dict[str, object] = {}
+        for key in sorted(set(rpe_time.keys()) & set(hand_eye_rpe_time.keys())):
+            rpe_time_translation_delta[key] = rmse_delta(
+                rpe_time[key]["translation_m"],
+                hand_eye_rpe_time[key]["translation_m"],
+            )
+        rpe_distance_translation_delta: Dict[str, object] = {}
+        for key in sorted(set(rpe_distance.keys()) & set(hand_eye_rpe_distance.keys())):
+            rpe_distance_translation_delta[key] = rmse_delta(
+                rpe_distance[key]["translation_m"],
+                hand_eye_rpe_distance[key]["translation_m"],
+            )
+        if ate_translation_delta["ratio"] is not None and ate_translation_delta["ratio"] > 1.05:
+            quality_warnings.append(
+                f"hand-eye worsened ATE translation rmse by {ate_translation_delta['delta']:.4f} m"
+            )
+        one_meter_delta = rpe_distance_translation_delta.get("1m")
+        if isinstance(one_meter_delta, dict) and one_meter_delta.get("ratio") is not None:
+            if one_meter_delta["ratio"] > 1.05:
+                quality_warnings.append(
+                    f"hand-eye worsened 1m RPE translation rmse by {one_meter_delta['delta']:.4f} m"
+                )
+        quality_status = "invalid" if not hand_eye_valid else ("warning" if quality_warnings else "ok")
+
+        hand_eye_summary = {
+            "enabled": True,
+            "valid": hand_eye_valid,
+            "invalid_reasons": invalid_reasons,
+            "quality": {
+                "status": quality_status,
+                "warnings": quality_warnings,
+                "used_pair_ratio": used_pair_ratio,
+                "ate_translation_rmse_delta_m": ate_translation_delta,
+                "ate_rotation_rmse_delta_deg": ate_rotation_delta,
+                "rpe_time_translation_rmse_delta_m": rpe_time_translation_delta,
+                "rpe_distance_translation_rmse_delta_m": rpe_distance_translation_delta,
+                "quick_checks": {
+                    "translation_norm_m": translation_norm,
+                    "max_translation_m": hand_eye_max_translation_m,
+                    "linear_rank": linear_rank,
+                    "linear_condition_number": condition_number,
+                    "translation_residual_rmse_m": translation_residual_rmse,
+                    "rotation_residual_rmse_deg": rotation_residual_rmse,
+                    "used_pair_count": used_pairs,
+                    "candidate_pair_count": candidate_pairs,
+                },
+            },
+            "scope": hand_eye_scope,
+            "iteration_count": hand_eye_iteration_count,
+            "T_gt_vio_hand_eye_se3": matrix_to_list(hand_eye_world_transform),
+            "T_vio_body_to_gt_body": matrix_to_list(t_vio_body_to_gt_body),
+            "translation_m": [float(v) for v in hand_eye_translation],
+            "translation_norm_m": translation_norm,
+            "max_translation_m": hand_eye_max_translation_m,
+            "motion_pair_diagnostics": he_pair_diag,
+            "estimation_diagnostics": hand_eye_estimation_diag,
+            "ate_translation_m": hand_eye_ate_translation_stats,
+            "ate_rotation_deg": hand_eye_ate_rotation_stats,
+            "rpe_time": hand_eye_rpe_time,
+            "rpe_distance": hand_eye_rpe_distance,
+            "final_drift": {
+                "translation_error_m": hand_eye_final_error,
+                "percentage_of_gt_path": float(100.0 * hand_eye_final_error / gt_len)
+                if gt_len > 0.0
+                else None,
+            },
+            "outputs": {"aligned_vio_tum": str(hand_eye_tum_path)},
+        }
+
     se3_final_error = float(np.linalg.norm(aligned_vio_positions[-1] - eval_gt_positions[-1]))
     sim3_final_error = float(np.linalg.norm(sim3_positions[-1] - eval_gt_positions[-1]))
-    gt_len = float(gt_distance[-1]) if len(gt_distance) else 0.0
-    raw_vio_len = float(raw_vio_distance[-1]) if len(raw_vio_distance) else 0.0
-    aligned_vio_len = float(aligned_vio_distance[-1]) if len(aligned_vio_distance) else 0.0
-    sim3_len = float(sim3_distance[-1]) if len(sim3_distance) else 0.0
-
     samples_path = output_dir / "trajectory_eval_samples.csv"
     with samples_path.open("w", newline="", encoding="utf-8") as f:
         writer = csv.writer(f)
@@ -1188,6 +1504,7 @@ def evaluate_trajectory(
                 else None,
             },
         },
+        "hand_eye_alignment": hand_eye_summary,
         "sim3_diagnostic": {
             "scale": sim3_scale,
             "R_gt_vio_sim3": matrix_to_list(sim3_r),
@@ -1248,26 +1565,6 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--vio-smooth-window", type=int, default=7)
     parser.add_argument("--gt-smooth-window", type=int, default=21)
     parser.add_argument("--min-overlap-samples", type=int, default=100)
-    parser.add_argument("--eval-trajectory", dest="eval_trajectory", action="store_true", default=True)
-    parser.add_argument("--no-eval-trajectory", dest="eval_trajectory", action="store_false")
-    parser.add_argument("--rpe-deltas-s", default="1,5,10")
-    parser.add_argument("--rpe-distance-segments-m", default="0.1,1,5,10,20,50")
-    parser.add_argument("--align-distance-m", type=float, default=5.0)
-    parser.add_argument("--eval-skip-distance-m", type=float, default=0.0)
-    parser.add_argument("--min-eval-samples", type=int, default=20)
-    parser.add_argument(
-        "--keep-raw-rotation-diagnostic",
-        dest="keep_raw_rotation_diagnostic",
-        action="store_true",
-        default=True,
-    )
-    parser.add_argument(
-        "--no-raw-rotation-diagnostic",
-        dest="keep_raw_rotation_diagnostic",
-        action="store_false",
-    )
-    parser.add_argument("--align-attitude", dest="align_attitude", action="store_true", default=True)
-    parser.add_argument("--no-align-attitude", dest="align_attitude", action="store_false")
     return parser
 
 
@@ -1337,26 +1634,6 @@ def main() -> None:
         "normalized correlation",
     )
 
-    trajectory_eval_summary = None
-    if args.eval_trajectory:
-        trajectory_eval_summary = evaluate_trajectory(
-            output_dir,
-            absolute_offset_s,
-            vio_pose_t,
-            vio_positions,
-            vio_quats,
-            gt_pose_t,
-            gt_positions,
-            gt_quats,
-            parse_float_list(args.rpe_deltas_s),
-            parse_float_list(args.rpe_distance_segments_m),
-            args.align_distance_m,
-            args.eval_skip_distance_m,
-            args.min_eval_samples,
-            args.keep_raw_rotation_diagnostic,
-            args.align_attitude,
-        )
-
     mapped_start = float(vio_pose_t[0] + absolute_offset_s)
     mapped_end = float(vio_pose_t[-1] + absolute_offset_s)
     summary = {
@@ -1385,16 +1662,7 @@ def main() -> None:
             "vio_smooth_window": args.vio_smooth_window,
             "gt_smooth_window": args.gt_smooth_window,
             "min_overlap_samples": args.min_overlap_samples,
-            "eval_trajectory": args.eval_trajectory,
-            "rpe_deltas_s": parse_float_list(args.rpe_deltas_s),
-            "rpe_distance_segments_m": parse_float_list(args.rpe_distance_segments_m),
-            "align_distance_m": args.align_distance_m,
-            "eval_skip_distance_m": args.eval_skip_distance_m,
-            "min_eval_samples": args.min_eval_samples,
-            "keep_raw_rotation_diagnostic": args.keep_raw_rotation_diagnostic,
-            "align_attitude": args.align_attitude,
         },
-        "trajectory_evaluation": trajectory_eval_summary,
         "outputs": {
             "aligned_csv": str(output_dir / "aligned_angular_velocity.csv"),
             "correlation_csv": str(output_dir / "correlation_vs_offset.csv"),
@@ -1412,16 +1680,6 @@ def main() -> None:
     print(f"absolute_offset_ns: {int(round(absolute_offset_s * 1e9))}")
     print(f"correlation: {correlation:.6f}")
     print(f"overlap_samples: {overlap_samples}")
-    if trajectory_eval_summary is not None:
-        se3_ate_trans_rmse = trajectory_eval_summary["se3_alignment"]["ate_translation_m"]["rmse"]
-        se3_ate_rot_rmse = trajectory_eval_summary["se3_alignment"]["ate_rotation_deg"]["rmse"]
-        sim3_ate_rmse = trajectory_eval_summary["sim3_diagnostic"]["ate_translation_m"]["rmse"]
-        sim3_scale = trajectory_eval_summary["sim3_diagnostic"]["scale"]
-        print(f"se3_ate_translation_rmse_m: {se3_ate_trans_rmse:.6f}")
-        print(f"se3_ate_rotation_rmse_deg: {se3_ate_rot_rmse:.6f}")
-        print(f"sim3_diagnostic_ate_translation_rmse_m: {sim3_ate_rmse:.6f}")
-        print(f"sim3_scale: {sim3_scale:.9f}")
-        print(f"trajectory_eval_summary: {trajectory_eval_summary['summary_json']}")
     print(f"summary: {summary_path}")
 
 
