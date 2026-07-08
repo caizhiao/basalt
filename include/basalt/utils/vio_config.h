@@ -35,10 +35,22 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 #pragma once
 
 #include <string>
+#include <vector>
 
 namespace basalt {
 
 enum class LinearizationType { ABS_QR, ABS_SC, REL_SC };
+
+struct X3VirtualDsCameraConfig {
+  int width = 0;
+  int height = 0;
+  double fx = 0.0;
+  double fy = 0.0;
+  double cx = 0.0;
+  double cy = 0.0;
+  double xi = 0.0;
+  double alpha = 0.0;
+};
 
 struct VioConfig {
   VioConfig();
@@ -73,6 +85,7 @@ struct VioConfig {
   double vio_obs_huber_thresh;
   double vio_min_triangulation_dist;
   double vio_init_imu_avg_window_s;
+  std::string vio_init_algorithm;
   std::string vio_init_mode;
   double vio_init_min_window_s;
   double vio_init_max_window_s;
@@ -105,6 +118,14 @@ struct VioConfig {
   double vio_init_inertial_max_gravity_error;
   double vio_init_inertial_max_residual;
   double vio_init_inertial_max_condition;
+  double vio_init_orb_min_time_s;
+  int vio_init_orb_min_keyframes;
+  int vio_init_orb_min_matches;
+  double vio_init_orb_min_parallax_deg;
+  double vio_init_orb_max_reproj_error_px;
+  int vio_init_orb_visual_ba_iterations;
+  int vio_init_orb_inertial_iterations;
+  int vio_init_orb_full_ba_iterations;
   int vio_no_overlap_reference_cam;
   int vio_no_overlap_secondary_start_frame;
   bool vio_no_overlap_lock_selected_cam_after_init;
@@ -144,6 +165,8 @@ struct VioConfig {
   bool mapper_use_lm;
   double mapper_lm_lambda_min;
   double mapper_lm_lambda_max;
+
+  std::vector<X3VirtualDsCameraConfig> x3_remap_virtual_cameras;
 };
 
 }  // namespace basalt

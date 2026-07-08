@@ -338,4 +338,61 @@ X3RemapMaps buildX3OffsetToDsRemap(const X3V3Lens& raw_lens,
   return maps;
 }
 
+X3RemapMaps buildCalibrationToDsRemap(
+    const GenericCamera<double>& source_camera,
+    const Eigen::Vector2i& source_resolution, const X3DoubleSphere& target_ds) {
+  if (source_resolution.x() <= 0 || source_resolution.y() <= 0 ||
+      target_ds.width <= 0 || target_ds.height <= 0) {
+    throw std::runtime_error("Invalid source or target camera resolution");
+  }
+
+  Eigen::Matrix<double, 6, 1> params;
+  params << target_ds.fx, target_ds.fy, target_ds.cx, target_ds.cy,
+      target_ds.xi, target_ds.alpha;
+  GenericCamera<double> target_camera = GenericCamera<double>::fromString("ds");
+  target_camera.variant = DoubleSphereCamera<double>(params);
+
+  X3RemapMaps maps;
+  maps.map_x = cv::Mat(target_ds.height, target_ds.width, CV_32FC1,
+                       cv::Scalar(-1));
+  maps.map_y = cv::Mat(target_ds.height, target_ds.width, CV_32FC1,
+                       cv::Scalar(-1));
+  maps.valid_mask = cv::Mat(target_ds.height, target_ds.width, CV_8UC1,
+                            cv::Scalar(0));
+
+  int valid_count = 0;
+  for (int y = 0; y < target_ds.height; ++y) {
+    for (int x = 0; x < target_ds.width; ++x) {
+      Eigen::Vector4d ray_target;
+      if (!target_camera.unproject(Eigen::Vector2d(x, y), ray_target)) {
+        continue;
+      }
+
+      Eigen::Vector2d uv_source;
+      if (!source_camera.project(ray_target, uv_source)) continue;
+
+      constexpr double kEps = 1e-6;
+      if (uv_source.x() < -kEps || uv_source.y() < -kEps ||
+          uv_source.x() > static_cast<double>(source_resolution.x() - 1) + kEps ||
+          uv_source.y() > static_cast<double>(source_resolution.y() - 1) + kEps) {
+        continue;
+      }
+      uv_source.x() = clamp(uv_source.x(), 0.0,
+                            static_cast<double>(source_resolution.x() - 1));
+      uv_source.y() = clamp(uv_source.y(), 0.0,
+                            static_cast<double>(source_resolution.y() - 1));
+
+      maps.map_x.at<float>(y, x) = static_cast<float>(uv_source.x());
+      maps.map_y.at<float>(y, x) = static_cast<float>(uv_source.y());
+      maps.valid_mask.at<uint8_t>(y, x) = 255;
+      ++valid_count;
+    }
+  }
+
+  const int total = std::max(1, target_ds.width * target_ds.height);
+  maps.valid_fraction =
+      static_cast<double>(valid_count) / static_cast<double>(total);
+  return maps;
+}
+
 }  // namespace basalt

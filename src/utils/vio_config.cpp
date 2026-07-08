@@ -36,12 +36,15 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 #include <basalt/utils/assert.h>
 #include <basalt/utils/vio_config.h>
 
+#include <cmath>
 #include <fstream>
+#include <iostream>
 #include <sstream>
 
 #include <cereal/archives/json.hpp>
 #include <cereal/cereal.hpp>
 #include <magic_enum/magic_enum.hpp>
+#include <nlohmann/json.hpp>
 
 namespace basalt {
 
@@ -71,6 +74,7 @@ VioConfig::VioConfig() {
   vio_obs_huber_thresh = 1.0;
   vio_min_triangulation_dist = 0.05;
   vio_init_imu_avg_window_s = 0.0;
+  vio_init_algorithm = "legacy_buffered";
   vio_init_mode = "immediate";
   vio_init_min_window_s = 2.0;
   vio_init_max_window_s = 5.0;
@@ -103,6 +107,14 @@ VioConfig::VioConfig() {
   vio_init_inertial_max_gravity_error = 2.0;
   vio_init_inertial_max_residual = 5.0;
   vio_init_inertial_max_condition = 1e8;
+  vio_init_orb_min_time_s = 2.0;
+  vio_init_orb_min_keyframes = 10;
+  vio_init_orb_min_matches = 100;
+  vio_init_orb_min_parallax_deg = 1.0;
+  vio_init_orb_max_reproj_error_px = 4.0;
+  vio_init_orb_visual_ba_iterations = 20;
+  vio_init_orb_inertial_iterations = 50;
+  vio_init_orb_full_ba_iterations = 20;
   vio_no_overlap_reference_cam = -1;
   vio_no_overlap_secondary_start_frame = 0;
   vio_no_overlap_lock_selected_cam_after_init = false;
@@ -146,6 +158,8 @@ VioConfig::VioConfig() {
   mapper_use_lm = false;
   mapper_lm_lambda_min = 1e-32;
   mapper_lm_lambda_max = 1e2;
+
+  x3_remap_virtual_cameras.clear();
 }
 
 void VioConfig::save(const std::string& filename) {
@@ -211,6 +225,7 @@ void VioConfig::load(const std::string& filename) {
 
     read_string("config.optical_flow_rig_mode", optical_flow_rig_mode);
     read_double("config.vio_init_imu_avg_window_s", vio_init_imu_avg_window_s);
+    read_string("config.vio_init_algorithm", vio_init_algorithm);
     read_string("config.vio_init_mode", vio_init_mode);
     read_double("config.vio_init_min_window_s", vio_init_min_window_s);
     read_double("config.vio_init_max_window_s", vio_init_max_window_s);
@@ -259,6 +274,20 @@ void VioConfig::load(const std::string& filename) {
                 vio_init_inertial_max_residual);
     read_double("config.vio_init_inertial_max_condition",
                 vio_init_inertial_max_condition);
+    read_double("config.vio_init_orb_min_time_s", vio_init_orb_min_time_s);
+    read_int("config.vio_init_orb_min_keyframes",
+             vio_init_orb_min_keyframes);
+    read_int("config.vio_init_orb_min_matches", vio_init_orb_min_matches);
+    read_double("config.vio_init_orb_min_parallax_deg",
+                vio_init_orb_min_parallax_deg);
+    read_double("config.vio_init_orb_max_reproj_error_px",
+                vio_init_orb_max_reproj_error_px);
+    read_int("config.vio_init_orb_visual_ba_iterations",
+             vio_init_orb_visual_ba_iterations);
+    read_int("config.vio_init_orb_inertial_iterations",
+             vio_init_orb_inertial_iterations);
+    read_int("config.vio_init_orb_full_ba_iterations",
+             vio_init_orb_full_ba_iterations);
     read_int("config.vio_no_overlap_reference_cam",
              vio_no_overlap_reference_cam);
     read_int("config.vio_no_overlap_secondary_start_frame",
@@ -267,12 +296,74 @@ void VioConfig::load(const std::string& filename) {
               vio_no_overlap_lock_selected_cam_after_init);
     read_bool("config.vio_no_overlap_reenable_secondary_after_start_frame",
               vio_no_overlap_reenable_secondary_after_start_frame);
+
+    const nlohmann::json json = nlohmann::json::parse(text, nullptr, false);
+    if (!json.is_discarded()) {
+      const nlohmann::json* root = &json;
+      if (json.contains("value0") && json["value0"].is_object()) {
+        root = &json["value0"];
+      }
+
+      const auto cams_it = root->find("config.x3_remap_virtual_cameras");
+      if (cams_it != root->end()) {
+        if (!cams_it->is_array()) {
+          std::cerr << "config.x3_remap_virtual_cameras must be an array"
+                    << std::endl;
+          std::abort();
+        }
+
+        x3_remap_virtual_cameras.clear();
+        for (size_t i = 0; i < cams_it->size(); ++i) {
+          const nlohmann::json& item = (*cams_it)[i];
+          if (!item.is_object()) {
+            std::cerr << "config.x3_remap_virtual_cameras[" << i
+                      << "] must be an object" << std::endl;
+            std::abort();
+          }
+
+          X3VirtualDsCameraConfig cam;
+          try {
+            cam.width = item.at("width").get<int>();
+            cam.height = item.at("height").get<int>();
+            cam.fx = item.at("fx").get<double>();
+            cam.fy = item.at("fy").get<double>();
+            cam.cx = item.at("cx").get<double>();
+            cam.cy = item.at("cy").get<double>();
+            cam.xi = item.at("xi").get<double>();
+            cam.alpha = item.at("alpha").get<double>();
+          } catch (const std::exception& e) {
+            std::cerr << "Invalid config.x3_remap_virtual_cameras[" << i
+                      << "]: " << e.what() << std::endl;
+            std::abort();
+          }
+
+          if (cam.width <= 0 || cam.height <= 0 || !(cam.fx > 0.0) ||
+              !(cam.fy > 0.0) || !std::isfinite(cam.cx) ||
+              !std::isfinite(cam.cy) || !std::isfinite(cam.xi) ||
+              !std::isfinite(cam.alpha) || cam.xi < -1.0 ||
+              cam.xi > 1.0 || cam.alpha < 0.0 || cam.alpha > 1.0) {
+            std::cerr << "Invalid config.x3_remap_virtual_cameras[" << i
+                      << "] values" << std::endl;
+            std::abort();
+          }
+
+          x3_remap_virtual_cameras.emplace_back(cam);
+        }
+      }
+    }
   }
 
   if (optical_flow_rig_mode != "stereo_overlap" &&
       optical_flow_rig_mode != "no_overlap_multicam") {
     std::cerr << "Unsupported config.optical_flow_rig_mode "
               << optical_flow_rig_mode << std::endl;
+    std::abort();
+  }
+
+  if (vio_init_algorithm != "legacy_buffered" &&
+      vio_init_algorithm != "orb_style_mono_inertial") {
+    std::cerr << "Unsupported config.vio_init_algorithm "
+              << vio_init_algorithm << std::endl;
     std::abort();
   }
 
@@ -338,6 +429,31 @@ void serialize(Archive& ar, basalt::VioConfig& config) {
   ar(CEREAL_NVP(config.vio_obs_huber_thresh));
   ar(CEREAL_NVP(config.vio_min_triangulation_dist));
 
+  ar(CEREAL_NVP(config.vio_init_imu_avg_window_s));
+  ar(CEREAL_NVP(config.vio_init_algorithm));
+  ar(CEREAL_NVP(config.vio_init_mode));
+  ar(CEREAL_NVP(config.vio_init_min_window_s));
+  ar(CEREAL_NVP(config.vio_init_max_window_s));
+  ar(CEREAL_NVP(config.vio_init_min_frames));
+  ar(CEREAL_NVP(config.vio_init_min_keyframes));
+  ar(CEREAL_NVP(config.vio_init_max_keyframes));
+  ar(CEREAL_NVP(config.vio_init_min_tracks_total));
+  ar(CEREAL_NVP(config.vio_init_min_tracks_per_cam));
+  ar(CEREAL_NVP(config.vio_init_min_track_length));
+  ar(CEREAL_NVP(config.vio_init_min_parallax_px));
+  ar(CEREAL_NVP(config.vio_init_min_imu_samples));
+  ar(CEREAL_NVP(config.vio_init_static_window_s));
+  ar(CEREAL_NVP(config.vio_init_static_min_samples));
+  ar(CEREAL_NVP(config.vio_init_static_gyro_std_thresh));
+  ar(CEREAL_NVP(config.vio_init_static_accel_std_thresh));
+  ar(CEREAL_NVP(config.vio_init_static_accel_norm_tolerance));
+  ar(CEREAL_NVP(config.vio_init_max_bg_norm));
+  ar(CEREAL_NVP(config.vio_init_max_ba_norm));
+  ar(CEREAL_NVP(config.vio_init_visual_min_landmarks));
+  ar(CEREAL_NVP(config.vio_init_visual_min_positive_depth_ratio));
+  ar(CEREAL_NVP(config.vio_init_visual_max_reproj_rmse_px));
+  ar(CEREAL_NVP(config.vio_init_visual_max_iterations));
+
   ar(CEREAL_NVP(config.vio_init_metric_initializer));
   ar(CEREAL_NVP(config.vio_init_landmark_injection));
   ar(CEREAL_NVP(config.vio_init_landmark_injection_max));
@@ -348,6 +464,14 @@ void serialize(Archive& ar, basalt::VioConfig& config) {
   ar(CEREAL_NVP(config.vio_init_inertial_max_gravity_error));
   ar(CEREAL_NVP(config.vio_init_inertial_max_residual));
   ar(CEREAL_NVP(config.vio_init_inertial_max_condition));
+  ar(CEREAL_NVP(config.vio_init_orb_min_time_s));
+  ar(CEREAL_NVP(config.vio_init_orb_min_keyframes));
+  ar(CEREAL_NVP(config.vio_init_orb_min_matches));
+  ar(CEREAL_NVP(config.vio_init_orb_min_parallax_deg));
+  ar(CEREAL_NVP(config.vio_init_orb_max_reproj_error_px));
+  ar(CEREAL_NVP(config.vio_init_orb_visual_ba_iterations));
+  ar(CEREAL_NVP(config.vio_init_orb_inertial_iterations));
+  ar(CEREAL_NVP(config.vio_init_orb_full_ba_iterations));
   ar(CEREAL_NVP(config.vio_no_overlap_reference_cam));
   ar(CEREAL_NVP(config.vio_no_overlap_secondary_start_frame));
   ar(CEREAL_NVP(config.vio_no_overlap_lock_selected_cam_after_init));

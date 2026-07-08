@@ -54,6 +54,14 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--rpe-deltas-s", default="1,5,10")
     parser.add_argument("--rpe-distance-segments-m", default="0.1,1,5,10,20,50")
     parser.add_argument("--align-distance-m", type=float, default=5.0)
+    parser.add_argument(
+        "--align-scale",
+        dest="align_scale",
+        action="store_true",
+        default=False,
+        help="Scale VIO positions by GT/VIO overlapping path-length ratio before trajectory alignment",
+    )
+    parser.add_argument("--no-align-scale", dest="align_scale", action="store_false")
     parser.add_argument("--eval-skip-distance-m", type=float, default=0.0)
     parser.add_argument("--min-eval-samples", type=int, default=20)
     parser.add_argument(
@@ -148,6 +156,7 @@ def main() -> None:
         args.align_distance_m,
         args.eval_skip_distance_m,
         args.min_eval_samples,
+        args.align_scale,
         args.keep_raw_rotation_diagnostic,
         args.align_attitude,
         args.estimate_hand_eye,
@@ -166,7 +175,12 @@ def main() -> None:
     se3_ate_rot_rmse = trajectory_eval_summary["se3_alignment"]["ate_rotation_deg"]["rmse"]
     sim3_ate_rmse = trajectory_eval_summary["sim3_diagnostic"]["ate_translation_m"]["rmse"]
     sim3_scale = trajectory_eval_summary["sim3_diagnostic"]["scale"]
+    scale_alignment = trajectory_eval_summary.get("scale_alignment", {})
     print(f"absolute_offset_s: {absolute_offset_s:.9f}")
+    print(f"scale_alignment_enabled: {scale_alignment.get('enabled', False)}")
+    scale_alignment_scale = scale_alignment.get("scale")
+    if scale_alignment_scale is not None:
+        print(f"scale_alignment_scale: {float(scale_alignment_scale):.9f}")
     print(f"se3_ate_translation_rmse_m: {se3_ate_trans_rmse:.6f}")
     print(f"se3_ate_rotation_rmse_deg: {se3_ate_rot_rmse:.6f}")
     print(f"sim3_diagnostic_ate_translation_rmse_m: {sim3_ate_rmse:.6f}")
@@ -181,6 +195,16 @@ def main() -> None:
         print(f"hand_eye_ate_translation_rmse_m: {hand_eye['ate_translation_m']['rmse']:.6f}")
         print(f"hand_eye_used_pair_count: {quick_checks.get('used_pair_count')}")
         print(f"hand_eye_condition_number: {quick_checks.get('linear_condition_number')}")
+        core_metrics = hand_eye.get("core_metrics", [])
+        if core_metrics:
+            print("hand_eye_core_metrics:")
+            print(align.format_core_metrics_table(core_metrics))
+            outputs = hand_eye.get("outputs", {})
+            if isinstance(outputs, dict):
+                if outputs.get("core_metrics_csv"):
+                    print(f"hand_eye_core_metrics_csv: {outputs['core_metrics_csv']}")
+                if outputs.get("core_metrics_md"):
+                    print(f"hand_eye_core_metrics_md: {outputs['core_metrics_md']}")
         for warning in quality.get("warnings", []):
             print(f"hand_eye_warning: {warning}")
         for reason in hand_eye.get("invalid_reasons", []):

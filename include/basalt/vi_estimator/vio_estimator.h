@@ -35,6 +35,7 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 #pragma once
 
 #include <atomic>
+#include <memory>
 
 #include <basalt/optical_flow/optical_flow.h>
 #include <basalt/utils/imu_types.h>
@@ -59,6 +60,18 @@ struct VioVisualizationData {
   EIGEN_MAKE_ALIGNED_OPERATOR_NEW
 };
 
+struct VioFinalizedPoseData {
+  typedef std::shared_ptr<VioFinalizedPoseData> Ptr;
+
+  VioFinalizedPoseData(int64_t t_ns, const Sophus::SE3d& T_w_i)
+      : t_ns(t_ns), T_w_i(T_w_i) {}
+
+  int64_t t_ns;
+  Sophus::SE3d T_w_i;
+
+  EIGEN_MAKE_ALIGNED_OPERATOR_NEW
+};
+
 class VioEstimatorBase {
  public:
   typedef std::shared_ptr<VioEstimatorBase> Ptr;
@@ -66,6 +79,7 @@ class VioEstimatorBase {
   VioEstimatorBase()
       : out_state_queue(nullptr),
         out_marg_queue(nullptr),
+        out_finalized_pose_queue(nullptr),
         out_vis_queue(nullptr) {
     vision_data_queue.set_capacity(10);
     imu_data_queue.set_capacity(300);
@@ -82,6 +96,8 @@ class VioEstimatorBase {
   tbb::concurrent_bounded_queue<PoseVelBiasState<double>::Ptr>*
       out_state_queue = nullptr;
   tbb::concurrent_bounded_queue<MargData::Ptr>* out_marg_queue = nullptr;
+  tbb::concurrent_bounded_queue<VioFinalizedPoseData::Ptr>*
+      out_finalized_pose_queue = nullptr;
   tbb::concurrent_bounded_queue<VioVisualizationData::Ptr>* out_vis_queue =
       nullptr;
 
@@ -110,6 +126,8 @@ class VioEstimatorBase {
   }
 
   virtual inline void debug_finalize() {}
+
+  virtual inline void setDebugOutputDir(const std::string& /*path*/) {}
 
   virtual Sophus::SE3d getT_w_i_init() = 0;
 

@@ -469,6 +469,119 @@ def downsample_xy(x: np.ndarray, y: np.ndarray, max_points: int = 3000) -> Tuple
     return x[idx], y[idx]
 
 
+def downsample_indices(count: int, max_points: int) -> np.ndarray:
+    if count <= max_points:
+        return np.arange(count, dtype=np.int64)
+    return np.unique(np.linspace(0, count - 1, max_points).astype(np.int64))
+
+
+def set_equal_3d_axes(ax: object, positions: np.ndarray) -> None:
+    mins = np.min(positions, axis=0)
+    maxs = np.max(positions, axis=0)
+    center = 0.5 * (mins + maxs)
+    radius = 0.5 * float(np.max(maxs - mins))
+    if radius <= 0.0:
+        radius = 1.0
+    ax.set_xlim(center[0] - radius, center[0] + radius)
+    ax.set_ylim(center[1] - radius, center[1] + radius)
+    ax.set_zlim(center[2] - radius, center[2] + radius)
+
+
+def write_trajectory_3d_svg(
+    path: Path,
+    vio_positions: np.ndarray,
+    gt_positions: np.ndarray,
+    vio_ate_translation: np.ndarray,
+    max_points: int = 6000,
+) -> None:
+    try:
+        import matplotlib
+
+        matplotlib.use("Agg", force=True)
+        import matplotlib.pyplot as plt
+        from matplotlib.colors import Normalize
+        from mpl_toolkits.mplot3d.art3d import Line3DCollection
+    except ImportError as exc:
+        raise RuntimeError(
+            "matplotlib is required to write the 3D trajectory visualization"
+        ) from exc
+
+    vio_mask = np.all(np.isfinite(vio_positions), axis=1) & np.isfinite(vio_ate_translation)
+    gt_mask = np.all(np.isfinite(gt_positions), axis=1)
+    if not np.any(vio_mask):
+        raise ValueError(f"no finite VIO points to plot for {path}")
+    if not np.any(gt_mask):
+        raise ValueError(f"no finite GT points to plot for {path}")
+
+    vio_plot = vio_positions[vio_mask]
+    vio_error_plot = vio_ate_translation[vio_mask]
+    gt_plot = gt_positions[gt_mask]
+    vio_idx = downsample_indices(len(vio_plot), max_points)
+    gt_idx = downsample_indices(len(gt_plot), max_points)
+    vio_plot = vio_plot[vio_idx]
+    vio_error_plot = vio_error_plot[vio_idx]
+    gt_plot = gt_plot[gt_idx]
+
+    finite_errors = vio_error_plot[np.isfinite(vio_error_plot)]
+    err_min = float(np.min(finite_errors))
+    err_max = float(np.max(finite_errors))
+    if err_min == err_max:
+        pad = max(1e-6, abs(err_min) * 0.05)
+        err_min -= pad
+        err_max += pad
+    norm = Normalize(vmin=err_min, vmax=err_max)
+
+    fig = plt.figure(figsize=(14.0, 6.4))
+    ax_vio = fig.add_subplot(1, 2, 1, projection="3d")
+    ax_gt = fig.add_subplot(1, 2, 2, projection="3d")
+
+    if len(vio_plot) >= 2:
+        segments = np.stack([vio_plot[:-1], vio_plot[1:]], axis=1)
+        segment_errors = 0.5 * (vio_error_plot[:-1] + vio_error_plot[1:])
+        collection = Line3DCollection(
+            segments,
+            cmap="viridis",
+            norm=norm,
+            linewidth=1.4,
+        )
+        collection.set_array(segment_errors)
+        ax_vio.add_collection3d(collection)
+        color_mappable = collection
+    else:
+        color_mappable = ax_vio.scatter(
+            vio_plot[:, 0],
+            vio_plot[:, 1],
+            vio_plot[:, 2],
+            c=vio_error_plot,
+            cmap="viridis",
+            norm=norm,
+            s=8,
+        )
+
+    ax_gt.plot(gt_plot[:, 0], gt_plot[:, 1], gt_plot[:, 2], color="#222222", linewidth=1.4)
+    ax_vio.scatter(vio_plot[0, 0], vio_plot[0, 1], vio_plot[0, 2], color="#2ca02c", s=18)
+    ax_vio.scatter(vio_plot[-1, 0], vio_plot[-1, 1], vio_plot[-1, 2], color="#d62728", s=18)
+    ax_gt.scatter(gt_plot[0, 0], gt_plot[0, 1], gt_plot[0, 2], color="#2ca02c", s=18)
+    ax_gt.scatter(gt_plot[-1, 0], gt_plot[-1, 1], gt_plot[-1, 2], color="#d62728", s=18)
+
+    all_positions = np.vstack([vio_plot, gt_plot])
+    for ax in (ax_vio, ax_gt):
+        set_equal_3d_axes(ax, all_positions)
+        ax.set_xlabel("x [m]")
+        ax.set_ylabel("y [m]")
+        ax.set_zlabel("z [m]")
+        ax.view_init(elev=28.0, azim=-62.0)
+
+    ax_vio.set_title("Hand-eye aligned VIO, colored by ATE")
+    ax_gt.set_title("GT trajectory")
+    cbar = fig.colorbar(color_mappable, ax=ax_vio, fraction=0.046, pad=0.08)
+    cbar.set_label("ATE translation [m]")
+    fig.suptitle("3D Trajectory Evaluation")
+    fig.tight_layout()
+    fig.savefig(path, format="svg")
+    plt.close(fig)
+
+
 def write_xy_svg(
     path: Path,
     title: str,
@@ -1024,6 +1137,91 @@ def rmse_delta(before: Dict[str, object], after: Dict[str, object]) -> Dict[str,
     }
 
 
+def metric_rmse(metric: object) -> Optional[float]:
+    if not isinstance(metric, dict):
+        return None
+    value = metric.get("rmse")
+    return float(value) if isinstance(value, (int, float)) else None
+
+
+def hand_eye_core_metric_rows(hand_eye_summary: Dict[str, object]) -> List[Dict[str, object]]:
+    if not hand_eye_summary.get("enabled"):
+        return []
+
+    def make_row(label: str, translation_metric: object, rotation_metric: object) -> Dict[str, object]:
+        trans_rmse_m = metric_rmse(translation_metric)
+        rot_rmse_deg = metric_rmse(rotation_metric)
+        return {
+            "metric": label,
+            "position_error_rmse_cm": trans_rmse_m * 100.0 if trans_rmse_m is not None else None,
+            "rotation_error_rmse_deg": rot_rmse_deg,
+        }
+
+    rows = [
+        make_row(
+            "ATE",
+            hand_eye_summary.get("ate_translation_m"),
+            hand_eye_summary.get("ate_rotation_deg"),
+        )
+    ]
+    rpe_distance = hand_eye_summary.get("rpe_distance", {})
+    if not isinstance(rpe_distance, dict):
+        rpe_distance = {}
+    for distance in ("1m", "5m", "10m"):
+        metrics = rpe_distance.get(distance, {})
+        if not isinstance(metrics, dict):
+            metrics = {}
+        rows.append(
+            make_row(
+                f"{distance} RTE",
+                metrics.get("translation_m"),
+                metrics.get("rotation_deg"),
+            )
+        )
+    return rows
+
+
+def format_core_metrics_table(rows: Sequence[Dict[str, object]]) -> str:
+    def format_value(value: object) -> str:
+        return f"{float(value):.4f}" if isinstance(value, (int, float)) else "-"
+
+    lines = [
+        "| metric | position error rmse (cm) | rotation error rmse (deg) |",
+        "|---|---:|---:|",
+    ]
+    for row in rows:
+        lines.append(
+            "| {metric} | {position} | {rotation} |".format(
+                metric=row.get("metric", "-"),
+                position=format_value(row.get("position_error_rmse_cm")),
+                rotation=format_value(row.get("rotation_error_rmse_deg")),
+            )
+        )
+    return "\n".join(lines)
+
+
+def write_core_metrics_table(
+    output_dir: Path, rows: Sequence[Dict[str, object]]
+) -> Dict[str, str]:
+    csv_path = output_dir / "hand_eye_core_metrics.csv"
+    md_path = output_dir / "hand_eye_core_metrics.md"
+    with csv_path.open("w", newline="", encoding="utf-8") as f:
+        writer = csv.writer(f)
+        writer.writerow(
+            ["metric", "position error rmse(cm)", "rotation error rmse(deg)"]
+        )
+        for row in rows:
+            writer.writerow(
+                [
+                    row.get("metric", ""),
+                    "" if row.get("position_error_rmse_cm") is None else f"{float(row['position_error_rmse_cm']):.6f}",
+                    "" if row.get("rotation_error_rmse_deg") is None else f"{float(row['rotation_error_rmse_deg']):.6f}",
+                ]
+            )
+    md_path.write_text(format_core_metrics_table(rows) + "\n", encoding="utf-8")
+    return {"core_metrics_csv": str(csv_path), "core_metrics_md": str(md_path)}
+
+
 def parse_float_list(text: str) -> List[float]:
     values = []
     for item in text.split(","):
@@ -1053,6 +1251,7 @@ def evaluate_trajectory(
     align_distance_m: float,
     eval_skip_distance_m: float,
     min_eval_samples: int,
+    align_scale: bool,
     keep_raw_rotation_diagnostic: bool,
     align_attitude: bool,
     estimate_hand_eye: bool,
@@ -1074,6 +1273,22 @@ def evaluate_trajectory(
             f"not enough overlapping poses for trajectory evaluation: {len(paired_gt_t_all)}"
         )
 
+    raw_paired_vio_positions_all = np.array(
+        paired_vio_positions_all, dtype=np.float64, copy=True
+    )
+    gt_overlap_len = path_length(paired_gt_positions_all)
+    raw_vio_overlap_len = path_length(raw_paired_vio_positions_all)
+    scale_alignment_scale = (
+        float(gt_overlap_len / raw_vio_overlap_len) if raw_vio_overlap_len > 0.0 else None
+    )
+    if align_scale:
+        if scale_alignment_scale is None:
+            raise RuntimeError(
+                "cannot align scale from trajectory length because raw VIO overlap "
+                "path length is zero"
+            )
+        paired_vio_positions_all = raw_paired_vio_positions_all * scale_alignment_scale
+
     paired_vio_distance_all = cumulative_distance(paired_vio_positions_all)
     eval_start_idx = select_start_index(paired_vio_distance_all, eval_skip_distance_m)
     align_start_idx, align_end_idx = select_alignment_indices(
@@ -1092,6 +1307,7 @@ def evaluate_trajectory(
     eval_gt_positions = paired_gt_positions_all[eval_slice]
     eval_gt_quats = paired_gt_quats_all[eval_slice]
     eval_vio_positions = paired_vio_positions_all[eval_slice]
+    eval_raw_vio_positions = raw_paired_vio_positions_all[eval_slice]
     eval_vio_quats = paired_vio_quats_all[eval_slice]
     if len(eval_gt_t) < min_eval_samples:
         raise RuntimeError(
@@ -1123,11 +1339,13 @@ def evaluate_trajectory(
     sim3_ate = np.linalg.norm(sim3_positions - eval_gt_positions, axis=1)
 
     gt_distance = cumulative_distance(eval_gt_positions)
-    raw_vio_distance = cumulative_distance(eval_vio_positions)
+    raw_vio_distance = cumulative_distance(eval_raw_vio_positions)
+    vio_distance = cumulative_distance(eval_vio_positions)
     aligned_vio_distance = cumulative_distance(aligned_vio_positions)
     sim3_distance = cumulative_distance(sim3_positions)
     gt_len = float(gt_distance[-1]) if len(gt_distance) else 0.0
     raw_vio_len = float(raw_vio_distance[-1]) if len(raw_vio_distance) else 0.0
+    vio_len = float(vio_distance[-1]) if len(vio_distance) else 0.0
     aligned_vio_len = float(aligned_vio_distance[-1]) if len(aligned_vio_distance) else 0.0
     sim3_len = float(sim3_distance[-1]) if len(sim3_distance) else 0.0
     rpe_time = rpe_metrics(eval_gt_t, gt_poses, aligned_vio_poses, rpe_deltas_s)
@@ -1143,6 +1361,8 @@ def evaluate_trajectory(
         }
 
     hand_eye_summary = {"enabled": False}
+    hand_eye_positions: Optional[np.ndarray] = None
+    hand_eye_ate_translation: Optional[np.ndarray] = None
     if estimate_hand_eye:
         if not align_attitude:
             raise RuntimeError("--estimate-hand-eye requires --align-attitude")
@@ -1349,6 +1569,12 @@ def evaluate_trajectory(
             },
             "outputs": {"aligned_vio_tum": str(hand_eye_tum_path)},
         }
+        core_metric_rows = hand_eye_core_metric_rows(hand_eye_summary)
+        if core_metric_rows:
+            hand_eye_summary["core_metrics"] = core_metric_rows
+            hand_eye_summary["outputs"].update(
+                write_core_metrics_table(output_dir, core_metric_rows)
+            )
 
     se3_final_error = float(np.linalg.norm(aligned_vio_positions[-1] - eval_gt_positions[-1]))
     sim3_final_error = float(np.linalg.norm(sim3_positions[-1] - eval_gt_positions[-1]))
@@ -1360,10 +1586,14 @@ def evaluate_trajectory(
                 "t_vio_s",
                 "t_gt_epoch_s",
                 "vio_distance_m",
+                "vio_raw_distance_m",
                 "gt_distance_m",
                 "vio_raw_x",
                 "vio_raw_y",
                 "vio_raw_z",
+                "vio_scale_aligned_x",
+                "vio_scale_aligned_y",
+                "vio_scale_aligned_z",
                 "vio_se3_x",
                 "vio_se3_y",
                 "vio_se3_z",
@@ -1381,8 +1611,10 @@ def evaluate_trajectory(
         for row in zip(
             eval_vio_t,
             eval_gt_t,
+            vio_distance,
             raw_vio_distance,
             gt_distance,
+            eval_raw_vio_positions,
             eval_vio_positions,
             aligned_vio_positions,
             sim3_positions,
@@ -1395,8 +1627,10 @@ def evaluate_trajectory(
                 t_vio,
                 t_gt,
                 vio_dist,
+                raw_vio_dist,
                 gt_dist,
                 raw,
+                scale_aligned,
                 se3,
                 sim3,
                 gt,
@@ -1409,10 +1643,14 @@ def evaluate_trajectory(
                     f"{t_vio:.9f}",
                     f"{t_gt:.9f}",
                     f"{vio_dist:.12g}",
+                    f"{raw_vio_dist:.12g}",
                     f"{gt_dist:.12g}",
                     f"{raw[0]:.12g}",
                     f"{raw[1]:.12g}",
                     f"{raw[2]:.12g}",
+                    f"{scale_aligned[0]:.12g}",
+                    f"{scale_aligned[1]:.12g}",
+                    f"{scale_aligned[2]:.12g}",
                     f"{se3[0]:.12g}",
                     f"{se3[1]:.12g}",
                     f"{se3[2]:.12g}",
@@ -1462,6 +1700,15 @@ def evaluate_trajectory(
         "x [m]",
         "y [m]",
     )
+    trajectory_3d_svg_path: Optional[Path] = None
+    if hand_eye_positions is not None and hand_eye_ate_translation is not None:
+        trajectory_3d_svg_path = output_dir / "trajectory_3d.svg"
+        write_trajectory_3d_svg(
+            trajectory_3d_svg_path,
+            hand_eye_positions,
+            eval_gt_positions,
+            hand_eye_ate_translation,
+        )
 
     summary = {
         "sample_count": int(len(eval_gt_t)),
@@ -1470,12 +1717,25 @@ def evaluate_trajectory(
         "time_range_vio_s": [float(eval_vio_t[0]), float(eval_vio_t[-1])],
         "evaluation_model": (
             "after angular-velocity time offset, GT poses are interpolated at VIO pose times; "
+            "when enabled, VIO positions are scale-aligned to GT from overlapping path lengths before distance-window selection; "
             "VIO poses are aligned to GT with an SE3 Umeyama transform estimated from an initial distance window; "
             "ATE/RPE are evaluated after this SE3 alignment and optional right-side attitude-frame alignment, "
             "without camera-robot hand-eye translation estimation"
         ),
+        "scale_alignment": {
+            "enabled": align_scale,
+            "scale": scale_alignment_scale if align_scale else 1.0,
+            "candidate_scale_gt_over_raw_vio": scale_alignment_scale,
+            "gt_overlap_length_m": gt_overlap_len,
+            "raw_vio_overlap_length_m": raw_vio_overlap_len,
+            "scaled_vio_overlap_length_m": float(path_length(paired_vio_positions_all)),
+        },
         "alignment_window": {
-            "distance_source": "paired raw VIO trajectory",
+            "distance_source": (
+                "paired scale-aligned VIO trajectory"
+                if align_scale
+                else "paired raw VIO trajectory"
+            ),
             "eval_skip_distance_m": eval_skip_distance_m,
             "align_distance_m": align_distance_m,
             "start_index_in_overlap": int(align_start_idx),
@@ -1520,6 +1780,7 @@ def evaluate_trajectory(
         "path_length_m": {
             "gt": gt_len,
             "raw_vio": raw_vio_len,
+            "scale_aligned_vio": vio_len,
             "se3_aligned_vio": aligned_vio_len,
             "sim3_aligned_vio": sim3_len,
         },
@@ -1541,6 +1802,8 @@ def evaluate_trajectory(
             "xy_svg": str(output_dir / "trajectory_xy.svg"),
         },
     }
+    if trajectory_3d_svg_path is not None:
+        summary["outputs"]["trajectory_3d_svg"] = str(trajectory_3d_svg_path)
     if raw_unaligned_rotation_rpe_deg is not None:
         summary["raw_unaligned_rotation_rpe_deg"] = raw_unaligned_rotation_rpe_deg
 

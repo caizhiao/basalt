@@ -24,6 +24,37 @@ std::mt19937 gen{rd()};
 std::normal_distribution<> gyro_noise_dist{0, gyro_std_dev};
 std::normal_distribution<> accel_noise_dist{0, accel_std_dev};
 
+TEST(VioTestSuite, RelativePoseConventionMatchesCameraTransforms) {
+  const Sophus::SE3d T_w_i_h(
+      Sophus::SO3d::exp(Eigen::Vector3d(0.1, -0.2, 0.05)),
+      Eigen::Vector3d(0.2, -0.1, 0.3));
+  const Sophus::SE3d T_w_i_t(
+      Sophus::SO3d::exp(Eigen::Vector3d(-0.05, 0.15, 0.2)),
+      Eigen::Vector3d(1.0, 0.4, -0.2));
+  const Sophus::SE3d T_i_c_h(
+      Sophus::SO3d::exp(Eigen::Vector3d(0.03, -0.01, 0.02)),
+      Eigen::Vector3d(0.04, -0.02, 0.01));
+  const Sophus::SE3d T_i_c_t(
+      Sophus::SO3d::exp(Eigen::Vector3d(-0.02, 0.04, -0.01)),
+      Eigen::Vector3d(-0.03, 0.01, 0.02));
+
+  const Sophus::SE3d T_target_host =
+      basalt::computeRelPose(T_w_i_h, T_i_c_h, T_w_i_t, T_i_c_t);
+  const Sophus::SE3d expected =
+      (T_w_i_t * T_i_c_t).inverse() * (T_w_i_h * T_i_c_h);
+
+  const Sophus::SE3d err = expected.inverse() * T_target_host;
+  EXPECT_LT(err.log().norm(), 1e-12);
+
+  const Eigen::Vector4d p_host(0.1, -0.2, 2.0, 1.0);
+  const Eigen::Vector4d p_world = (T_w_i_h * T_i_c_h).matrix() * p_host;
+  const Eigen::Vector4d p_target_expected =
+      (T_w_i_t * T_i_c_t).inverse().matrix() * p_world;
+  const Eigen::Vector4d p_target_actual =
+      T_target_host.matrix() * p_host;
+  EXPECT_LT((p_target_expected - p_target_actual).norm(), 1e-12);
+}
+
 #ifdef BASALT_INSTANTIATIONS_DOUBLE
 TEST(VioTestSuite, ImuNullspace2Test) {
   int num_knots = 15;

@@ -34,6 +34,7 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 */
 #pragma once
 
+#include <limits>
 #include <thread>
 
 #include <basalt/vi_estimator/sqrt_ba_base.h>
@@ -119,6 +120,10 @@ class SqrtKeypointVoEstimator : public VioEstimatorBase,
   void marginalize(const std::map<int64_t, int>& num_points_connected,
                    const std::unordered_set<KeypointId>& lost_landmaks);
   void optimize();
+
+  void queueFinalizedPose(int64_t t_ns, const SE3& T_w_i);
+  void publishFinalizedPosesBefore(int64_t oldest_active_t_ns);
+  void publishAllFinalizedPoses();
 
   void logMargNullspace();
   Eigen::VectorXd checkMargNullspace() const;
@@ -220,6 +225,8 @@ class SqrtKeypointVoEstimator : public VioEstimatorBase,
   // Input
 
   Eigen::aligned_map<int64_t, OpticalFlowResult::Ptr> prev_opt_flow_res;
+  Eigen::aligned_map<int64_t, SE3> finalized_poses_pending;
+  int64_t last_finalized_pose_t_ns = std::numeric_limits<int64_t>::min();
 
   std::map<int64_t, int> num_points_kf;
 

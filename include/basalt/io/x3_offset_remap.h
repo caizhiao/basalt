@@ -2,6 +2,8 @@
 
 #include <Eigen/Dense>
 
+#include <basalt/camera/generic_camera.hpp>
+
 #include <opencv2/core.hpp>
 
 #include <string>
@@ -90,5 +92,9 @@ X3RemapMaps buildX3OffsetToDsRemap(const X3V3Lens& raw_lens,
                                    const X3DoubleSphere& ds,
                                    const Eigen::Matrix3d& R_raw_virtual,
                                    int valid_margin_px);
+
+X3RemapMaps buildCalibrationToDsRemap(
+    const GenericCamera<double>& source_camera,
+    const Eigen::Vector2i& source_resolution, const X3DoubleSphere& target_ds);
 
 }  // namespace basalt

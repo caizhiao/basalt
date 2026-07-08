@@ -6,6 +6,7 @@ https://gitlab.com/VladyslavUsenko/basalt.git
 */
 #pragma once
 
+#include <basalt/camera/generic_camera.hpp>
 #include <basalt/io/dataset_io.h>
 #include <basalt/io/x3_offset_remap.h>
 #include <basalt/utils/filesystem.h>
@@ -97,14 +98,10 @@ class X3JpegVioDataset : public VioDataset {
  public:
   struct Options {
     std::vector<int> cam_indices;
-    std::string remap_model = "none";
-    int ds_width = 1280;
-    int ds_height = 1280;
-    std::string ds_mode = "ucm_like";
-    double ds_xi = 0.0;
-    double ds_alpha = 0.001;
-    X3FocalSearchOptions ds_focal_search;
-    std::vector<X3DoubleSphere> calibration_ds_cameras;
+    bool remap = false;
+    Eigen::aligned_vector<GenericCamera<double>> source_intrinsics;
+    Eigen::aligned_vector<Eigen::Vector2i> source_resolutions;
+    std::vector<X3DoubleSphere> virtual_ds_cameras;
   };
 
   explicit X3JpegVioDataset(const Options& options);

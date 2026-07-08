@@ -400,7 +400,7 @@ void X3IO::read(const std::string& path_str) {
         raw_lens, ds_camera, Eigen::Matrix3d::Identity(),
         g_x3_options.ds_focal_search.valid_margin_px);
     std::cout << "X3IO: DS remap cam" << g_x3_options.cam_index
-              << " using calibration DS intrinsics raw=" << width << "x" << height
+              << " using configured DS intrinsics raw=" << width << "x" << height
               << " virtual=" << ds_camera.width << "x" << ds_camera.height
               << " fx=" << ds_camera.fx << " fy=" << ds_camera.fy
               << " cx=" << ds_camera.cx << " cy=" << ds_camera.cy
@@ -540,20 +540,6 @@ namespace {
 X3JpegIO::Options g_x3_jpeg_options;
 
 
-std::string readX3OffsetTextFile(const fs::path& path) {
-  std::ifstream f(path);
-  if (!f.is_open()) {
-    throw std::runtime_error("Unable to open X3 offset file: " + path.string());
-  }
-
-  std::string line;
-  while (std::getline(f, line)) {
-    if (line.empty() || line[0] == '#') continue;
-    return line;
-  }
-  throw std::runtime_error("X3 offset file contains no offset string: " +
-                           path.string());
-}
 
 std::vector<int> detectX3JpegCameras(const fs::path& dataset_path) {
   std::vector<int> result;
@@ -684,6 +670,7 @@ void convertDecodedJpegToBasalt(const cv::Mat& input,
   }
 }
 
+
 }  // namespace
 
 X3JpegVioDataset::X3JpegVioDataset(const Options& options) : options(options) {}
@@ -705,7 +692,7 @@ std::vector<ImageData> X3JpegVioDataset::get_image_data(int64_t t_ns) {
     }
 
     cv::Mat vio_img;
-    if (options.remap_model == "ds_remap") {
+    if (options.remap) {
       cv::remap(img, vio_img, remap_maps[cam_id].map_x,
                 remap_maps[cam_id].map_y, cv::INTER_LINEAR,
                 cv::BORDER_CONSTANT, cv::Scalar(0));
@@ -732,13 +719,6 @@ void X3JpegIO::read(const std::string& path_str) {
   if (!fs::exists(dataset_path) || !fs::is_directory(dataset_path)) {
     std::cerr << "X3JpegIO: dataset path does not exist or is not a directory: "
               << dataset_path << std::endl;
-    std::abort();
-  }
-
-  if (g_x3_jpeg_options.remap_model != "none" &&
-      g_x3_jpeg_options.remap_model != "ds_remap") {
-    std::cerr << "X3JpegIO: --x3-remap-model must be none or ds_remap"
-              << std::endl;
     std::abort();
   }
 
@@ -828,76 +808,47 @@ void X3JpegIO::read(const std::string& path_str) {
   std::cout << " imu_ns=[" << data->gyro_data.front().timestamp_ns << ", "
             << data->gyro_data.back().timestamp_ns << "]" << std::endl;
 
-  if (g_x3_jpeg_options.remap_model == "ds_remap") {
-    std::string v3_flag;
-    const std::vector<X3V3Lens> lenses = parseX3V3Offset(
-        readX3OffsetTextFile(dataset_path / "x3_v3_offset.txt"), &v3_flag);
+  if (g_x3_jpeg_options.remap) {
     data->ds_cameras.resize(data->cam_dirs.size());
     data->remap_maps.resize(data->cam_dirs.size());
-    if (g_x3_jpeg_options.calibration_ds_cameras.size() !=
-        data->cam_dirs.size()) {
-      std::cerr << "X3JpegIO: DS remap requires " << data->cam_dirs.size()
-                << " calibration DS camera(s), got "
-                << g_x3_jpeg_options.calibration_ds_cameras.size()
-                << std::endl;
+    if (g_x3_jpeg_options.source_intrinsics.size() != data->cam_dirs.size() ||
+        g_x3_jpeg_options.source_resolutions.size() != data->cam_dirs.size() ||
+        g_x3_jpeg_options.virtual_ds_cameras.size() != data->cam_dirs.size()) {
+      std::cerr << "X3JpegIO: calibration remap requires "
+                << data->cam_dirs.size()
+                << " source intrinsics/resolutions and virtual DS camera(s), got "
+                << g_x3_jpeg_options.source_intrinsics.size() << " intrinsics, "
+                << g_x3_jpeg_options.source_resolutions.size()
+                << " resolutions, and "
+                << g_x3_jpeg_options.virtual_ds_cameras.size()
+                << " virtual camera(s)" << std::endl;
       std::abort();
     }
 
-    if (data->image_timestamps.empty()) {
-      std::cerr << "X3JpegIO: cannot build remap maps without image timestamps"
-                << std::endl;
-      std::abort();
-    }
-    const int64_t first_t_ns = data->image_timestamps.front();
     for (size_t logical_cam = 0; logical_cam < data->cam_dirs.size();
          ++logical_cam) {
       const int physical_cam = data->physical_cam_indices[logical_cam];
-      if (physical_cam < 0 || static_cast<size_t>(physical_cam) >= lenses.size()) {
-        std::cerr << "X3JpegIO: physical cam " << physical_cam
-                  << " outside V3 lens count " << lenses.size() << std::endl;
-        std::abort();
-      }
-
-      const auto image_it = data->image_paths[logical_cam].find(first_t_ns);
-      if (image_it == data->image_paths[logical_cam].end()) {
-        std::cerr << "X3JpegIO: missing first image for remap cam "
-                  << logical_cam << std::endl;
-        std::abort();
-      }
-      const fs::path image_path =
-          data->cam_dirs[logical_cam] / "data" / image_it->second;
-      const cv::Mat img = cv::imread(image_path.string(), cv::IMREAD_UNCHANGED);
-      if (img.empty()) {
-        std::cerr << "X3JpegIO: failed to read first image for remap: "
-                  << image_path << std::endl;
-        std::abort();
-      }
-
-      const X3V3Lens raw_lens = scaleX3LensToImage(
-          lenses[static_cast<size_t>(physical_cam)], img.cols, img.rows);
-      validateX3RemapOffsetLens(raw_lens, "X3JpegIO");
+      const Eigen::Vector2i& source_resolution =
+          g_x3_jpeg_options.source_resolutions[logical_cam];
       const X3DoubleSphere ds_camera =
-          g_x3_jpeg_options.calibration_ds_cameras[logical_cam];
-      data->ds_cameras[logical_cam] = ds_camera;
-      data->remap_maps[logical_cam] = buildX3OffsetToDsRemap(
-          raw_lens, ds_camera, Eigen::Matrix3d::Identity(),
-          g_x3_jpeg_options.ds_focal_search.valid_margin_px);
+          g_x3_jpeg_options.virtual_ds_cameras[logical_cam];
 
-      std::cout << "X3JpegIO: DS remap logical cam " << logical_cam
+      data->ds_cameras[logical_cam] = ds_camera;
+      data->remap_maps[logical_cam] = buildCalibrationToDsRemap(
+          g_x3_jpeg_options.source_intrinsics[logical_cam], source_resolution,
+          ds_camera);
+
+      std::cout << "X3JpegIO: calibration remap logical cam " << logical_cam
                 << " physical cam " << physical_cam
-                << " using calibration DS intrinsics raw=" << img.cols
-                << "x" << img.rows << " virtual=" << ds_camera.width << "x"
-                << ds_camera.height << " fx=" << ds_camera.fx
+                << " source_model="
+                << g_x3_jpeg_options.source_intrinsics[logical_cam].getName()
+                << " source=" << source_resolution.x() << "x"
+                << source_resolution.y() << " virtual=" << ds_camera.width
+                << "x" << ds_camera.height << " fx=" << ds_camera.fx
                 << " fy=" << ds_camera.fy << " cx=" << ds_camera.cx
                 << " cy=" << ds_camera.cy << " xi=" << ds_camera.xi
-                << " alpha=" << ds_camera.alpha
-                << " offset_fx=" << raw_lens.fx
-                << " offset_fy=" << raw_lens.fy
-                << " offset_cx=" << raw_lens.cx
-                << " offset_cy=" << raw_lens.cy
-                << " valid_fraction="
-                << data->remap_maps[logical_cam].valid_fraction
-                << " v3_flag=" << v3_flag << std::endl;
+                << " alpha=" << ds_camera.alpha << " valid_fraction="
+                << data->remap_maps[logical_cam].valid_fraction << std::endl;
     }
   }
 

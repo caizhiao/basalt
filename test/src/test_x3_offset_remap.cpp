@@ -1,6 +1,10 @@
 #include <basalt/io/x3_offset_remap.h>
+#include <basalt/utils/vio_config.h>
 
 #include <gtest/gtest.h>
+
+#include <fstream>
+#include <string>
 
 namespace {
 
@@ -113,6 +117,42 @@ TEST(X3OffsetRemap, DoubleSphereCenterUnprojectsForward) {
   EXPECT_NEAR(ray.z(), 1.0, 1e-12);
 }
 
+
+TEST(X3OffsetRemap, CalibrationToDsRemapIdentityForSameDsCamera) {
+  basalt::X3DoubleSphere ds;
+  ds.width = 32;
+  ds.height = 24;
+  ds.fx = 18.0;
+  ds.fy = 18.0;
+  ds.cx = 15.5;
+  ds.cy = 11.5;
+  ds.xi = 0.0;
+  ds.alpha = 0.5;
+
+  Eigen::Matrix<double, 6, 1> params;
+  params << ds.fx, ds.fy, ds.cx, ds.cy, ds.xi, ds.alpha;
+  basalt::GenericCamera<double> source =
+      basalt::GenericCamera<double>::fromString("ds");
+  source.variant = basalt::DoubleSphereCamera<double>(params);
+
+  const basalt::X3RemapMaps maps = basalt::buildCalibrationToDsRemap(
+      source, Eigen::Vector2i(ds.width, ds.height), ds);
+
+  EXPECT_DOUBLE_EQ(maps.valid_fraction, 1.0);
+  ASSERT_EQ(maps.map_x.cols, ds.width);
+  ASSERT_EQ(maps.map_x.rows, ds.height);
+  ASSERT_EQ(maps.map_y.cols, ds.width);
+  ASSERT_EQ(maps.map_y.rows, ds.height);
+
+  for (int y : {0, 7, 15, 23}) {
+    for (int x : {0, 9, 17, 31}) {
+      EXPECT_NEAR(maps.map_x.at<float>(y, x), static_cast<float>(x), 1e-4f);
+      EXPECT_NEAR(maps.map_y.at<float>(y, x), static_cast<float>(y), 1e-4f);
+      EXPECT_EQ(maps.valid_mask.at<uint8_t>(y, x), 255);
+    }
+  }
+}
+
 TEST(X3OffsetRemap, BuildsValidRemapForSampleX3Lens) {
   std::string flag;
   const std::vector<basalt::X3V3Lens> lenses =
@@ -168,4 +208,41 @@ TEST(X3OffsetRemap, BuildsRemapWithFixedCalibrationDsForResizedJpeg) {
   EXPECT_EQ(maps.map_x.rows, 640);
   EXPECT_EQ(maps.map_y.cols, 640);
   EXPECT_EQ(maps.map_y.rows, 640);
+}
+
+
+TEST(X3OffsetRemap, LoadsVirtualDsCamerasFromVioConfig) {
+  const std::string path = "/tmp/basalt_x3_virtual_ds_config_test.json";
+
+  basalt::VioConfig defaults;
+  defaults.save(path);
+
+  std::ifstream is(path);
+  std::string text((std::istreambuf_iterator<char>(is)),
+                   std::istreambuf_iterator<char>());
+  const std::string marker = "\n    }\n}";
+  const size_t pos = text.rfind(marker);
+  ASSERT_NE(pos, std::string::npos);
+  text.insert(pos,
+              R"json(,
+        "config.x3_remap_virtual_cameras": [
+            {"width": 720, "height": 720, "fx": 202.5, "fy": 202.4,
+             "cx": 358.4, "cy": 361.2, "xi": 0.0044, "alpha": 0.5888},
+            {"width": 720, "height": 720, "fx": 203.1, "fy": 203.3,
+             "cx": 359.0, "cy": 358.0, "xi": 0.0049, "alpha": 0.5959}
+        ])json");
+  std::ofstream os(path);
+  os << text;
+  os.close();
+
+  basalt::VioConfig config;
+  config.load(path);
+
+  ASSERT_EQ(config.x3_remap_virtual_cameras.size(), 2);
+  EXPECT_EQ(config.x3_remap_virtual_cameras[0].width, 720);
+  EXPECT_DOUBLE_EQ(config.x3_remap_virtual_cameras[0].fx, 202.5);
+  EXPECT_DOUBLE_EQ(config.x3_remap_virtual_cameras[0].alpha, 0.5888);
+  EXPECT_EQ(config.x3_remap_virtual_cameras[1].height, 720);
+  EXPECT_DOUBLE_EQ(config.x3_remap_virtual_cameras[1].fy, 203.3);
+  EXPECT_DOUBLE_EQ(config.x3_remap_virtual_cameras[1].xi, 0.0049);
 }

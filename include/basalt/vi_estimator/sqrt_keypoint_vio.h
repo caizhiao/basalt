@@ -36,12 +36,14 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 #include <deque>
 #include <limits>
+#include <string>
 #include <thread>
 #include <unordered_map>
 
 #include <basalt/imu/preintegration.h>
 #include <basalt/utils/time_utils.hpp>
 
+#include <basalt/vi_estimator/orb_style_vio_initializer.h>
 #include <basalt/vi_estimator/sqrt_ba_base.h>
 #include <basalt/vi_estimator/vio_estimator.h>
 
@@ -131,7 +133,12 @@ class SqrtKeypointVioEstimator : public VioEstimatorBase,
                    const std::unordered_set<KeypointId>& lost_landmaks);
   bool optimize();
 
+  void queueFinalizedPose(int64_t t_ns, const SE3& T_w_i);
+  void publishFinalizedPosesBefore(int64_t oldest_active_t_ns);
+  void publishAllFinalizedPoses();
+
   void debug_finalize() override;
+  void setDebugOutputDir(const std::string& path) override;
 
   void logMargNullspace();
   Eigen::VectorXd checkMargNullspace() const;
@@ -271,6 +278,46 @@ class SqrtKeypointVioEstimator : public VioEstimatorBase,
     double reprojection_rmse_px = 0.0;
   };
 
+  struct InitRelativePoseDebug {
+    size_t idx0 = 0;
+    size_t idx1 = 0;
+    int64_t t0_ns = 0;
+    int64_t t1_ns = 0;
+    int cam_id = -1;
+    size_t matches = 0;
+    size_t inliers = 0;
+    size_t cheirality_positive = 0;
+    size_t cheirality_positive_flipped = 0;
+    double rotation_deg = 0.0;
+    double parallax_median_px = 0.0;
+    double parallax_median_deg = 0.0;
+    double reprojection_rmse_px = 0.0;
+    double reprojection_p95_px = 0.0;
+    bool accepted = false;
+  };
+
+  struct InitReprojectionDebug {
+    KeypointId lm_id = 0;
+    int cam_id = -1;
+    int64_t host_t_ns = 0;
+    int64_t target_t_ns = 0;
+    size_t host_kf_idx = 0;
+    size_t target_kf_idx = 0;
+    double host_x = 0.0;
+    double host_y = 0.0;
+    double target_x = 0.0;
+    double target_y = 0.0;
+    double proj_host_x = 0.0;
+    double proj_host_y = 0.0;
+    double proj_target_x = 0.0;
+    double proj_target_y = 0.0;
+    double host_error_px = 0.0;
+    double target_error_px = 0.0;
+    double depth_host = 0.0;
+    double depth_target = 0.0;
+    size_t observation_count = 0;
+  };
+
   struct VisualRigInitResult {
     bool accepted = false;
     std::string reject_reason;
@@ -281,8 +328,16 @@ class SqrtKeypointVioEstimator : public VioEstimatorBase,
     size_t depth_test_count = 0;
     double positive_depth_ratio = 0.0;
     double reprojection_rmse_px = 0.0;
+    double reprojection_p50_px = 0.0;
+    double reprojection_p95_px = 0.0;
+    double reprojection_p99_px = 0.0;
+    size_t visual_ba_inlier_count = 0;
+    size_t visual_ba_outlier_count = 0;
     std::vector<size_t> landmarks_by_cam;
     std::vector<double> reprojection_rmse_by_cam;
+    std::vector<double> reprojection_errors_px;
+    std::vector<InitRelativePoseDebug> relative_pose_debug;
+    std::vector<InitReprojectionDebug> reprojection_debug;
     std::vector<InitLandmarkCandidate> landmark_candidates;
     Eigen::aligned_map<int64_t, SE3> T_w_i_by_t_ns;
     int reference_cam = -1;
@@ -303,6 +358,9 @@ class SqrtKeypointVioEstimator : public VioEstimatorBase,
     double gravity_error = 0.0;
     double residual = 0.0;
     double condition = 0.0;
+    double nonlinear_residual = 0.0;
+    double nonlinear_step_norm = 0.0;
+    size_t nonlinear_iterations = 0;
     size_t interval_count = 0;
     std::unordered_map<KeypointId, PendingInitLandmark> pending_landmarks;
     Eigen::aligned_map<int64_t, SE3> T_w_i_by_t_ns;
@@ -311,6 +369,7 @@ class SqrtKeypointVioEstimator : public VioEstimatorBase,
   };
 
   bool useBufferedInit() const;
+  bool useOrbStyleVioInit() const;
   void appendInitImuSamples(
       const std::vector<typename ImuData<Scalar>::Ptr>& samples);
   void appendInitFrame(const OpticalFlowResult::Ptr& frame);
@@ -325,7 +384,8 @@ class SqrtKeypointVioEstimator : public VioEstimatorBase,
                                      const Vec3& fallback_bg,
                                      const Vec3& fallback_ba);
   bool estimateVisualRelativePose(size_t idx0, size_t idx1, int cam_id,
-                                  SE3& T_i0_i1, size_t& inlier_count) const;
+                                  SE3& T_i0_i1, size_t& inlier_count,
+                                  InitRelativePoseDebug* debug = nullptr) const;
   bool integrateInitImuInterval(int64_t start_t_ns, int64_t end_t_ns,
                                 const Vec3& bg, const Vec3& ba,
                                 IntegratedImuMeasurement<Scalar>& meas) const;
@@ -334,6 +394,21 @@ class SqrtKeypointVioEstimator : public VioEstimatorBase,
   InitMetricResult computeMetricInit(const VisualRigInitResult& visual_result,
                                      const Vec3& fallback_bg,
                                      const Vec3& fallback_ba) const;
+  bool refineOrbStyleInertialInit(
+      const VisualRigInitResult& visual_result,
+      const std::vector<int64_t>& t_ns,
+      const Eigen::aligned_vector<IntegratedImuMeasurement<Scalar>>& intervals,
+      double& scale, Vec3& gravity_visual_w,
+      Eigen::aligned_map<int64_t, Vec3>& vel_w_i_by_t_ns, Vec3& bg, Vec3& ba,
+      double& residual, double& condition, double& step_norm,
+      size_t& iteration_count) const;
+  void writeOrbStyleInertialDebugCsv(const InitMetricResult& result,
+                                     int cam_id) const;
+  void runOrbStyleInitialFullBa();
+  void recordVisualInitDiagnostics(const VisualRigInitResult& result,
+                                   int cam_id);
+  void writeVisualInitDebugCsv(const VisualRigInitResult& result,
+                               int cam_id);
   bool setupInitialWindowState(const InitMetricResult& metric_result,
                                size_t imu_init_count, const Vec3& accel_init,
                                const Vec3& gyro_mean);
@@ -359,6 +434,8 @@ class SqrtKeypointVioEstimator : public VioEstimatorBase,
   // Input
 
   Eigen::aligned_map<int64_t, OpticalFlowResult::Ptr> prev_opt_flow_res;
+  Eigen::aligned_map<int64_t, SE3> finalized_poses_pending;
+  int64_t last_finalized_pose_t_ns = std::numeric_limits<int64_t>::min();
 
   std::map<int64_t, int> num_points_kf;
 
@@ -392,6 +469,8 @@ class SqrtKeypointVioEstimator : public VioEstimatorBase,
   VisualRigInitResult init_visual_result;
   InitMetricResult init_metric_result;
   std::unordered_map<KeypointId, PendingInitLandmark> pending_init_landmarks;
+  std::string debug_output_dir;
+  bool init_visual_debug_header_written = false;
 
   VioConfig config;
 

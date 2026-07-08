@@ -51,6 +51,7 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 #include <fmt/format.h>
 
+#include <algorithm>
 #include <chrono>
 
 namespace basalt {
@@ -96,6 +97,46 @@ SqrtKeypointVoEstimator<Scalar_>::SqrtKeypointVoEstimator(
 
   vision_data_queue.set_capacity(10);
   imu_data_queue.set_capacity(300);
+}
+
+template <class Scalar_>
+void SqrtKeypointVoEstimator<Scalar_>::queueFinalizedPose(
+    int64_t t_ns, const SE3& T_w_i) {
+  if (!out_finalized_pose_queue || t_ns <= last_finalized_pose_t_ns) return;
+  finalized_poses_pending[t_ns] = T_w_i;
+}
+
+template <class Scalar_>
+void SqrtKeypointVoEstimator<Scalar_>::publishFinalizedPosesBefore(
+    int64_t oldest_active_t_ns) {
+  if (!out_finalized_pose_queue) return;
+
+  for (auto it = finalized_poses_pending.begin();
+       it != finalized_poses_pending.end() && it->first < oldest_active_t_ns;) {
+    if (it->first > last_finalized_pose_t_ns) {
+      VioFinalizedPoseData::Ptr data(new VioFinalizedPoseData(
+          it->first, it->second.template cast<double>()));
+      out_finalized_pose_queue->push(data);
+      last_finalized_pose_t_ns = it->first;
+    }
+    it = finalized_poses_pending.erase(it);
+  }
+}
+
+template <class Scalar_>
+void SqrtKeypointVoEstimator<Scalar_>::publishAllFinalizedPoses() {
+  if (!out_finalized_pose_queue) return;
+
+  for (auto it = finalized_poses_pending.begin();
+       it != finalized_poses_pending.end();) {
+    if (it->first > last_finalized_pose_t_ns) {
+      VioFinalizedPoseData::Ptr data(new VioFinalizedPoseData(
+          it->first, it->second.template cast<double>()));
+      out_finalized_pose_queue->push(data);
+      last_finalized_pose_t_ns = it->first;
+    }
+    it = finalized_poses_pending.erase(it);
+  }
 }
 
 template <class Scalar_>
@@ -180,9 +221,18 @@ void SqrtKeypointVoEstimator<Scalar_>::initialize(const Eigen::Vector3d& bg,
       prev_frame = curr_frame;
     }
 
+    for (const auto& kv : frame_poses) {
+      queueFinalizedPose(kv.first, kv.second.getPose());
+    }
+    for (const auto& kv : frame_states) {
+      queueFinalizedPose(kv.first, kv.second.getState().T_w_i);
+    }
+    publishAllFinalizedPoses();
+
     if (out_vis_queue) out_vis_queue->push(nullptr);
     if (out_marg_queue) out_marg_queue->push(nullptr);
     if (out_state_queue) out_state_queue->push(nullptr);
+    if (out_finalized_pose_queue) out_finalized_pose_queue->push(nullptr);
 
     finished = true;
 
@@ -494,7 +544,11 @@ void SqrtKeypointVoEstimator<Scalar_>::marginalize(
     }
 
     for (int64_t id : non_kf_poses) {
-      frame_poses.erase(id);
+      auto pose_it = frame_poses.find(id);
+      if (pose_it != frame_poses.end()) {
+        queueFinalizedPose(id, pose_it->second.getPose());
+        frame_poses.erase(pose_it);
+      }
       lmdb.removeFrame(id);
       prev_opt_flow_res.erase(id);
     }
@@ -664,7 +718,11 @@ void SqrtKeypointVoEstimator<Scalar_>::marginalize(
     if (!kfs_to_marg.empty()) {
       for (auto it = kfs_to_marg.cbegin(); it != kfs_to_marg.cend();) {
         if (aom.abs_order_map.count(*it) == 0) {
-          frame_poses.erase(*it);
+          auto pose_it = frame_poses.find(*it);
+          if (pose_it != frame_poses.end()) {
+            queueFinalizedPose(*it, pose_it->second.getPose());
+            frame_poses.erase(pose_it);
+          }
           prev_opt_flow_res.erase(*it);
           lmdb.removeKeyframes({*it}, {}, {});
           it = kfs_to_marg.erase(it);
@@ -845,7 +903,11 @@ void SqrtKeypointVoEstimator<Scalar_>::marginalize(
       }
 
       for (const int64_t id : kfs_to_marg) {
-        frame_poses.erase(id);
+        auto pose_it = frame_poses.find(id);
+        if (pose_it != frame_poses.end()) {
+          queueFinalizedPose(id, pose_it->second.getPose());
+          frame_poses.erase(pose_it);
+        }
         prev_opt_flow_res.erase(id);
       }
 
@@ -917,6 +979,19 @@ void SqrtKeypointVoEstimator<Scalar_>::marginalize(
         logMargNullspace();
         stats_sums_.add("marg_log", t.elapsed()).format("ms");
       }
+    }
+
+    int64_t oldest_active_t_ns = std::numeric_limits<int64_t>::max();
+    if (!frame_poses.empty()) {
+      oldest_active_t_ns = std::min(oldest_active_t_ns, frame_poses.begin()->first);
+    }
+    if (!frame_states.empty()) {
+      oldest_active_t_ns = std::min(oldest_active_t_ns, frame_states.begin()->first);
+    }
+    if (oldest_active_t_ns == std::numeric_limits<int64_t>::max()) {
+      publishAllFinalizedPoses();
+    } else {
+      publishFinalizedPosesBefore(oldest_active_t_ns);
     }
 
     //    std::cout << "new marg prior order" << std::endl;
