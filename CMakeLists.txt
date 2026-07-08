@@ -321,10 +321,8 @@ add_library(basalt::opencv INTERFACE IMPORTED)
 set_property(TARGET basalt::opencv PROPERTY INTERFACE_INCLUDE_DIRECTORIES ${OpenCV_INCLUDE_DIRS})
 set_property(TARGET basalt::opencv PROPERTY INTERFACE_LINK_LIBRARIES ${OpenCV_LIBS})
 
-# Build bundled apriltag library only for calibration/full builds.
-if(NOT BASALT_X3_ONLY)
-  add_subdirectory(thirdparty/apriltag EXCLUDE_FROM_ALL)
-endif()
+# Build bundled apriltag library for calibration and optional VIO initialization.
+add_subdirectory(thirdparty/apriltag EXCLUDE_FROM_ALL)
 
 add_library(basalt::cli11 INTERFACE IMPORTED)
 set_property(TARGET basalt::cli11 PROPERTY INTERFACE_LINK_LIBRARIES CLI11::CLI11)
@@ -428,6 +426,7 @@ target_sources(basalt
     ${CMAKE_CURRENT_SOURCE_DIR}/src/linearization/linearization_rel_sc.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/optical_flow/optical_flow.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/utils/keypoints.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/utils/apriltag_cache.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/utils/system_utils.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/utils/time_utils.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/utils/vio_config.cpp
@@ -455,8 +454,9 @@ endif()
 target_link_libraries(basalt
   PUBLIC ${STD_CXX_FS} Eigen3::Eigen basalt::opencv basalt::basalt-headers TBB::tbb
   PRIVATE basalt::magic_enum opengv nlohmann_json::nlohmann_json fmt::fmt InstaMetadataSDK)
+target_link_libraries(basalt PRIVATE apriltag)
 if(NOT BASALT_X3_ONLY)
-  target_link_libraries(basalt PRIVATE rosbag apriltag)
+  target_link_libraries(basalt PRIVATE rosbag)
 endif()
 target_include_directories(basalt PUBLIC
   ${CMAKE_CURRENT_SOURCE_DIR}/include)
@@ -516,7 +516,7 @@ if(BASALT_BUILD_TOOLS AND NOT BASALT_X3_ONLY)
 endif()
 
 add_executable(basalt_vio src/vio.cpp)
-target_link_libraries(basalt_vio basalt ${BASALT_PANGO_TARGETS} basalt::cli11 fmt::fmt spdlog::spdlog)
+target_link_libraries(basalt_vio basalt apriltag ${BASALT_PANGO_TARGETS} basalt::cli11 fmt::fmt spdlog::spdlog)
 basalt_add_gui_link_options(basalt_vio)
 basalt_add_macos_runtime_paths(basalt_vio)
 
@@ -524,6 +524,12 @@ add_executable(basalt_x3_export src/x3_export.cpp)
 target_link_libraries(basalt_x3_export basalt basalt::cli11 InstaMetadataSDK)
 basalt_add_static_link_options(basalt_x3_export)
 basalt_add_macos_runtime_paths(basalt_x3_export)
+
+add_executable(basalt_apriltag_cache src/apriltag_cache.cpp)
+target_link_libraries(basalt_apriltag_cache basalt apriltag basalt::cli11)
+basalt_add_static_link_options(basalt_apriltag_cache)
+basalt_add_macos_runtime_paths(basalt_apriltag_cache)
+list(APPEND BASALT_INSTALL_TARGETS basalt_apriltag_cache)
 
 if(BASALT_BUILD_TOOLS AND NOT BASALT_X3_ONLY)
   add_executable(basalt_time_alignment src/time_alignment.cpp)

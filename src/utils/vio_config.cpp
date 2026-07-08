@@ -115,6 +115,16 @@ VioConfig::VioConfig() {
   vio_init_orb_visual_ba_iterations = 20;
   vio_init_orb_inertial_iterations = 50;
   vio_init_orb_full_ba_iterations = 20;
+  vio_init_apriltag_enabled = false;
+  vio_init_apriltag_family = "tag36h11";
+  vio_init_apriltag_size_m = 0.16;
+  vio_init_apriltag_min_frames = 3;
+  vio_init_apriltag_min_obs_per_tag = 3;
+  vio_init_apriltag_max_reproj_error_px = 3.0;
+  vio_init_apriltag_pose_weight = 10.0;
+  vio_init_apriltag_scale_weight = 100.0;
+  vio_init_apriltag_cache_path = "";
+  vio_init_apriltag_allowed_cams.clear();
   vio_no_overlap_reference_cam = -1;
   vio_no_overlap_secondary_start_frame = 0;
   vio_no_overlap_lock_selected_cam_after_init = false;
@@ -288,6 +298,24 @@ void VioConfig::load(const std::string& filename) {
              vio_init_orb_inertial_iterations);
     read_int("config.vio_init_orb_full_ba_iterations",
              vio_init_orb_full_ba_iterations);
+    read_bool("config.vio_init_apriltag_enabled",
+              vio_init_apriltag_enabled);
+    read_string("config.vio_init_apriltag_family",
+                vio_init_apriltag_family);
+    read_double("config.vio_init_apriltag_size_m",
+                vio_init_apriltag_size_m);
+    read_int("config.vio_init_apriltag_min_frames",
+             vio_init_apriltag_min_frames);
+    read_int("config.vio_init_apriltag_min_obs_per_tag",
+             vio_init_apriltag_min_obs_per_tag);
+    read_double("config.vio_init_apriltag_max_reproj_error_px",
+                vio_init_apriltag_max_reproj_error_px);
+    read_double("config.vio_init_apriltag_pose_weight",
+                vio_init_apriltag_pose_weight);
+    read_double("config.vio_init_apriltag_scale_weight",
+                vio_init_apriltag_scale_weight);
+    read_string("config.vio_init_apriltag_cache_path",
+                vio_init_apriltag_cache_path);
     read_int("config.vio_no_overlap_reference_cam",
              vio_no_overlap_reference_cam);
     read_int("config.vio_no_overlap_secondary_start_frame",
@@ -302,6 +330,31 @@ void VioConfig::load(const std::string& filename) {
       const nlohmann::json* root = &json;
       if (json.contains("value0") && json["value0"].is_object()) {
         root = &json["value0"];
+      }
+
+      const auto allowed_cams_it = root->find("config.vio_init_apriltag_allowed_cams");
+      if (allowed_cams_it != root->end()) {
+        if (!allowed_cams_it->is_array()) {
+          std::cerr << "config.vio_init_apriltag_allowed_cams must be an array"
+                    << std::endl;
+          std::abort();
+        }
+
+        vio_init_apriltag_allowed_cams.clear();
+        for (size_t i = 0; i < allowed_cams_it->size(); ++i) {
+          if (!(*allowed_cams_it)[i].is_number_integer()) {
+            std::cerr << "config.vio_init_apriltag_allowed_cams[" << i
+                      << "] must be an integer" << std::endl;
+            std::abort();
+          }
+          const int cam_id = (*allowed_cams_it)[i].get<int>();
+          if (cam_id < 0) {
+            std::cerr << "config.vio_init_apriltag_allowed_cams[" << i
+                      << "] must be >= 0" << std::endl;
+            std::abort();
+          }
+          vio_init_apriltag_allowed_cams.emplace_back(cam_id);
+        }
       }
 
       const auto cams_it = root->find("config.x3_remap_virtual_cameras");
@@ -370,6 +423,13 @@ void VioConfig::load(const std::string& filename) {
   if (vio_init_mode != "immediate" && vio_init_mode != "buffered") {
     std::cerr << "Unsupported config.vio_init_mode " << vio_init_mode
               << std::endl;
+    std::abort();
+  }
+
+  if (vio_init_apriltag_enabled &&
+      vio_init_apriltag_family != "tag36h11") {
+    std::cerr << "Unsupported config.vio_init_apriltag_family "
+              << vio_init_apriltag_family << std::endl;
     std::abort();
   }
 }
@@ -472,6 +532,15 @@ void serialize(Archive& ar, basalt::VioConfig& config) {
   ar(CEREAL_NVP(config.vio_init_orb_visual_ba_iterations));
   ar(CEREAL_NVP(config.vio_init_orb_inertial_iterations));
   ar(CEREAL_NVP(config.vio_init_orb_full_ba_iterations));
+  ar(CEREAL_NVP(config.vio_init_apriltag_enabled));
+  ar(CEREAL_NVP(config.vio_init_apriltag_family));
+  ar(CEREAL_NVP(config.vio_init_apriltag_size_m));
+  ar(CEREAL_NVP(config.vio_init_apriltag_min_frames));
+  ar(CEREAL_NVP(config.vio_init_apriltag_min_obs_per_tag));
+  ar(CEREAL_NVP(config.vio_init_apriltag_max_reproj_error_px));
+  ar(CEREAL_NVP(config.vio_init_apriltag_pose_weight));
+  ar(CEREAL_NVP(config.vio_init_apriltag_scale_weight));
+  ar(CEREAL_NVP(config.vio_init_apriltag_cache_path));
   ar(CEREAL_NVP(config.vio_no_overlap_reference_cam));
   ar(CEREAL_NVP(config.vio_no_overlap_secondary_start_frame));
   ar(CEREAL_NVP(config.vio_no_overlap_lock_selected_cam_after_init));

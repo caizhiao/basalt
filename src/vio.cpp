@@ -34,6 +34,7 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 */
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cmath>
 #include <condition_variable>
@@ -81,6 +82,7 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 #include <basalt/utils/system_utils.h>
 #include <basalt/utils/vis_utils.h>
+#include <basalt/utils/apriltag_cache.h>
 #include <basalt/utils/filesystem.h>
 #include <basalt/utils/format.hpp>
 #include <basalt/utils/time_utils.hpp>
@@ -162,6 +164,129 @@ basalt::fs::path resolveOutputPath(const std::string& path) {
 void createParentDirectory(const basalt::fs::path& path) {
   const basalt::fs::path parent = path.parent_path();
   if (!parent.empty()) basalt::fs::create_directories(parent);
+}
+
+bool isApriltagCamAllowed(const std::vector<int>& allowed_cams, int cam_id) {
+  return allowed_cams.empty() ||
+         std::find(allowed_cams.begin(), allowed_cams.end(), cam_id) !=
+             allowed_cams.end();
+}
+
+double apriltagObservedPerimeter(
+    const std::array<Eigen::Vector2d, 4>& corners) {
+  double perimeter = 0.0;
+  for (int i = 0; i < 4; ++i) {
+    perimeter += (corners[(i + 1) % 4] - corners[i]).norm();
+  }
+  return perimeter;
+}
+
+bool isInsideImage(const Eigen::Vector2d& uv, const Eigen::Vector2i& resolution) {
+  constexpr double kEps = 1e-6;
+  return uv.allFinite() && resolution.x() > 0 && resolution.y() > 0 &&
+         uv.x() >= -kEps && uv.y() >= -kEps &&
+         uv.x() <= static_cast<double>(resolution.x() - 1) + kEps &&
+         uv.y() <= static_cast<double>(resolution.y() - 1) + kEps;
+}
+
+bool remapApriltagDetectionToActiveCamera(
+    const basalt::ApriltagDetection& input,
+    const basalt::GenericCamera<double>& source_camera,
+    const basalt::GenericCamera<double>& target_camera,
+    const Eigen::Vector2i& target_resolution,
+    basalt::ApriltagDetection& output) {
+  output = input;
+  for (int i = 0; i < 4; ++i) {
+    Eigen::Vector4d ray_source;
+    if (!source_camera.unproject(input.corners[i], ray_source)) return false;
+
+    Eigen::Vector2d uv_target;
+    if (!target_camera.project(ray_source, uv_target)) return false;
+    if (!isInsideImage(uv_target, target_resolution)) return false;
+    output.corners[i] = uv_target;
+  }
+
+  output.observed_perimeter = apriltagObservedPerimeter(output.corners);
+  return true;
+}
+
+void prepareApriltagCacheForVio(
+    basalt::VioConfig& config,
+    bool remap_raw_cache_to_active_calib,
+    const Eigen::aligned_vector<basalt::GenericCamera<double>>& source_intrinsics,
+    const basalt::Calibration<double>& active_calib) {
+  if (!config.vio_init_apriltag_enabled ||
+      config.vio_init_apriltag_cache_path.empty()) {
+    return;
+  }
+
+  const bool has_cam_filter = !config.vio_init_apriltag_allowed_cams.empty();
+  if (!has_cam_filter && !remap_raw_cache_to_active_calib) return;
+
+  if (remap_raw_cache_to_active_calib &&
+      (source_intrinsics.size() != active_calib.intrinsics.size() ||
+       active_calib.intrinsics.size() != active_calib.resolution.size())) {
+    std::cerr << "AprilTag cache remap requires matching source intrinsics, "
+              << "active intrinsics, and active resolutions; got "
+              << source_intrinsics.size() << " source intrinsics, "
+              << active_calib.intrinsics.size() << " active intrinsics, and "
+              << active_calib.resolution.size() << " resolutions" << std::endl;
+    std::abort();
+  }
+
+  basalt::ApriltagDetectionCache input_cache;
+  input_cache.loadCsv(config.vio_init_apriltag_cache_path);
+
+  basalt::ApriltagDetectionCache output_cache;
+  if (input_cache.hasProcessedTimestampNs()) {
+    output_cache.setProcessedTimestampNs(input_cache.processedTimestampNs());
+  }
+
+  size_t kept = 0;
+  size_t skipped_by_cam = 0;
+  size_t dropped_by_remap = 0;
+  for (const auto& kv : input_cache.frameCameraDetections()) {
+    const int cam_id = kv.first.cam_id;
+    if (!isApriltagCamAllowed(config.vio_init_apriltag_allowed_cams, cam_id)) {
+      skipped_by_cam += kv.second.size();
+      continue;
+    }
+
+    if (remap_raw_cache_to_active_calib &&
+        (cam_id < 0 || static_cast<size_t>(cam_id) >= source_intrinsics.size())) {
+      dropped_by_remap += kv.second.size();
+      continue;
+    }
+
+    for (const basalt::ApriltagDetection& detection : kv.second) {
+      basalt::ApriltagDetection prepared_detection = detection;
+      if (remap_raw_cache_to_active_calib) {
+        if (!remapApriltagDetectionToActiveCamera(
+                detection, source_intrinsics[static_cast<size_t>(cam_id)],
+                active_calib.intrinsics[static_cast<size_t>(cam_id)],
+                active_calib.resolution[static_cast<size_t>(cam_id)],
+                prepared_detection)) {
+          ++dropped_by_remap;
+          continue;
+        }
+      }
+
+      output_cache.add(kv.first.t_ns, cam_id, prepared_detection);
+      ++kept;
+    }
+  }
+
+  const basalt::fs::path prepared_path = pathInRunOutputDir("apriltag_detections_vio.csv");
+  output_cache.writeCsv(prepared_path.string());
+  std::cout << "Prepared AprilTag detection cache for VIO: source="
+            << config.vio_init_apriltag_cache_path
+            << " output=" << prepared_path.string()
+            << " kept=" << kept
+            << " skipped_by_cam=" << skipped_by_cam
+            << " dropped_by_remap=" << dropped_by_remap
+            << " remap=" << (remap_raw_cache_to_active_calib ? "true" : "false")
+            << std::endl;
+  config.vio_init_apriltag_cache_path = prepared_path.string();
 }
 
 class SpdlogStreamBuf : public std::streambuf {
@@ -484,6 +609,9 @@ int main(int argc, char** argv) {
   int64_t x3_cam_time_offset_ns = 0;
   bool x3_remap = false;
   std::string x3_remap_model = "none";
+  bool x3_jpeg_cache_remap = false;
+  Eigen::aligned_vector<basalt::GenericCamera<double>>
+      x3_jpeg_cache_source_intrinsics;
   int x3_ds_width = 1280;
   int x3_ds_height = 1280;
   std::string x3_ds_mode = "ucm_like";
@@ -643,6 +771,17 @@ int main(int argc, char** argv) {
     }
   }
 
+  if (vio_config.vio_init_apriltag_enabled &&
+      vio_config.vio_init_apriltag_cache_path.empty()) {
+    const basalt::fs::path apriltag_cache_path =
+        basalt::fs::path(dataset_path) / "apriltag_detections.csv";
+    if (basalt::fs::exists(apriltag_cache_path)) {
+      vio_config.vio_init_apriltag_cache_path = apriltag_cache_path.string();
+      std::cout << "Using AprilTag detection cache: "
+                << vio_config.vio_init_apriltag_cache_path << std::endl;
+    }
+  }
+
   load_data(cam_calib_path);
 
 #ifdef BASALT_X3_ONLY
@@ -703,6 +842,8 @@ int main(int argc, char** argv) {
         x3_jpeg_options.source_resolutions = calib.resolution;
         x3_jpeg_options.virtual_ds_cameras =
             getConfigDsCamerasForPhysicalCams(selected_physical_cams);
+        x3_jpeg_cache_remap = true;
+        x3_jpeg_cache_source_intrinsics = x3_jpeg_options.source_intrinsics;
         applyConfigDsCalibrationOverride(x3_jpeg_options.virtual_ds_cameras);
       }
       basalt::X3JpegIO::setOptions(x3_jpeg_options);
@@ -746,6 +887,10 @@ int main(int argc, char** argv) {
     show_frame = static_cast<int>(start_frame);
     show_frame.Meta().range[1] = image_count - 1;
     show_frame.Meta().gui_changed = true;
+
+    prepareApriltagCacheForVio(
+        vio_config, dataset_type == "x3_jpeg" && x3_jpeg_cache_remap,
+        x3_jpeg_cache_source_intrinsics, calib);
 
     opt_flow_ptr =
         basalt::OpticalFlowFactory::getOpticalFlow(vio_config, calib);

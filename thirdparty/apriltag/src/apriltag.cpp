@@ -13,7 +13,7 @@ struct ApriltagDetectorData {
         maxSubpixDisplacement(0),
         minTagsForValidObs(4),
         minBorderDistance(4.0),
-        blackTagBorder(2),
+        blackTagBorder(1),
         _tagCodes(AprilTags::tagCodes36h11),
         _numTags(numTags) {
     _tagDetector =
@@ -250,5 +250,47 @@ void ApriltagDetector::detectTags(
     }
   }
 }
+
+void ApriltagDetector::detectTagQuads(
+    basalt::ManagedImage<uint16_t>& img_raw,
+    std::vector<ApriltagDetection>& detections_out) {
+  detections_out.clear();
+
+  cv::Mat image(img_raw.h, img_raw.w, CV_8U);
+
+  uint8_t* dst = image.ptr();
+  const uint16_t* src = img_raw.ptr;
+
+  for (size_t i = 0; i < img_raw.size(); i++) {
+    dst[i] = (src[i] >> 8);
+  }
+
+  std::vector<AprilTags::TagDetection> detections =
+      data->_tagDetector->extractTags(image);
+
+  for (const auto& det : detections) {
+    if (det.good != 1) continue;
+
+    bool border_ok = true;
+    for (int j = 0; j < 4; j++) {
+      border_ok &= det.p[j].first >= data->minBorderDistance;
+      border_ok &= det.p[j].first <=
+                   static_cast<float>(image.cols) - data->minBorderDistance;
+      border_ok &= det.p[j].second >= data->minBorderDistance;
+      border_ok &= det.p[j].second <=
+                   static_cast<float>(image.rows) - data->minBorderDistance;
+    }
+    if (!border_ok) continue;
+
+    ApriltagDetection out;
+    out.id = det.id;
+    out.observed_perimeter = det.observedPerimeter;
+    for (int j = 0; j < 4; j++) {
+      out.corners[j] = Eigen::Vector2d(det.p[j].first, det.p[j].second);
+    }
+    detections_out.emplace_back(out);
+  }
+}
+
 
 }  // namespace basalt

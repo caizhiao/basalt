@@ -34,6 +34,7 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 */
 #pragma once
 
+#include <array>
 #include <deque>
 #include <limits>
 #include <string>
@@ -50,6 +51,8 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 #include <basalt/imu/preintegration.h>
 
 namespace basalt {
+
+class ApriltagDetectionCache;
 
 template <class Scalar_>
 class SqrtKeypointVioEstimator : public VioEstimatorBase,
@@ -344,6 +347,39 @@ class SqrtKeypointVioEstimator : public VioEstimatorBase,
     double score = std::numeric_limits<double>::infinity();
   };
 
+  struct InitApriltagObservation {
+    int64_t t_ns = 0;
+    size_t cam_id = 0;
+    int tag_id = -1;
+    std::array<Vec2, 4> corners_px;
+    SE3 T_c_tag = SE3();
+    double reprojection_rmse_px = 0.0;
+  };
+
+  struct InitApriltagResult {
+    bool accepted = false;
+    std::string reject_reason;
+    double scale = 0.0;
+    double scale_residual = 0.0;
+    double pose_residual = 0.0;
+    size_t observation_count = 0;
+    size_t frame_count = 0;
+    int primary_tag_id = -1;
+    std::vector<int> tag_ids;
+    Eigen::aligned_map<int, SE3> T_w_tag_by_id;
+  };
+
+  struct InitApriltagDetectionStats {
+    size_t cache_hits = 0;
+    size_t detections = 0;
+    size_t unproject_failed = 0;
+    size_t pnp_failed = 0;
+    size_t projection_failed = 0;
+    size_t rmse_rejected = 0;
+    size_t accepted = 0;
+    int64_t last_log_t_ns = 0;
+  };
+
   struct InitMetricResult {
     bool accepted = false;
     std::string reject_reason;
@@ -362,6 +398,7 @@ class SqrtKeypointVioEstimator : public VioEstimatorBase,
     double nonlinear_step_norm = 0.0;
     size_t nonlinear_iterations = 0;
     size_t interval_count = 0;
+    InitApriltagResult apriltag;
     std::unordered_map<KeypointId, PendingInitLandmark> pending_landmarks;
     Eigen::aligned_map<int64_t, SE3> T_w_i_by_t_ns;
     Eigen::aligned_map<int64_t, Vec3> vel_w_i_by_t_ns;
@@ -374,6 +411,7 @@ class SqrtKeypointVioEstimator : public VioEstimatorBase,
       const std::vector<typename ImuData<Scalar>::Ptr>& samples);
   void appendInitFrame(const OpticalFlowResult::Ptr& frame);
   void trimInitBuffers(int64_t newest_t_ns);
+  void detectInitApriltags(const OpticalFlowResult::Ptr& frame);
   InitQualityStats computeInitQualityStats() const;
   bool computeInitImuMean(double window_s, int64_t t_ns, Vec3& accel_mean,
                           Vec3& gyro_mean, size_t& sample_count) const;
@@ -394,14 +432,17 @@ class SqrtKeypointVioEstimator : public VioEstimatorBase,
   InitMetricResult computeMetricInit(const VisualRigInitResult& visual_result,
                                      const Vec3& fallback_bg,
                                      const Vec3& fallback_ba) const;
+  InitApriltagResult computeApriltagInit(
+      const VisualRigInitResult& visual_result) const;
+  bool refineMetricInitWithApriltags(InitMetricResult& metric_result) const;
   bool refineOrbStyleInertialInit(
       const VisualRigInitResult& visual_result,
       const std::vector<int64_t>& t_ns,
       const Eigen::aligned_vector<IntegratedImuMeasurement<Scalar>>& intervals,
       double& scale, Vec3& gravity_visual_w,
       Eigen::aligned_map<int64_t, Vec3>& vel_w_i_by_t_ns, Vec3& bg, Vec3& ba,
-      double& residual, double& condition, double& step_norm,
-      size_t& iteration_count) const;
+      const InitApriltagResult* apriltag_result, double& residual,
+      double& condition, double& step_norm, size_t& iteration_count) const;
   void writeOrbStyleInertialDebugCsv(const InitMetricResult& result,
                                      int cam_id) const;
   void runOrbStyleInitialFullBa();
@@ -463,6 +504,9 @@ class SqrtKeypointVioEstimator : public VioEstimatorBase,
   std::deque<OpticalFlowResult::Ptr> init_frame_buffer;
   std::deque<OpticalFlowResult::Ptr> init_keyframe_buffer;
   std::deque<typename ImuData<Scalar>::Ptr> init_imu_buffer;
+  std::deque<InitApriltagObservation> init_apriltag_observations;
+  InitApriltagDetectionStats init_apriltag_detection_stats;
+  std::shared_ptr<ApriltagDetectionCache> init_apriltag_cache;
   std::vector<char> init_active_cams;
   std::vector<char> backend_active_cams;
   int init_reference_cam = -1;

@@ -126,6 +126,16 @@ struct VioConfig {
   int vio_init_orb_visual_ba_iterations;
   int vio_init_orb_inertial_iterations;
   int vio_init_orb_full_ba_iterations;
+  bool vio_init_apriltag_enabled;
+  std::string vio_init_apriltag_family;
+  double vio_init_apriltag_size_m;
+  int vio_init_apriltag_min_frames;
+  int vio_init_apriltag_min_obs_per_tag;
+  double vio_init_apriltag_max_reproj_error_px;
+  double vio_init_apriltag_pose_weight;
+  double vio_init_apriltag_scale_weight;
+  std::string vio_init_apriltag_cache_path;
+  std::vector<int> vio_init_apriltag_allowed_cams;
   int vio_no_overlap_reference_cam;
   int vio_no_overlap_secondary_start_frame;
   bool vio_no_overlap_lock_selected_cam_after_init;
