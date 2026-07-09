@@ -18,6 +18,7 @@ https://gitlab.com/VladyslavUsenko/basalt.git
 namespace basalt {
 
 struct X3VideoCapture;
+struct X3McapCameraDecoder;
 
 class X3VioDataset : public VioDataset {
  public:
@@ -167,6 +168,91 @@ class X3JpegIO : public DatasetIoInterface {
 
  private:
   std::shared_ptr<X3JpegVioDataset> data;
+};
+
+
+class X3McapVioDataset : public VioDataset {
+ public:
+  struct Options {
+    std::string sensor_group;
+    std::vector<std::string> camera_order;
+    double resize_ratio = 0.375;
+    std::string cache_dir;
+    Eigen::aligned_vector<Eigen::Vector2i> expected_resolutions;
+    size_t start_frame_index = 0;
+  };
+
+  explicit X3McapVioDataset(const Options& options);
+  ~X3McapVioDataset() override;
+
+  size_t get_num_cams() const override { return camera_topics.size(); }
+
+  std::vector<int64_t>& get_image_timestamps() override {
+    return image_timestamps;
+  }
+
+  const Eigen::aligned_vector<AccelData>& get_accel_data() const override {
+    return accel_data;
+  }
+
+  const Eigen::aligned_vector<GyroData>& get_gyro_data() const override {
+    return gyro_data;
+  }
+
+  const std::vector<int64_t>& get_gt_timestamps() const override {
+    return gt_timestamps;
+  }
+
+  const Eigen::aligned_vector<Sophus::SE3d>& get_gt_pose_data()
+      const override {
+    return gt_pose_data;
+  }
+
+  int64_t get_mocap_to_imu_offset_ns() const override { return 0; }
+
+  std::vector<ImageData> get_image_data(int64_t t_ns) override;
+
+ private:
+  friend class X3McapIO;
+
+  Options options;
+  fs::path mcap_path;
+  fs::path cache_dir;
+  bool owns_cache_dir = false;
+  std::vector<std::string> camera_topics;
+  std::vector<fs::path> stream_paths;
+  std::vector<std::vector<int64_t>> camera_timestamps;
+  std::vector<std::vector<size_t>> common_raw_frame_indices;
+  std::vector<int64_t> image_timestamps;
+  std::unordered_map<int64_t, size_t> timestamp_to_frame;
+
+  Eigen::aligned_vector<AccelData> accel_data;
+  Eigen::aligned_vector<GyroData> gyro_data;
+
+  std::vector<int64_t> gt_timestamps;
+  Eigen::aligned_vector<Sophus::SE3d> gt_pose_data;
+
+  mutable std::mutex decode_mutex;
+  mutable std::vector<std::unique_ptr<X3McapCameraDecoder>> decoders;
+  mutable size_t next_common_decode_index = 0;
+  mutable std::vector<size_t> next_raw_decode_indices;
+  mutable std::vector<size_t> cached_common_indices;
+  mutable std::vector<ManagedImage<uint16_t>::Ptr> cached_images;
+};
+
+class X3McapIO : public DatasetIoInterface {
+ public:
+  using Options = X3McapVioDataset::Options;
+
+  static void setOptions(const Options& options);
+  static Options getOptions();
+
+  void read(const std::string& path) override;
+  void reset() override { data.reset(); }
+  VioDatasetPtr get_data() override { return data; }
+
+ private:
+  std::shared_ptr<X3McapVioDataset> data;
 };
 
 class X3IO : public DatasetIoInterface {

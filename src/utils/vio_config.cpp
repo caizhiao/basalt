@@ -125,6 +125,11 @@ VioConfig::VioConfig() {
   vio_init_apriltag_scale_weight = 100.0;
   vio_init_apriltag_cache_path = "";
   vio_init_apriltag_allowed_cams.clear();
+  vio_apriltag_localmap_enabled = true;
+  vio_apriltag_localmap_obs_std_dev = 0.15;
+  vio_apriltag_localmap_huber_thresh = 5.0;
+  vio_apriltag_localmap_max_reproj_error_px = 15.0;
+  vio_apriltag_localmap_max_pnp_rmse_px = 0.3;
   vio_no_overlap_reference_cam = -1;
   vio_no_overlap_secondary_start_frame = 0;
   vio_no_overlap_lock_selected_cam_after_init = false;
@@ -316,6 +321,16 @@ void VioConfig::load(const std::string& filename) {
                 vio_init_apriltag_scale_weight);
     read_string("config.vio_init_apriltag_cache_path",
                 vio_init_apriltag_cache_path);
+    read_bool("config.vio_apriltag_localmap_enabled",
+              vio_apriltag_localmap_enabled);
+    read_double("config.vio_apriltag_localmap_obs_std_dev",
+                vio_apriltag_localmap_obs_std_dev);
+    read_double("config.vio_apriltag_localmap_huber_thresh",
+                vio_apriltag_localmap_huber_thresh);
+    read_double("config.vio_apriltag_localmap_max_reproj_error_px",
+                vio_apriltag_localmap_max_reproj_error_px);
+    read_double("config.vio_apriltag_localmap_max_pnp_rmse_px",
+                vio_apriltag_localmap_max_pnp_rmse_px);
     read_int("config.vio_no_overlap_reference_cam",
              vio_no_overlap_reference_cam);
     read_int("config.vio_no_overlap_secondary_start_frame",
@@ -432,6 +447,27 @@ void VioConfig::load(const std::string& filename) {
               << vio_init_apriltag_family << std::endl;
     std::abort();
   }
+
+  if (vio_apriltag_localmap_enabled &&
+      vio_apriltag_localmap_obs_std_dev <= 0.0) {
+    std::cerr << "config.vio_apriltag_localmap_obs_std_dev must be > 0"
+              << std::endl;
+    std::abort();
+  }
+
+  if (vio_apriltag_localmap_enabled &&
+      vio_apriltag_localmap_max_reproj_error_px < 0.0) {
+    std::cerr << "config.vio_apriltag_localmap_max_reproj_error_px must be >= 0"
+              << std::endl;
+    std::abort();
+  }
+
+  if (vio_apriltag_localmap_enabled &&
+      vio_apriltag_localmap_max_pnp_rmse_px < 0.0) {
+    std::cerr << "config.vio_apriltag_localmap_max_pnp_rmse_px must be >= 0"
+              << std::endl;
+    std::abort();
+  }
 }
 }  // namespace basalt
 
@@ -541,6 +577,11 @@ void serialize(Archive& ar, basalt::VioConfig& config) {
   ar(CEREAL_NVP(config.vio_init_apriltag_pose_weight));
   ar(CEREAL_NVP(config.vio_init_apriltag_scale_weight));
   ar(CEREAL_NVP(config.vio_init_apriltag_cache_path));
+  ar(CEREAL_NVP(config.vio_apriltag_localmap_enabled));
+  ar(CEREAL_NVP(config.vio_apriltag_localmap_obs_std_dev));
+  ar(CEREAL_NVP(config.vio_apriltag_localmap_huber_thresh));
+  ar(CEREAL_NVP(config.vio_apriltag_localmap_max_reproj_error_px));
+  ar(CEREAL_NVP(config.vio_apriltag_localmap_max_pnp_rmse_px));
   ar(CEREAL_NVP(config.vio_no_overlap_reference_cam));
   ar(CEREAL_NVP(config.vio_no_overlap_secondary_start_frame));
   ar(CEREAL_NVP(config.vio_no_overlap_lock_selected_cam_after_init));

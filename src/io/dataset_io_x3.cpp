@@ -7,6 +7,11 @@ https://gitlab.com/VladyslavUsenko/basalt.git
 
 #include <basalt/io/dataset_io_x3.h>
 
+#define MCAP_IMPLEMENTATION
+#define MCAP_COMPRESSION_NO_LZ4
+#define MCAP_COMPRESSION_NO_ZSTD
+#include <mcap/reader.hpp>
+
 #include <metaData.h>
 
 #include <algorithm>
@@ -17,9 +22,13 @@ https://gitlab.com/VladyslavUsenko/basalt.git
 #include <iostream>
 #include <sstream>
 #include <array>
+#include <chrono>
 #include <limits>
+#include <map>
 #include <numeric>
+#include <set>
 #include <stdexcept>
+#include <cstdlib>
 
 #include <opencv2/imgcodecs.hpp>
 #include <opencv2/imgproc.hpp>
@@ -869,6 +878,596 @@ void X3JpegIO::read(const std::string& path_str) {
                   << std::endl;
       }
     }
+  }
+}
+
+
+namespace {
+
+X3McapIO::Options g_x3_mcap_options;
+
+struct X3McapHeaderStamp {
+  int32_t sec = 0;
+  uint32_t nanosec = 0;
+  std::string frame_id;
+};
+
+struct X3McapImuMsg {
+  X3McapHeaderStamp header;
+  Eigen::Vector3d angular_velocity = Eigen::Vector3d::Zero();
+  Eigen::Vector3d linear_acceleration = Eigen::Vector3d::Zero();
+};
+
+struct X3McapCompressedImageMsg {
+  X3McapHeaderStamp header;
+  std::string format;
+  std::vector<uint8_t> data;
+};
+
+class X3McapCdrReader {
+ public:
+  X3McapCdrReader(const uint8_t* data, size_t size) : data_(data), size_(size) {
+    if (size_ < 4) throw std::runtime_error("CDR payload is shorter than encapsulation header");
+    if (!(data_[0] == 0 && (data_[1] == 1 || data_[1] == 3))) {
+      std::ostringstream os;
+      os << "unsupported CDR encapsulation 0x" << std::hex
+         << static_cast<int>(data_[0]) << " 0x" << static_cast<int>(data_[1])
+         << "; only little-endian ROS2 CDR is supported";
+      throw std::runtime_error(os.str());
+    }
+    offset_ = 4;
+    base_ = 4;
+  }
+
+  int32_t readInt32() { return static_cast<int32_t>(readUint32()); }
+
+  uint32_t readUint32() {
+    align(4);
+    require(4);
+    const uint32_t v = uint32_t(data_[offset_]) |
+                       (uint32_t(data_[offset_ + 1]) << 8) |
+                       (uint32_t(data_[offset_ + 2]) << 16) |
+                       (uint32_t(data_[offset_ + 3]) << 24);
+    offset_ += 4;
+    return v;
+  }
+
+  double readFloat64() {
+    align(8);
+    require(8);
+    uint64_t bits = 0;
+    for (int i = 0; i < 8; ++i) {
+      bits |= uint64_t(data_[offset_ + static_cast<size_t>(i)]) << (8 * i);
+    }
+    offset_ += 8;
+    double v = 0.0;
+    std::memcpy(&v, &bits, sizeof(v));
+    return v;
+  }
+
+  std::string readString() {
+    const uint32_t n = readUint32();
+    require(n);
+    std::string s(reinterpret_cast<const char*>(data_ + offset_),
+                  reinterpret_cast<const char*>(data_ + offset_ + n));
+    offset_ += n;
+    if (!s.empty() && s.back() == '\0') s.pop_back();
+    return s;
+  }
+
+  std::vector<uint8_t> readUint8Array() {
+    const uint32_t n = readUint32();
+    require(n);
+    std::vector<uint8_t> result(data_ + offset_, data_ + offset_ + n);
+    offset_ += n;
+    return result;
+  }
+
+ private:
+  void align(size_t alignment) {
+    const size_t relative = offset_ - base_;
+    const size_t padding = (alignment - (relative % alignment)) % alignment;
+    offset_ += padding;
+    if (offset_ > size_) throw std::runtime_error("CDR alignment moved past end of payload");
+  }
+
+  void require(size_t bytes) const {
+    if (bytes > size_ || offset_ > size_ - bytes) {
+      throw std::runtime_error("CDR payload ended unexpectedly");
+    }
+  }
+
+  const uint8_t* data_ = nullptr;
+  size_t size_ = 0;
+  size_t offset_ = 0;
+  size_t base_ = 0;
+};
+
+std::string lowerAscii(std::string s) {
+  std::transform(s.begin(), s.end(), s.begin(), [](unsigned char c) {
+    return static_cast<char>(std::tolower(c));
+  });
+  return s;
+}
+
+std::string x3McapTopicFor(const std::string& sensor_group,
+                           const std::string& camera_name) {
+  return "/" + sensor_group + "_glove/camera_" + camera_name + "/h264";
+}
+
+std::string x3McapImuTopicFor(const std::string& sensor_group) {
+  return "/" + sensor_group + "_glove/imu_data";
+}
+
+uint64_t timestampFromHeaderOrLogTime(const X3McapHeaderStamp& header,
+                                      uint64_t log_time_ns) {
+  if (header.sec > 0 && header.nanosec < 1000000000u) {
+    return uint64_t(header.sec) * 1000000000ull + uint64_t(header.nanosec);
+  }
+  return log_time_ns;
+}
+
+X3McapHeaderStamp readX3McapHeader(X3McapCdrReader& reader) {
+  X3McapHeaderStamp header;
+  header.sec = reader.readInt32();
+  header.nanosec = reader.readUint32();
+  header.frame_id = reader.readString();
+  return header;
+}
+
+X3McapImuMsg parseX3McapImuMessage(const mcap::Message& message) {
+  X3McapCdrReader reader(reinterpret_cast<const uint8_t*>(message.data),
+                         static_cast<size_t>(message.dataSize));
+  X3McapImuMsg msg;
+  msg.header = readX3McapHeader(reader);
+
+  for (int i = 0; i < 4; ++i) (void)reader.readFloat64();
+  for (int i = 0; i < 9; ++i) (void)reader.readFloat64();
+  for (int i = 0; i < 3; ++i) msg.angular_velocity[i] = reader.readFloat64();
+  for (int i = 0; i < 9; ++i) (void)reader.readFloat64();
+  for (int i = 0; i < 3; ++i) msg.linear_acceleration[i] = reader.readFloat64();
+  for (int i = 0; i < 9; ++i) (void)reader.readFloat64();
+
+  return msg;
+}
+
+X3McapCompressedImageMsg parseX3McapCompressedImageMessage(
+    const mcap::Message& message) {
+  X3McapCdrReader reader(reinterpret_cast<const uint8_t*>(message.data),
+                         static_cast<size_t>(message.dataSize));
+  X3McapCompressedImageMsg msg;
+  msg.header = readX3McapHeader(reader);
+  msg.format = reader.readString();
+  msg.data = reader.readUint8Array();
+  return msg;
+}
+
+bool isX3McapSchema(const mcap::MessageView& view,
+                    const std::string& schema_name) {
+  return view.schema && view.schema->encoding == "ros2msg" &&
+         view.channel->messageEncoding == "cdr" && view.schema->name == schema_name;
+}
+
+fs::path resolveSingleMcapPath(const fs::path& input_path) {
+  if (fs::is_regular_file(input_path)) {
+    if (lowerAscii(input_path.extension().string()) != ".mcap") {
+      throw std::runtime_error("x3_mcap dataset path is a file but not .mcap: " +
+                               input_path.string());
+    }
+    return input_path;
+  }
+
+  if (!fs::is_directory(input_path)) {
+    throw std::runtime_error("x3_mcap dataset path does not exist: " + input_path.string());
+  }
+
+  std::vector<fs::path> mcap_files;
+  for (const auto& entry : fs::recursive_directory_iterator(input_path)) {
+    if (!fs::is_regular_file(entry.status())) continue;
+    if (lowerAscii(entry.path().extension().string()) == ".mcap") {
+      mcap_files.emplace_back(entry.path());
+    }
+  }
+  std::sort(mcap_files.begin(), mcap_files.end());
+
+  if (mcap_files.empty()) {
+    throw std::runtime_error("no .mcap file found under " + input_path.string());
+  }
+  if (mcap_files.size() > 1) {
+    throw std::runtime_error("multiple .mcap files found under " + input_path.string() +
+                             "; multi-file x3_mcap bags are not supported yet");
+  }
+  return mcap_files.front();
+}
+
+fs::path createX3McapCacheDir(const std::string& requested_cache_dir,
+                              bool* owns_cache_dir) {
+  if (!requested_cache_dir.empty()) {
+    *owns_cache_dir = false;
+    fs::create_directories(requested_cache_dir);
+    return fs::path(requested_cache_dir);
+  }
+
+  const fs::path base = fs::temp_directory_path();
+  const auto now = std::chrono::high_resolution_clock::now().time_since_epoch().count();
+  for (int i = 0; i < 1000; ++i) {
+    fs::path candidate = base / ("basalt_x3_mcap_" + std::to_string(now) +
+                                 "_" + std::to_string(i));
+    if (fs::create_directory(candidate)) {
+      *owns_cache_dir = true;
+      return candidate;
+    }
+  }
+  throw std::runtime_error("unable to create temporary x3_mcap cache directory");
+}
+
+void validateX3McapOptions(const X3McapIO::Options& options) {
+  if (options.sensor_group != "left" && options.sensor_group != "right") {
+    throw std::runtime_error(
+        "--x3-mcap-sensor-group must be explicitly set to left or right");
+  }
+  if (options.camera_order.size() != 2) {
+    throw std::runtime_error("--x3-mcap-camera-order must select two cameras");
+  }
+  std::set<std::string> selected;
+  for (const std::string& name : options.camera_order) {
+    if (name != "front" && name != "back") {
+      throw std::runtime_error("--x3-mcap-camera-order entries must be front or back");
+    }
+    selected.insert(name);
+  }
+  if (selected.size() != 2) {
+    throw std::runtime_error("--x3-mcap-camera-order must contain front and back exactly once");
+  }
+  if (!(options.resize_ratio > 0.0 && options.resize_ratio <= 1.0)) {
+    throw std::runtime_error("--x3-mcap-resize-ratio must be in (0, 1]");
+  }
+  if (options.expected_resolutions.size() != 2) {
+    throw std::runtime_error("x3_mcap requires exactly two external calibration resolutions");
+  }
+  for (size_t i = 0; i < options.expected_resolutions.size(); ++i) {
+    if (options.expected_resolutions[i].x() <= 0 ||
+        options.expected_resolutions[i].y() <= 0) {
+      throw std::runtime_error("x3_mcap external calibration resolution must be positive");
+    }
+  }
+}
+
+ManagedImage<uint16_t>::Ptr makeGrayX3McapImage(const Eigen::Vector2i& resolution) {
+  ManagedImage<uint16_t>::Ptr img(
+      new ManagedImage<uint16_t>(resolution.x(), resolution.y()));
+  std::fill(img->ptr, img->ptr + img->size(), uint16_t(32768));
+  return img;
+}
+
+ManagedImage<uint16_t>::Ptr convertX3McapFrameToBasalt(
+    const cv::Mat& input, double resize_ratio, const Eigen::Vector2i& expected_resolution,
+    const std::string& context) {
+  cv::Mat gray;
+  if (input.channels() == 3) {
+    cv::cvtColor(input, gray, cv::COLOR_BGR2GRAY);
+  } else if (input.channels() == 4) {
+    cv::cvtColor(input, gray, cv::COLOR_BGRA2GRAY);
+  } else {
+    gray = input;
+  }
+
+  cv::Mat resized;
+  if (std::abs(resize_ratio - 1.0) > 1e-12) {
+    cv::resize(gray, resized, cv::Size(), resize_ratio, resize_ratio,
+               cv::INTER_AREA);
+  } else {
+    resized = gray;
+  }
+
+  if (resized.cols != expected_resolution.x() ||
+      resized.rows != expected_resolution.y()) {
+    std::ostringstream os;
+    os << context << ": resized image is " << resized.cols << "x" << resized.rows
+       << " but external calibration expects " << expected_resolution.x() << "x"
+       << expected_resolution.y() << ". Adjust --x3-mcap-resize-ratio or --cam-calib.";
+    throw std::runtime_error(os.str());
+  }
+
+  ManagedImage<uint16_t>::Ptr output(
+      new ManagedImage<uint16_t>(resized.cols, resized.rows));
+  if (resized.type() == CV_8UC1) {
+    const uint8_t* data_in = resized.ptr<uint8_t>();
+    for (int i = 0; i < resized.cols * resized.rows; ++i) {
+      output->ptr[i] = static_cast<uint16_t>(data_in[i]) << 8;
+    }
+  } else if (resized.type() == CV_16UC1) {
+    std::memcpy(output->ptr, resized.ptr<uint16_t>(),
+                resized.cols * resized.rows * sizeof(uint16_t));
+  } else {
+    throw std::runtime_error(context + ": unsupported decoded image type " +
+                             std::to_string(resized.type()));
+  }
+  return output;
+}
+
+}  // namespace
+
+struct X3McapCameraDecoder {
+  cv::VideoCapture capture;
+};
+
+X3McapVioDataset::X3McapVioDataset(const Options& options) : options(options) {}
+
+X3McapVioDataset::~X3McapVioDataset() {
+  decoders.clear();
+  if (owns_cache_dir && !cache_dir.empty()) {
+    std::error_code ec;
+    fs::remove_all(cache_dir, ec);
+    if (ec) {
+      std::cerr << "X3McapIO: warning: failed to remove temporary cache "
+                << cache_dir << ": " << ec.message() << std::endl;
+    }
+  }
+}
+
+std::vector<ImageData> X3McapVioDataset::get_image_data(int64_t t_ns) {
+  std::vector<ImageData> res(camera_topics.size());
+  const auto frame_it = timestamp_to_frame.find(t_ns);
+  if (frame_it == timestamp_to_frame.end()) {
+    for (size_t cam_id = 0; cam_id < res.size(); ++cam_id) {
+      res[cam_id].img = makeGrayX3McapImage(options.expected_resolutions[cam_id]);
+    }
+    return res;
+  }
+
+  const size_t common_index = frame_it->second;
+  std::lock_guard<std::mutex> lock(decode_mutex);
+
+  auto fill_gray = [&]() {
+    for (size_t cam_id = 0; cam_id < res.size(); ++cam_id) {
+      res[cam_id].img = makeGrayX3McapImage(options.expected_resolutions[cam_id]);
+    }
+  };
+
+  if (common_index < next_common_decode_index) {
+    bool all_cached = true;
+    for (size_t cam_id = 0; cam_id < camera_topics.size(); ++cam_id) {
+      if (!cached_images[cam_id] || cached_common_indices[cam_id] != common_index) {
+        all_cached = false;
+        break;
+      }
+    }
+    if (all_cached) {
+      for (size_t cam_id = 0; cam_id < camera_topics.size(); ++cam_id) {
+        res[cam_id].img = cached_images[cam_id];
+      }
+    } else {
+      fill_gray();
+    }
+    return res;
+  }
+
+  if (common_index > next_common_decode_index) {
+    fill_gray();
+    return res;
+  }
+
+  if (decoders.empty()) decoders.resize(camera_topics.size());
+  for (size_t cam_id = 0; cam_id < camera_topics.size(); ++cam_id) {
+    if (!decoders[cam_id]) decoders[cam_id].reset(new X3McapCameraDecoder);
+    if (!decoders[cam_id]->capture.isOpened()) {
+      decoders[cam_id]->capture.open(stream_paths[cam_id].string(), cv::CAP_ANY);
+      if (!decoders[cam_id]->capture.isOpened()) {
+        std::cerr << "X3McapIO: OpenCV cannot decode " << stream_paths[cam_id]
+                  << ". Use an OpenCV build with FFmpeg/GStreamer H264 support."
+                  << std::endl;
+        std::abort();
+      }
+    }
+
+    const size_t target_raw_index = common_raw_frame_indices[cam_id][common_index];
+    cv::Mat frame;
+    while (next_raw_decode_indices[cam_id] <= target_raw_index) {
+      frame.release();
+      if (!decoders[cam_id]->capture.read(frame) || frame.empty()) {
+        std::cerr << "X3McapIO: failed to decode raw frame "
+                  << next_raw_decode_indices[cam_id] << " for "
+                  << camera_topics[cam_id] << " from " << stream_paths[cam_id]
+                  << std::endl;
+        std::abort();
+      }
+      if (next_raw_decode_indices[cam_id] == target_raw_index) {
+        try {
+          cached_images[cam_id] = convertX3McapFrameToBasalt(
+              frame, options.resize_ratio, options.expected_resolutions[cam_id],
+              "X3McapIO " + camera_topics[cam_id]);
+        } catch (const std::exception& e) {
+          std::cerr << e.what() << std::endl;
+          std::abort();
+        }
+        cached_common_indices[cam_id] = common_index;
+      }
+      ++next_raw_decode_indices[cam_id];
+    }
+
+    res[cam_id].img = cached_images[cam_id];
+  }
+
+  ++next_common_decode_index;
+  return res;
+}
+
+void X3McapIO::setOptions(const Options& options) { g_x3_mcap_options = options; }
+
+X3McapIO::Options X3McapIO::getOptions() { return g_x3_mcap_options; }
+
+void X3McapIO::read(const std::string& path_str) {
+  try {
+    validateX3McapOptions(g_x3_mcap_options);
+    const fs::path input_path(path_str);
+    const fs::path mcap_path = resolveSingleMcapPath(input_path);
+
+    bool owns_cache_dir = false;
+    const fs::path cache_dir = createX3McapCacheDir(g_x3_mcap_options.cache_dir,
+                                                    &owns_cache_dir);
+
+    data.reset(new X3McapVioDataset(g_x3_mcap_options));
+    data->mcap_path = mcap_path;
+    data->cache_dir = cache_dir;
+    data->owns_cache_dir = owns_cache_dir;
+    data->camera_topics.reserve(2);
+    for (const std::string& camera_name : g_x3_mcap_options.camera_order) {
+      data->camera_topics.emplace_back(
+          x3McapTopicFor(g_x3_mcap_options.sensor_group, camera_name));
+    }
+    data->stream_paths = {cache_dir / "cam0.h264", cache_dir / "cam1.h264"};
+    data->camera_timestamps.resize(2);
+    data->common_raw_frame_indices.resize(2);
+
+    std::vector<std::ofstream> streams(2);
+    for (size_t cam_id = 0; cam_id < streams.size(); ++cam_id) {
+      streams[cam_id].open(data->stream_paths[cam_id], std::ios::binary);
+      if (!streams[cam_id].is_open()) {
+        throw std::runtime_error("unable to write " + data->stream_paths[cam_id].string());
+      }
+    }
+
+    std::map<std::string, size_t> camera_topic_to_id;
+    for (size_t cam_id = 0; cam_id < data->camera_topics.size(); ++cam_id) {
+      camera_topic_to_id[data->camera_topics[cam_id]] = cam_id;
+    }
+    const std::string imu_topic = x3McapImuTopicFor(g_x3_mcap_options.sensor_group);
+
+    std::vector<size_t> raw_camera_message_counts(2, 0);
+    size_t ignored_messages = 0;
+    size_t total_messages = 0;
+
+    mcap::McapReader reader;
+    const auto open_status = reader.open(mcap_path.string());
+    if (!open_status.ok()) {
+      throw std::runtime_error("failed to open MCAP " + mcap_path.string() +
+                               ": " + open_status.message);
+    }
+
+    auto on_problem = [&](const mcap::Status& status) {
+      std::cerr << "X3McapIO: MCAP reader warning: " << status.message
+                << std::endl;
+    };
+
+    int64_t last_imu_t_ns = std::numeric_limits<int64_t>::min();
+    for (const auto& view : reader.readMessages(on_problem)) {
+      ++total_messages;
+      const std::string& topic = view.channel->topic;
+      try {
+        if (topic == imu_topic && isX3McapSchema(view, "sensor_msgs/msg/Imu")) {
+          const X3McapImuMsg msg = parseX3McapImuMessage(view.message);
+          const int64_t t_ns = static_cast<int64_t>(
+              timestampFromHeaderOrLogTime(msg.header, view.message.logTime));
+          if (t_ns <= last_imu_t_ns) continue;
+          last_imu_t_ns = t_ns;
+
+          data->gyro_data.emplace_back();
+          data->gyro_data.back().timestamp_ns = t_ns;
+          data->gyro_data.back().data = msg.angular_velocity;
+
+          data->accel_data.emplace_back();
+          data->accel_data.back().timestamp_ns = t_ns;
+          data->accel_data.back().data = msg.linear_acceleration;
+        } else if (camera_topic_to_id.count(topic) > 0 &&
+                   isX3McapSchema(view, "sensor_msgs/msg/CompressedImage")) {
+          const size_t cam_id = camera_topic_to_id.at(topic);
+          const X3McapCompressedImageMsg msg =
+              parseX3McapCompressedImageMessage(view.message);
+          if (msg.format != "h264") {
+            throw std::runtime_error("compressed image format is " + msg.format +
+                                     ", expected h264");
+          }
+          streams[cam_id].write(reinterpret_cast<const char*>(msg.data.data()),
+                                static_cast<std::streamsize>(msg.data.size()));
+          if (!streams[cam_id].good()) {
+            throw std::runtime_error("failed while writing " +
+                                     data->stream_paths[cam_id].string());
+          }
+          const int64_t t_ns = static_cast<int64_t>(
+              timestampFromHeaderOrLogTime(msg.header, view.message.logTime));
+          data->camera_timestamps[cam_id].emplace_back(t_ns);
+          ++raw_camera_message_counts[cam_id];
+        } else {
+          ++ignored_messages;
+        }
+      } catch (const std::exception& e) {
+        std::ostringstream os;
+        os << "failed to parse message on " << topic << " at log_time "
+           << view.message.logTime << ": " << e.what();
+        throw std::runtime_error(os.str());
+      }
+    }
+    reader.close();
+    for (auto& stream : streams) stream.close();
+
+    if (data->gyro_data.size() < 2 ||
+        data->gyro_data.size() != data->accel_data.size()) {
+      throw std::runtime_error("not enough valid IMU samples for " + imu_topic);
+    }
+    for (size_t cam_id = 0; cam_id < 2; ++cam_id) {
+      if (data->camera_timestamps[cam_id].empty()) {
+        throw std::runtime_error("no H264 images found for " + data->camera_topics[cam_id]);
+      }
+    }
+
+    std::map<int64_t, size_t> cam1_by_timestamp;
+    for (size_t i = 0; i < data->camera_timestamps[1].size(); ++i) {
+      cam1_by_timestamp.emplace(data->camera_timestamps[1][i], i);
+    }
+
+    int64_t last_common_t_ns = std::numeric_limits<int64_t>::min();
+    for (size_t i = 0; i < data->camera_timestamps[0].size(); ++i) {
+      const int64_t t_ns = data->camera_timestamps[0][i];
+      const auto other = cam1_by_timestamp.find(t_ns);
+      if (other == cam1_by_timestamp.end() || t_ns <= last_common_t_ns) continue;
+      last_common_t_ns = t_ns;
+      data->timestamp_to_frame[t_ns] = data->image_timestamps.size();
+      data->image_timestamps.emplace_back(t_ns);
+      data->common_raw_frame_indices[0].emplace_back(i);
+      data->common_raw_frame_indices[1].emplace_back(other->second);
+    }
+
+    if (data->image_timestamps.empty()) {
+      throw std::runtime_error("selected X3 MCAP cameras have no common timestamps");
+    }
+
+    const int64_t first_img = data->image_timestamps.front();
+    const int64_t last_img = data->image_timestamps.back();
+    const int64_t first_imu = data->gyro_data.front().timestamp_ns;
+    const int64_t last_imu = data->gyro_data.back().timestamp_ns;
+    if (first_imu > first_img || last_imu < last_img) {
+      std::ostringstream os;
+      os << "IMU timestamps do not cover image timestamps. image=[" << first_img
+         << ", " << last_img << "] imu=[" << first_imu << ", " << last_imu
+         << "]";
+      throw std::runtime_error(os.str());
+    }
+
+    data->next_common_decode_index = std::min(g_x3_mcap_options.start_frame_index,
+                                              data->image_timestamps.size());
+    data->next_raw_decode_indices.assign(2, 0);
+    data->cached_common_indices.assign(2, std::numeric_limits<size_t>::max());
+    data->cached_images.resize(2);
+    data->decoders.resize(2);
+
+    const double imu_dt_ns = medianDtNs(data->gyro_data);
+    const double imu_rate_hz = imu_dt_ns > 0.0 ? 1e9 / imu_dt_ns : 0.0;
+    std::cout << "X3McapIO: mcap=" << mcap_path << " cache=" << cache_dir
+              << " sensor_group=" << g_x3_mcap_options.sensor_group
+              << " camera_order=[" << g_x3_mcap_options.camera_order[0] << ", "
+              << g_x3_mcap_options.camera_order[1] << "] resize_ratio="
+              << g_x3_mcap_options.resize_ratio << " messages=" << total_messages
+              << " ignored=" << ignored_messages << " common_frames="
+              << data->image_timestamps.size() << " cam0_raw="
+              << raw_camera_message_counts[0] << " cam1_raw="
+              << raw_camera_message_counts[1] << " imu_samples="
+              << data->gyro_data.size() << " imu_rate_hz=" << imu_rate_hz
+              << " image_ns=[" << first_img << ", " << last_img << "] imu_ns=["
+              << first_imu << ", " << last_imu << "]" << std::endl;
+  } catch (const std::exception& e) {
+    std::cerr << "X3McapIO: " << e.what() << std::endl;
+    std::abort();
   }
 }
 

@@ -42,6 +42,17 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 namespace basalt {
 
+struct ApriltagCornerVisualization {
+  int tag_id = -1;
+  int corner_idx = -1;
+  Eigen::Vector2d detected_px = Eigen::Vector2d::Zero();
+  Eigen::Vector2d projected_px = Eigen::Vector2d::Zero();
+  double reproj_error_px = 0.0;
+  bool projected_valid = false;
+
+  EIGEN_MAKE_ALIGNED_OPERATOR_NEW
+};
+
 struct VioVisualizationData {
   typedef std::shared_ptr<VioVisualizationData> Ptr;
 
@@ -56,6 +67,8 @@ struct VioVisualizationData {
   OpticalFlowResult::Ptr opt_flow_res;
 
   std::vector<Eigen::aligned_vector<Eigen::Vector4d>> projections;
+  std::vector<Eigen::aligned_vector<ApriltagCornerVisualization>>
+      apriltag_corners;
 
   EIGEN_MAKE_ALIGNED_OPERATOR_NEW
 };

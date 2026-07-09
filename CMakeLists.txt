@@ -330,6 +330,10 @@ set_property(TARGET basalt::cli11 PROPERTY INTERFACE_LINK_LIBRARIES CLI11::CLI11
 add_library(basalt::magic_enum INTERFACE IMPORTED)
 set_property(TARGET basalt::magic_enum PROPERTY INTERFACE_LINK_LIBRARIES magic_enum::magic_enum)
 
+add_library(basalt::mcap INTERFACE IMPORTED)
+set_property(TARGET basalt::mcap PROPERTY INTERFACE_INCLUDE_DIRECTORIES
+  ${CMAKE_CURRENT_SOURCE_DIR}/thirdparty/mcap/include)
+
 enable_testing()
 
 # main library
@@ -453,7 +457,7 @@ endif()
 
 target_link_libraries(basalt
   PUBLIC ${STD_CXX_FS} Eigen3::Eigen basalt::opencv basalt::basalt-headers TBB::tbb
-  PRIVATE basalt::magic_enum opengv nlohmann_json::nlohmann_json fmt::fmt InstaMetadataSDK)
+  PRIVATE basalt::magic_enum basalt::mcap opengv nlohmann_json::nlohmann_json fmt::fmt InstaMetadataSDK)
 target_link_libraries(basalt PRIVATE apriltag)
 if(NOT BASALT_X3_ONLY)
   target_link_libraries(basalt PRIVATE rosbag)
@@ -467,7 +471,7 @@ target_compile_definitions(basalt PUBLIC ${BASALT_COMPILE_DEFINITIONS})
 #target_compile_definitions(basalt PUBLIC BASALT_DISABLE_ASSERTS)
 
 
-set(BASALT_INSTALL_TARGETS basalt basalt_vio basalt_x3_export)
+set(BASALT_INSTALL_TARGETS basalt basalt_vio basalt_x3_export basalt_mcap_x3_extract)
 
 if(BASALT_BUILD_TOOLS AND NOT BASALT_X3_ONLY)
   add_executable(basalt_calibrate src/calibrate.cpp src/calibration/cam_calib.cpp)
@@ -524,6 +528,12 @@ add_executable(basalt_x3_export src/x3_export.cpp)
 target_link_libraries(basalt_x3_export basalt basalt::cli11 InstaMetadataSDK)
 basalt_add_static_link_options(basalt_x3_export)
 basalt_add_macos_runtime_paths(basalt_x3_export)
+
+add_executable(basalt_mcap_x3_extract src/mcap_x3_extract.cpp)
+target_link_libraries(basalt_mcap_x3_extract
+  PRIVATE ${STD_CXX_FS} basalt::mcap basalt::opencv basalt::cli11)
+basalt_add_static_link_options(basalt_mcap_x3_extract)
+basalt_add_macos_runtime_paths(basalt_mcap_x3_extract)
 
 add_executable(basalt_apriltag_cache src/apriltag_cache.cpp)
 target_link_libraries(basalt_apriltag_cache basalt apriltag basalt::cli11)

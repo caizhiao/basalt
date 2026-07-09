@@ -386,6 +386,8 @@ RUN set -euxo pipefail \
     && apt-get clean \
     && rm -rf /var/lib/apt/lists/*
 
+RUN pip install scipy py-ubjson matplotlib --no-cache-dir
+
 USER ${USERNAME}
 
 ENV HOME=/home/${USERNAME}

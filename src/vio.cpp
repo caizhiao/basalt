@@ -36,6 +36,7 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 #include <algorithm>
 #include <array>
 #include <chrono>
+#include <cctype>
 #include <cmath>
 #include <condition_variable>
 #include <ctime>
@@ -44,6 +45,7 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 #include <iomanip>
 #include <iostream>
 #include <memory>
+#include <map>
 #include <sstream>
 #include <stdexcept>
 #include <thread>
@@ -99,10 +101,17 @@ bool prev_step();
 void draw_plots();
 void drain_vio_plot_queue();
 basalt::VioVisualizationData::Ptr get_vis_data_snapshot(int64_t t_ns);
+void update_latest_gui_images(const basalt::VioVisualizationData::Ptr& data);
+std::vector<basalt::ImageData> get_latest_gui_images(int64_t t_ns);
+basalt::ManagedImage<uint16_t>::Ptr make_gui_gray_image(size_t cam_id);
+void set_gui_image(const std::shared_ptr<pangolin::ImageView>& image_view,
+                   const basalt::ImageData& img_data);
 basalt::VioVisualizationData::Ptr make_lightweight_vis_data(
     const basalt::VioVisualizationData::Ptr& data);
 void store_vis_data_snapshot(const basalt::VioVisualizationData::Ptr& data);
 void select_single_camera_calibration(size_t cam_id);
+std::vector<std::string> parseX3McapCameraOrder(const std::string& value);
+void validate_two_camera_calibration_for_x3_mcap();
 std::vector<basalt::X3DoubleSphere> getCalibrationDsCameras();
 std::vector<int> detectX3JpegPhysicalCams(const std::string& dataset_path);
 std::vector<basalt::X3DoubleSphere> getConfigDsCamerasForPhysicalCams(
@@ -395,6 +404,7 @@ pangolin::Var<int> show_frame("ui.show_frame", 0, 0, 1500);
 
 pangolin::Var<bool> show_flow("ui.show_flow", false, true);
 pangolin::Var<bool> show_obs("ui.show_obs", true, true);
+pangolin::Var<bool> show_apriltag_overlay("ui.show_apriltag_overlay", true, true);
 pangolin::Var<bool> show_ids("ui.show_ids", false, true);
 
 pangolin::Var<bool> show_est_pos("ui.show_est_pos", true, true);
@@ -430,6 +440,9 @@ tbb::concurrent_unordered_map<int64_t, basalt::VioVisualizationData::Ptr>
 std::deque<int64_t> vis_history_order;
 std::mutex vis_map_mutex;
 size_t gui_vis_history = 300;
+std::mutex latest_gui_images_mutex;
+int64_t latest_gui_images_t_ns = 0;
+std::vector<basalt::ImageData> latest_gui_images;
 
 tbb::concurrent_bounded_queue<basalt::VioVisualizationData::Ptr> out_vis_queue;
 tbb::concurrent_bounded_queue<basalt::PoseVelBiasState<double>::Ptr>
@@ -605,6 +618,10 @@ int main(int argc, char** argv) {
   size_t gui_vis_history_arg = gui_vis_history;
   int x3_cam_index = 0;
   double x3_resize_ratio = 0.25;
+  std::string x3_mcap_sensor_group;
+  std::string x3_mcap_camera_order = "front,back";
+  double x3_mcap_resize_ratio = 0.375;
+  std::string x3_mcap_cache_dir;
   std::string x3_time_reference = "exposure_center";
   int64_t x3_cam_time_offset_ns = 0;
   bool x3_remap = false;
@@ -633,7 +650,7 @@ int main(int argc, char** argv) {
   app.add_option("--dataset-path", dataset_path, "Path to dataset.")
       ->required();
 
-  app.add_option("--dataset-type", dataset_type, "Dataset type <euroc, bag>.")
+  app.add_option("--dataset-type", dataset_type, "Dataset type <euroc, bag, x3, x3_jpeg, x3_mcap>.")
       ->required();
 
   app.add_option("--marg-data", marg_data_path,
@@ -665,6 +682,14 @@ int main(int argc, char** argv) {
                  "X3 physical lens index to read for dataset-type x3 or x3_jpeg (0 or 1; -1 means all cameras for x3_jpeg).");
   app.add_option("--x3-resize-ratio", x3_resize_ratio,
                  "Image resize ratio for dataset-type x3; default 0.25 gives 720x720 for 2880x2880 input.");
+  app.add_option("--x3-mcap-sensor-group", x3_mcap_sensor_group,
+                 "Required for dataset-type x3_mcap: left or right sensor group.");
+  app.add_option("--x3-mcap-camera-order", x3_mcap_camera_order,
+                 "Camera topic order for dataset-type x3_mcap external calibration cam0/cam1; default front,back.");
+  app.add_option("--x3-mcap-resize-ratio", x3_mcap_resize_ratio,
+                 "Image resize ratio for dataset-type x3_mcap; default 0.375 gives 720x720 for 1920x1920 H264 frames.");
+  app.add_option("--x3-mcap-cache-dir", x3_mcap_cache_dir,
+                 "Optional cache directory for x3_mcap temporary H264 streams.");
   app.add_option("--x3-time-reference", x3_time_reference,
                  "X3 image timestamp mode: exposure_center or frame_pts.");
   app.add_option("--x3-cam-time-offset-ns", x3_cam_time_offset_ns,
@@ -785,9 +810,9 @@ int main(int argc, char** argv) {
   load_data(cam_calib_path);
 
 #ifdef BASALT_X3_ONLY
-  if (dataset_type != "x3_jpeg") {
-    std::cerr << "This X3-only basalt_vio build supports only --dataset-type x3_jpeg. "
-                 "Use basalt_x3_export to convert .insv inputs before running VIO."
+  if (dataset_type != "x3_jpeg" && dataset_type != "x3_mcap") {
+    std::cerr << "This X3-only basalt_vio build supports only --dataset-type x3_jpeg or x3_mcap. "
+                 "Use basalt_x3_export to convert .insv inputs before running VIO, or pass an MCAP with --dataset-type x3_mcap."
               << std::endl;
     return 1;
   }
@@ -847,6 +872,32 @@ int main(int argc, char** argv) {
         applyConfigDsCalibrationOverride(x3_jpeg_options.virtual_ds_cameras);
       }
       basalt::X3JpegIO::setOptions(x3_jpeg_options);
+    } else if (dataset_type == "x3_mcap") {
+      std::transform(x3_mcap_sensor_group.begin(), x3_mcap_sensor_group.end(),
+                     x3_mcap_sensor_group.begin(), [](unsigned char c) {
+                       return static_cast<char>(std::tolower(c));
+                     });
+      if (x3_remap) {
+        std::cerr << "--x3-remap is not supported for --dataset-type x3_mcap; "
+                     "provide external calibration at the resized image resolution."
+                  << std::endl;
+        return 1;
+      }
+      if (x3_mcap_sensor_group.empty()) {
+        std::cerr << "--x3-mcap-sensor-group is required for --dataset-type x3_mcap "
+                     "and must be left or right."
+                  << std::endl;
+        return 1;
+      }
+      validate_two_camera_calibration_for_x3_mcap();
+      basalt::X3McapIO::Options x3_mcap_options;
+      x3_mcap_options.sensor_group = x3_mcap_sensor_group;
+      x3_mcap_options.camera_order = parseX3McapCameraOrder(x3_mcap_camera_order);
+      x3_mcap_options.resize_ratio = x3_mcap_resize_ratio;
+      x3_mcap_options.cache_dir = x3_mcap_cache_dir;
+      x3_mcap_options.expected_resolutions = calib.resolution;
+      x3_mcap_options.start_frame_index = start_frame;
+      basalt::X3McapIO::setOptions(x3_mcap_options);
     }
 
     basalt::DatasetIoInterfacePtr dataset_io =
@@ -856,7 +907,8 @@ int main(int argc, char** argv) {
 
     vio_dataset = dataset_io->get_data();
 
-    if (dataset_type == "x3" || dataset_type == "x3_jpeg") {
+    if (dataset_type == "x3" || dataset_type == "x3_jpeg" ||
+        dataset_type == "x3_mcap") {
       logX3CalibrationSanity();
 
       const double imu_rate_hz = estimateImuUpdateRateHz(vio_dataset);
@@ -989,6 +1041,7 @@ int main(int argc, char** argv) {
         out_vis_queue.pop(data);
 
         if (data.get()) {
+          update_latest_gui_images(data);
           store_vis_data_snapshot(data);
         } else {
           break;
@@ -1144,22 +1197,26 @@ int main(int argc, char** argv) {
       img_view_display.Activate();
 
       if (show_frame.GuiChanged()) {
-        for (size_t cam_id = 0; cam_id < calib.intrinsics.size(); cam_id++) {
-          size_t frame_id = static_cast<size_t>(show_frame);
-          int64_t timestamp = vio_dataset->get_image_timestamps()[frame_id];
+        size_t frame_id = static_cast<size_t>(show_frame);
+        int64_t timestamp = vio_dataset->get_image_timestamps()[frame_id];
+        std::vector<basalt::ImageData> img_vec;
 
-          std::vector<basalt::ImageData> img_vec =
-              vio_dataset->get_image_data(timestamp);
+        if (dataset_type == "x3_mcap") {
+          img_vec = get_latest_gui_images(timestamp);
+          if (img_vec.empty()) {
+            img_vec.resize(calib.intrinsics.size());
+            for (size_t cam_id = 0; cam_id < img_vec.size(); cam_id++) {
+              img_vec[cam_id].img = make_gui_gray_image(cam_id);
+            }
+          }
+        } else {
+          img_vec = vio_dataset->get_image_data(timestamp);
+        }
 
-          pangolin::GlPixFormat fmt;
-          fmt.glformat = GL_LUMINANCE;
-          fmt.gltype = GL_UNSIGNED_SHORT;
-          fmt.scalable_internal_format = GL_LUMINANCE16;
-
-          if (img_vec[cam_id].img.get())
-            img_view[cam_id]->SetImage(
-                img_vec[cam_id].img->ptr, img_vec[cam_id].img->w,
-                img_vec[cam_id].img->h, img_vec[cam_id].img->pitch, fmt);
+        for (size_t cam_id = 0; cam_id < calib.intrinsics.size() &&
+                                cam_id < img_vec.size();
+             cam_id++) {
+          set_gui_image(img_view[cam_id], img_vec[cam_id]);
         }
 
         draw_plots();
@@ -1396,6 +1453,105 @@ void draw_image_overlay(pangolin::View& v, size_t cam_id) {
     }
   }
 
+  if (show_apriltag_overlay && vis_data &&
+      cam_id < vis_data->apriltag_corners.size()) {
+    const auto& corners = vis_data->apriltag_corners[cam_id];
+    if (!corners.empty()) {
+      struct TagOverlayGroup {
+        std::array<Eigen::Vector2d, 4> detected;
+        std::array<Eigen::Vector2d, 4> projected;
+        std::array<bool, 4> has_detected{{false, false, false, false}};
+        std::array<bool, 4> has_projected{{false, false, false, false}};
+      };
+
+      std::map<int, TagOverlayGroup> groups;
+      double error_sum = 0.0;
+      double error_max = 0.0;
+      size_t valid_projected = 0;
+
+      glLineWidth(1.5);
+      glEnable(GL_BLEND);
+      glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+
+      auto draw_line = [](const Eigen::Vector2d& a, const Eigen::Vector2d& b) {
+        glBegin(GL_LINES);
+        glVertex2d(a.x(), a.y());
+        glVertex2d(b.x(), b.y());
+        glEnd();
+      };
+      auto draw_cross = [&](const Eigen::Vector2d& c, double radius) {
+        draw_line(Eigen::Vector2d(c.x() - radius, c.y()),
+                  Eigen::Vector2d(c.x() + radius, c.y()));
+        draw_line(Eigen::Vector2d(c.x(), c.y() - radius),
+                  Eigen::Vector2d(c.x(), c.y() + radius));
+      };
+
+      for (const auto& corner : corners) {
+        if (corner.corner_idx < 0 || corner.corner_idx >= 4) continue;
+        auto& group = groups[corner.tag_id];
+        group.detected[corner.corner_idx] = corner.detected_px;
+        group.has_detected[corner.corner_idx] = true;
+
+        glColor3f(0.0f, 1.0f, 0.0f);
+        pangolin::glDrawCirclePerimeter(corner.detected_px.x(),
+                                        corner.detected_px.y(), 3.0f);
+
+        if (corner.projected_valid) {
+          group.projected[corner.corner_idx] = corner.projected_px;
+          group.has_projected[corner.corner_idx] = true;
+          error_sum += corner.reproj_error_px;
+          error_max = std::max(error_max, corner.reproj_error_px);
+          valid_projected++;
+
+          glColor3f(0.0f, 0.85f, 1.0f);
+          draw_cross(corner.projected_px, 4.0);
+          glColor3f(1.0f, 0.85f, 0.0f);
+          draw_line(corner.detected_px, corner.projected_px);
+        }
+      }
+
+      for (const auto& kv : groups) {
+        const TagOverlayGroup& group = kv.second;
+        bool complete_detected = true;
+        bool complete_projected = true;
+        for (int i = 0; i < 4; i++) {
+          complete_detected = complete_detected && group.has_detected[i];
+          complete_projected = complete_projected && group.has_projected[i];
+        }
+        if (complete_detected) {
+          glColor3f(0.0f, 1.0f, 0.0f);
+          glBegin(GL_LINE_LOOP);
+          for (int i = 0; i < 4; i++) {
+            glVertex2d(group.detected[i].x(), group.detected[i].y());
+          }
+          glEnd();
+        }
+        if (complete_projected) {
+          glColor3f(0.0f, 0.85f, 1.0f);
+          glBegin(GL_LINE_LOOP);
+          for (int i = 0; i < 4; i++) {
+            glVertex2d(group.projected[i].x(), group.projected[i].y());
+          }
+          glEnd();
+        }
+        if (show_ids && complete_detected) {
+          pangolin::default_font()
+              .Text("tag %d", kv.first)
+              .Draw(group.detected[0].x() + 5.0, group.detected[0].y() + 5.0);
+        }
+      }
+
+      const double mean_error = valid_projected > 0
+                                    ? error_sum / static_cast<double>(valid_projected)
+                                    : 0.0;
+      glColor3f(0.0f, 1.0f, 0.7f);
+      pangolin::default_font()
+          .Text("AprilTag corners %d mean %.2f px max %.2f px",
+                static_cast<int>(corners.size()), mean_error, error_max)
+          .Draw(5, 40);
+    }
+  }
+
   if (show_flow) {
     glLineWidth(1.0);
     glColor3f(1.0, 0.0, 0.0);
@@ -1499,6 +1655,46 @@ void load_data(const std::string& calib_path) {
   } else {
     std::cerr << "could not load camera calibration " << calib_path
               << std::endl;
+    std::abort();
+  }
+}
+
+
+std::vector<std::string> parseX3McapCameraOrder(const std::string& value) {
+  std::vector<std::string> result;
+  std::stringstream ss(value);
+  std::string item;
+  while (std::getline(ss, item, ',')) {
+    item.erase(std::remove_if(item.begin(), item.end(), [](unsigned char c) {
+                 return std::isspace(c) != 0;
+               }),
+               item.end());
+    std::transform(item.begin(), item.end(), item.begin(), [](unsigned char c) {
+      return static_cast<char>(std::tolower(c));
+    });
+    if (!item.empty()) result.emplace_back(item);
+  }
+
+  if (result.size() != 2 ||
+      std::find(result.begin(), result.end(), "front") == result.end() ||
+      std::find(result.begin(), result.end(), "back") == result.end() ||
+      result[0] == result[1]) {
+    std::cerr << "--x3-mcap-camera-order must be front,back or back,front"
+              << std::endl;
+    std::abort();
+  }
+  return result;
+}
+
+void validate_two_camera_calibration_for_x3_mcap() {
+  if (calib.intrinsics.size() != 2 || calib.T_i_c.size() != 2 ||
+      calib.resolution.size() != 2) {
+    std::cerr << "X3McapIO: --dataset-type x3_mcap requires external "
+                 "--cam-calib with exactly two cameras matching "
+                 "--x3-mcap-camera-order; got "
+              << calib.intrinsics.size() << " intrinsics, "
+              << calib.T_i_c.size() << " extrinsics, and "
+              << calib.resolution.size() << " resolutions" << std::endl;
     std::abort();
   }
 }
@@ -1674,6 +1870,46 @@ void applyConfigDsCalibrationOverride(
               << " cx=" << ds.cx << " cy=" << ds.cy << " xi=" << ds.xi
               << " alpha=" << ds.alpha << std::endl;
   }
+}
+
+void update_latest_gui_images(const basalt::VioVisualizationData::Ptr& data) {
+  if (!data || !data->opt_flow_res || !data->opt_flow_res->input_images) return;
+
+  std::lock_guard<std::mutex> lock(latest_gui_images_mutex);
+  latest_gui_images_t_ns = data->opt_flow_res->input_images->t_ns;
+  latest_gui_images = data->opt_flow_res->input_images->img_data;
+}
+
+std::vector<basalt::ImageData> get_latest_gui_images(int64_t t_ns) {
+  std::lock_guard<std::mutex> lock(latest_gui_images_mutex);
+  if (latest_gui_images_t_ns != t_ns) return {};
+  return latest_gui_images;
+}
+
+basalt::ManagedImage<uint16_t>::Ptr make_gui_gray_image(size_t cam_id) {
+  Eigen::Vector2i resolution(1, 1);
+  if (cam_id < calib.resolution.size() && calib.resolution[cam_id].x() > 0 &&
+      calib.resolution[cam_id].y() > 0) {
+    resolution = calib.resolution[cam_id];
+  }
+
+  basalt::ManagedImage<uint16_t>::Ptr img(
+      new basalt::ManagedImage<uint16_t>(resolution.x(), resolution.y()));
+  std::fill(img->ptr, img->ptr + img->size(), uint16_t(32768));
+  return img;
+}
+
+void set_gui_image(const std::shared_ptr<pangolin::ImageView>& image_view,
+                   const basalt::ImageData& img_data) {
+  if (!image_view || !img_data.img) return;
+
+  pangolin::GlPixFormat fmt;
+  fmt.glformat = GL_LUMINANCE;
+  fmt.gltype = GL_UNSIGNED_SHORT;
+  fmt.scalable_internal_format = GL_LUMINANCE16;
+
+  image_view->SetImage(img_data.img->ptr, img_data.img->w, img_data.img->h,
+                       img_data.img->pitch, fmt);
 }
 
 basalt::VioVisualizationData::Ptr get_vis_data_snapshot(int64_t t_ns) {

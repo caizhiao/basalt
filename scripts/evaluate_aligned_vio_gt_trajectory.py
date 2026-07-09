@@ -176,11 +176,24 @@ def main() -> None:
     sim3_ate_rmse = trajectory_eval_summary["sim3_diagnostic"]["ate_translation_m"]["rmse"]
     sim3_scale = trajectory_eval_summary["sim3_diagnostic"]["scale"]
     scale_alignment = trajectory_eval_summary.get("scale_alignment", {})
+    path_lengths = trajectory_eval_summary.get("path_length_m", {})
     print(f"absolute_offset_s: {absolute_offset_s:.9f}")
     print(f"scale_alignment_enabled: {scale_alignment.get('enabled', False)}")
     scale_alignment_scale = scale_alignment.get("scale")
     if scale_alignment_scale is not None:
         print(f"scale_alignment_scale: {float(scale_alignment_scale):.9f}")
+    gt_trajectory_length_m = path_lengths.get("gt")
+    if gt_trajectory_length_m is not None:
+        print(f"ground_truth_trajectory_length_m: {float(gt_trajectory_length_m):.6f}")
+    vio_trajectory_length_m = path_lengths.get("raw_vio")
+    if vio_trajectory_length_m is not None:
+        print(f"vio_trajectory_length_m: {float(vio_trajectory_length_m):.6f}")
+    scale_aligned_vio_trajectory_length_m = path_lengths.get("scale_aligned_vio")
+    if scale_alignment.get("enabled", False) and scale_aligned_vio_trajectory_length_m is not None:
+        print(
+            "scale_aligned_vio_trajectory_length_m: "
+            f"{float(scale_aligned_vio_trajectory_length_m):.6f}"
+        )
     print(f"se3_ate_translation_rmse_m: {se3_ate_trans_rmse:.6f}")
     print(f"se3_ate_rotation_rmse_deg: {se3_ate_rot_rmse:.6f}")
     print(f"sim3_diagnostic_ate_translation_rmse_m: {sim3_ate_rmse:.6f}")

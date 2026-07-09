@@ -366,46 +366,18 @@ void SqrtKeypointVioEstimator<Scalar_>::detectInitApriltags(
         continue;
       }
 
-      cv::Mat K = cv::Mat::eye(3, 3, CV_64F);
-      cv::Mat dist;
-      cv::Mat rvec;
-      cv::Mat tvec;
-      bool pnp_ok = false;
-      try {
-        pnp_ok = cv::solvePnP(obj, img, K, dist, rvec, tvec, false,
-                              cv::SOLVEPNP_IPPE);
-      } catch (const cv::Exception&) {
-        pnp_ok = false;
+      std::array<Vec2, 4> corners_px;
+      for (int i = 0; i < 4; i++) {
+        corners_px[i] = detection.corners[i].template cast<Scalar>();
       }
-      if (!pnp_ok) {
+
+      SE3 T_c_tag;
+      double rmse = 0.0;
+      if (!estimateApriltagT_c_tagFromCorners(cam_id, corners_px, T_c_tag,
+                                               rmse)) {
         stats.pnp_failed++;
         continue;
       }
-
-      const Eigen::Matrix3d R_c_tag_d = rodriguesToMatrix(rvec);
-      Eigen::Vector3d t_c_tag_d(tvec.at<double>(0), tvec.at<double>(1),
-                                tvec.at<double>(2));
-      SE3 T_c_tag(R_c_tag_d.template cast<Scalar>(),
-                  t_c_tag_d.template cast<Scalar>());
-
-      double err2 = 0.0;
-      size_t proj_count = 0;
-      for (int i = 0; i < 4; i++) {
-        Vec4 p_tag;
-        p_tag << Scalar(object_points[i].x), Scalar(object_points[i].y),
-            Scalar(object_points[i].z), Scalar(1);
-        const Vec4 p_cam = T_c_tag.matrix() * p_tag;
-        Vec2 proj;
-        if (!calib.intrinsics[cam_id].project(p_cam, proj)) continue;
-        const Vec2 obs = detection.corners[i].template cast<Scalar>();
-        err2 += static_cast<double>((proj - obs).squaredNorm());
-        proj_count++;
-      }
-      if (proj_count != 4) {
-        stats.projection_failed++;
-        continue;
-      }
-      const double rmse = std::sqrt(err2 / static_cast<double>(proj_count));
       if (rmse > config.vio_init_apriltag_max_reproj_error_px) {
         stats.rmse_rejected++;
         continue;
@@ -443,6 +415,795 @@ void SqrtKeypointVioEstimator<Scalar_>::detectInitApriltags(
               << " active_observations " << init_apriltag_observations.size()
               << " active_frames " << active_frames.size() << std::endl;
     stats.last_log_t_ns = frame->t_ns;
+  }
+
+}
+
+template <class Scalar_>
+bool SqrtKeypointVioEstimator<Scalar_>::isApriltagCamAllowed(
+    size_t cam_id) const {
+  return config.vio_init_apriltag_allowed_cams.empty() ||
+         std::find(config.vio_init_apriltag_allowed_cams.begin(),
+                   config.vio_init_apriltag_allowed_cams.end(),
+                   static_cast<int>(cam_id)) !=
+             config.vio_init_apriltag_allowed_cams.end();
+}
+
+template <class Scalar_>
+void SqrtKeypointVioEstimator<Scalar_>::buildApriltagLocalMap(
+    const InitApriltagResult& apriltag_result) {
+  apriltag_localmap_corners.clear();
+  apriltag_localmap_tag_poses.clear();
+  apriltag_localmap_observations.clear();
+  apriltag_localmap_pose_last_log_t_ns = 0;
+
+  if (!config.vio_apriltag_localmap_enabled || !apriltag_result.accepted ||
+      config.vio_init_apriltag_size_m <= 0.0) {
+    return;
+  }
+
+  const auto object_points =
+      makeApriltagObjectPoints(config.vio_init_apriltag_size_m);
+  for (const auto& kv : apriltag_result.T_w_tag_by_id) {
+    const int tag_id = kv.first;
+    const SE3& T_w_tag = kv.second;
+    apriltag_localmap_tag_poses[tag_id] = T_w_tag;
+    for (int corner_idx = 0; corner_idx < 4; corner_idx++) {
+      Vec3 p_tag;
+      p_tag << Scalar(object_points[corner_idx].x),
+          Scalar(object_points[corner_idx].y),
+          Scalar(object_points[corner_idx].z);
+
+      ApriltagLocalMapCorner corner;
+      corner.tag_id = tag_id;
+      corner.corner_idx = corner_idx;
+      corner.p_w = T_w_tag * p_tag;
+      apriltag_localmap_corners[{tag_id, corner_idx}] = corner;
+    }
+  }
+
+  stats_sums_
+      .add("vio_apriltag_localmap_points",
+           static_cast<double>(apriltag_localmap_corners.size()))
+      .format("count");
+
+  if (!apriltag_localmap_corners.empty()) {
+    std::cout << "Built AprilTag localmap with "
+              << apriltag_localmap_corners.size() << " fixed corners from "
+              << apriltag_result.T_w_tag_by_id.size() << " tags" << std::endl;
+    writeApriltagLocalMapDebugCsv();
+  }
+}
+
+template <class Scalar_>
+void SqrtKeypointVioEstimator<Scalar_>::writeApriltagLocalMapDebugCsv() const {
+  if (debug_output_dir.empty() || apriltag_localmap_corners.empty()) return;
+
+  const std::string path = debug_output_dir + "/apriltag_localmap_corners.csv";
+  std::ofstream os(path);
+  if (!os.is_open()) return;
+
+  os << "tag_id,corner_idx,x_w,y_w,z_w\n";
+  os << std::setprecision(17);
+  for (const auto& kv : apriltag_localmap_corners) {
+    const ApriltagLocalMapCorner& corner = kv.second;
+    os << corner.tag_id << ',' << corner.corner_idx << ',' << corner.p_w.x()
+       << ',' << corner.p_w.y() << ',' << corner.p_w.z() << "\n";
+  }
+}
+
+template <class Scalar_>
+void SqrtKeypointVioEstimator<Scalar_>::appendApriltagLocalMapObservations(
+    const OpticalFlowResult::Ptr& active_opt_flow_meas) {
+  if (!config.vio_apriltag_localmap_enabled || !active_opt_flow_meas ||
+      !init_apriltag_cache || apriltag_localmap_corners.empty()) {
+    return;
+  }
+
+  auto& frame_observations =
+      apriltag_localmap_observations[active_opt_flow_meas->t_ns];
+  frame_observations.clear();
+
+  size_t cached_detections = 0;
+  size_t pnp_failed = 0;
+  size_t pnp_rmse_rejected = 0;
+  const bool pnp_rmse_gate_enabled =
+      config.vio_apriltag_localmap_max_pnp_rmse_px > 0.0;
+  const double pnp_rmse_gate_px =
+      config.vio_apriltag_localmap_max_pnp_rmse_px;
+  for (size_t cam_id = 0; cam_id < active_opt_flow_meas->observations.size();
+       cam_id++) {
+    if (!isApriltagCamAllowed(cam_id)) continue;
+    if (cam_id >= calib.intrinsics.size() || cam_id >= calib.T_i_c.size()) {
+      continue;
+    }
+
+    const auto* detections =
+        init_apriltag_cache->find(active_opt_flow_meas->t_ns,
+                                  static_cast<int>(cam_id));
+    if (!detections) continue;
+    cached_detections += detections->size();
+
+    for (const ApriltagDetection& detection : *detections) {
+      bool has_localmap_corner = false;
+      std::array<Vec2, 4> corners_px;
+      for (int corner_idx = 0; corner_idx < 4; corner_idx++) {
+        has_localmap_corner = has_localmap_corner ||
+                              apriltag_localmap_corners.count(
+                                  {detection.id, corner_idx}) > 0;
+        corners_px[corner_idx] =
+            detection.corners[corner_idx].template cast<Scalar>();
+      }
+      if (!has_localmap_corner) continue;
+
+      if (pnp_rmse_gate_enabled) {
+        SE3 T_c_tag_pnp;
+        double pnp_rmse_px = 0.0;
+        if (!estimateApriltagT_c_tagFromCorners(cam_id, corners_px, T_c_tag_pnp,
+                                                pnp_rmse_px)) {
+          pnp_failed++;
+          continue;
+        }
+        if (pnp_rmse_px >= pnp_rmse_gate_px) {
+          pnp_rmse_rejected++;
+          continue;
+        }
+      }
+
+      for (int corner_idx = 0; corner_idx < 4; corner_idx++) {
+        if (apriltag_localmap_corners.count({detection.id, corner_idx}) == 0) {
+          continue;
+        }
+
+        ApriltagLocalMapObservation obs;
+        obs.t_ns = active_opt_flow_meas->t_ns;
+        obs.cam_id = cam_id;
+        obs.tag_id = detection.id;
+        obs.corner_idx = corner_idx;
+        obs.corner_px = corners_px[corner_idx];
+        frame_observations.emplace_back(obs);
+      }
+    }
+  }
+
+  const size_t frame_observation_count = frame_observations.size();
+  if (frame_observations.empty()) {
+    apriltag_localmap_observations.erase(active_opt_flow_meas->t_ns);
+  }
+
+  stats_sums_
+      .add("vio_apriltag_localmap_cached_detections",
+           static_cast<double>(cached_detections))
+      .format("count");
+  stats_sums_
+      .add("vio_apriltag_localmap_frame_observations",
+           static_cast<double>(frame_observation_count))
+      .format("count");
+  stats_sums_
+      .add("vio_apriltag_localmap_pnp_failed",
+           static_cast<double>(pnp_failed))
+      .format("count");
+  stats_sums_
+      .add("vio_apriltag_localmap_pnp_rmse_rejected",
+           static_cast<double>(pnp_rmse_rejected))
+      .format("count");
+}
+
+template <class Scalar_>
+void SqrtKeypointVioEstimator<Scalar_>::linearizeApriltagLocalMap(
+    const AbsOrderMap& aom, bool build_normal_equations,
+    bool build_sqrt_system, ApriltagLocalMapLinearization& lin) const {
+  lin = ApriltagLocalMapLinearization();
+  if (!config.vio_apriltag_localmap_enabled ||
+      apriltag_localmap_corners.empty() ||
+      apriltag_localmap_observations.empty() || aom.total_size == 0) {
+    return;
+  }
+
+  if (build_normal_equations) {
+    lin.H.setZero(aom.total_size, aom.total_size);
+    lin.b.setZero(aom.total_size);
+  }
+
+  size_t max_rows = 0;
+  for (const auto& kv : apriltag_localmap_observations) {
+    if (aom.abs_order_map.count(kv.first) > 0) max_rows += 2 * kv.second.size();
+  }
+  if (build_sqrt_system) {
+    lin.J.setZero(max_rows, aom.total_size);
+    lin.r.setZero(max_rows);
+  }
+
+  const Scalar obs_std_dev =
+      Scalar(config.vio_apriltag_localmap_obs_std_dev);
+  const Scalar huber_thresh =
+      Scalar(config.vio_apriltag_localmap_huber_thresh);
+  const Scalar gate =
+      Scalar(config.vio_apriltag_localmap_max_reproj_error_px);
+  const Scalar inv_obs_std_dev2 = Scalar(1) / (obs_std_dev * obs_std_dev);
+  constexpr Scalar eps = Scalar(1e-6);
+
+  struct DetectionCorners {
+    std::array<Vec2, 4> corners;
+    std::array<bool, 4> valid{{false, false, false, false}};
+  };
+
+  auto project_corner = [&](const SE3& T_w_i, size_t cam_id, const Vec3& p_w,
+                            Vec2& proj) -> bool {
+    if (cam_id >= calib.intrinsics.size() || cam_id >= calib.T_i_c.size()) {
+      return false;
+    }
+    const SE3 T_w_c = T_w_i * calib.T_i_c[cam_id];
+    const Vec3 p_c = T_w_c.inverse() * p_w;
+    if (!p_c.array().isFinite().all()) return false;
+
+    Vec4 p_c_h;
+    p_c_h.template head<3>() = p_c;
+    p_c_h[3] = Scalar(1);
+    if (!calib.intrinsics[cam_id].project(p_c_h, proj)) return false;
+    return proj.array().isFinite().all();
+  };
+
+  size_t sqrt_row = 0;
+  std::set<int64_t> used_frames;
+  for (const auto& frame_kv : apriltag_localmap_observations) {
+    const int64_t t_ns = frame_kv.first;
+    const auto aom_it = aom.abs_order_map.find(t_ns);
+    if (aom_it == aom.abs_order_map.end()) continue;
+    lin.observations += frame_kv.second.size();
+
+    const size_t pose_idx = aom_it->second.first;
+    const size_t pose_block_size = aom_it->second.second;
+    BASALT_ASSERT(pose_block_size == POSE_SIZE ||
+                  pose_block_size == POSE_VEL_BIAS_SIZE);
+
+    std::map<std::pair<size_t, int>, DetectionCorners> grouped;
+    for (const ApriltagLocalMapObservation& obs : frame_kv.second) {
+      if (obs.corner_idx < 0 || obs.corner_idx >= 4) continue;
+      auto& item = grouped[{obs.cam_id, obs.tag_id}];
+      item.corners[obs.corner_idx] = obs.corner_px;
+      item.valid[obs.corner_idx] = true;
+    }
+
+    const SE3 T_w_i = getPoseStateWithLin(t_ns).getPose();
+    bool frame_used = false;
+    for (const auto& group_kv : grouped) {
+      const size_t cam_id = group_kv.first.first;
+      const int tag_id = group_kv.first.second;
+      const DetectionCorners& detection = group_kv.second;
+      lin.tag_groups++;
+
+      bool complete = true;
+      for (bool valid : detection.valid) complete = complete && valid;
+      if (!complete) {
+        lin.tag_groups_incomplete++;
+        lin.tag_groups_rejected++;
+        continue;
+      }
+
+      std::array<Vec2, 4> projections;
+      std::array<Vec2, 4> residuals;
+      std::array<Vec3, 4> corners_w;
+      double tag_err2 = 0.0;
+      bool project_ok = true;
+      for (int corner_idx = 0; corner_idx < 4; corner_idx++) {
+        const auto corner_it =
+            apriltag_localmap_corners.find({tag_id, corner_idx});
+        if (corner_it == apriltag_localmap_corners.end()) {
+          project_ok = false;
+          break;
+        }
+
+        Vec2 proj;
+        if (!project_corner(T_w_i, cam_id, corner_it->second.p_w, proj)) {
+          project_ok = false;
+          break;
+        }
+
+        corners_w[corner_idx] = corner_it->second.p_w;
+        projections[corner_idx] = proj;
+        residuals[corner_idx] = proj - detection.corners[corner_idx];
+        tag_err2 += static_cast<double>(residuals[corner_idx].squaredNorm());
+      }
+      if (!project_ok) {
+        lin.project_failed++;
+        lin.tag_groups_rejected++;
+        continue;
+      }
+
+      const double tag_rmse_px = std::sqrt(tag_err2 / 4.0);
+      if (gate > Scalar(0) && tag_rmse_px > static_cast<double>(gate)) {
+        lin.gated += 4;
+        lin.tag_groups_rejected++;
+        continue;
+      }
+
+      lin.reproj_error_sum_px += tag_rmse_px;
+      lin.reproj_error_max_px = std::max(lin.reproj_error_max_px, tag_rmse_px);
+      lin.reproj_errors_px.emplace_back(tag_rmse_px);
+
+      std::array<Eigen::Matrix<Scalar, 2, POSE_SIZE>, 4> J_pose;
+      bool numerical_ok = true;
+      for (int corner_idx = 0; corner_idx < 4 && numerical_ok; corner_idx++) {
+        J_pose[corner_idx].setZero();
+        for (size_t i = 0; i < POSE_SIZE; i++) {
+          Eigen::Matrix<Scalar, POSE_SIZE, 1> inc;
+          inc.setZero();
+          inc[i] = eps;
+          PoseStateWithLin<Scalar> pose_eps(t_ns, T_w_i, false);
+          pose_eps.applyInc(inc);
+
+          Vec2 proj_eps;
+          if (!project_corner(pose_eps.getPose(), cam_id,
+                              corners_w[corner_idx], proj_eps)) {
+            numerical_ok = false;
+            break;
+          }
+          J_pose[corner_idx].col(i) =
+              (proj_eps - projections[corner_idx]) / eps;
+        }
+        if (!J_pose[corner_idx].array().isFinite().all()) {
+          numerical_ok = false;
+        }
+      }
+      if (!numerical_ok) {
+        lin.project_failed++;
+        lin.tag_groups_rejected++;
+        continue;
+      }
+
+      for (int corner_idx = 0; corner_idx < 4; corner_idx++) {
+        const Vec2& res = residuals[corner_idx];
+        const Scalar res_norm = res.norm();
+
+        Scalar huber_weight = Scalar(1);
+        if (huber_thresh > Scalar(0) && res_norm > huber_thresh) {
+          huber_weight = huber_thresh / res_norm;
+        }
+        const Scalar sqrt_weight = std::sqrt(huber_weight) / obs_std_dev;
+        const Eigen::Matrix<Scalar, 2, POSE_SIZE> J_weighted =
+            sqrt_weight * J_pose[corner_idx];
+        const Vec2 r_weighted = sqrt_weight * res;
+
+        lin.error += Scalar(0.5) * (Scalar(2) - huber_weight) * huber_weight *
+                     res.squaredNorm() * inv_obs_std_dev2;
+
+        if (build_normal_equations) {
+          lin.H.template block<POSE_SIZE, POSE_SIZE>(pose_idx, pose_idx)
+              .noalias() += J_weighted.transpose() * J_weighted;
+          lin.b.template segment<POSE_SIZE>(pose_idx).noalias() +=
+              J_weighted.transpose() * r_weighted;
+        }
+
+        if (build_sqrt_system) {
+          lin.J.template block<2, POSE_SIZE>(sqrt_row, pose_idx) = J_weighted;
+          lin.r.template segment<2>(sqrt_row) = r_weighted;
+          sqrt_row += 2;
+        }
+
+        lin.used++;
+      }
+      lin.tag_groups_used++;
+      frame_used = true;
+    }
+    if (frame_used) used_frames.emplace(t_ns);
+  }
+
+  lin.frames = used_frames.size();
+  if (build_sqrt_system) {
+    lin.J.conservativeResize(sqrt_row, Eigen::NoChange);
+    lin.r.conservativeResize(sqrt_row);
+  }
+}
+
+
+template <class Scalar_>
+void SqrtKeypointVioEstimator<Scalar_>::computeApriltagCornerVisualization(
+    int64_t t_ns,
+    std::vector<Eigen::aligned_vector<ApriltagCornerVisualization>>&
+        apriltag_corners) const {
+  apriltag_corners.clear();
+  apriltag_corners.resize(calib.intrinsics.size());
+
+  if (!config.vio_apriltag_localmap_enabled ||
+      apriltag_localmap_corners.empty()) {
+    return;
+  }
+  const auto obs_it = apriltag_localmap_observations.find(t_ns);
+  if (obs_it == apriltag_localmap_observations.end()) return;
+  if (frame_poses.count(t_ns) == 0 && frame_states.count(t_ns) == 0) return;
+
+  const SE3 T_w_i = getPoseStateWithLin(t_ns).getPose();
+  for (const ApriltagLocalMapObservation& obs : obs_it->second) {
+    if (obs.cam_id >= calib.intrinsics.size() ||
+        obs.cam_id >= calib.T_i_c.size()) {
+      continue;
+    }
+    const auto corner_it =
+        apriltag_localmap_corners.find({obs.tag_id, obs.corner_idx});
+    if (corner_it == apriltag_localmap_corners.end()) continue;
+
+    ApriltagCornerVisualization item;
+    item.tag_id = obs.tag_id;
+    item.corner_idx = obs.corner_idx;
+    item.detected_px = obs.corner_px.template cast<double>();
+
+    const SE3 T_w_c = T_w_i * calib.T_i_c[obs.cam_id];
+    const Vec3 p_c = T_w_c.inverse() * corner_it->second.p_w;
+    if (p_c.array().isFinite().all()) {
+      Vec4 p_c_h;
+      p_c_h.template head<3>() = p_c;
+      p_c_h[3] = Scalar(1);
+      Vec2 proj;
+      if (calib.intrinsics[obs.cam_id].project(p_c_h, proj) &&
+          proj.array().isFinite().all()) {
+        item.projected_px = proj.template cast<double>();
+        item.reproj_error_px =
+            (item.projected_px - item.detected_px).norm();
+        item.projected_valid = true;
+      }
+    }
+
+    apriltag_corners[obs.cam_id].emplace_back(item);
+  }
+}
+
+template <class Scalar_>
+typename SqrtKeypointVioEstimator<Scalar_>::Scalar
+SqrtKeypointVioEstimator<Scalar_>::computeApriltagLocalMapModelCostChange(
+    const ApriltagLocalMapLinearization& lin, const VecX& inc) const {
+  if (lin.H.rows() == 0 || lin.b.size() == 0 || lin.used == 0) {
+    return Scalar(0);
+  }
+  return -inc.transpose() * (lin.b + Scalar(0.5) * lin.H * inc);
+}
+
+template <class Scalar_>
+bool SqrtKeypointVioEstimator<Scalar_>::estimateApriltagT_c_tagFromCorners(
+    size_t cam_id, const std::array<Vec2, 4>& corners_px, SE3& T_c_tag,
+    double& reprojection_rmse_px, double* normalized_rmse,
+    int* solution_count, int* best_solution_idx) const {
+  if (normalized_rmse) *normalized_rmse = 0.0;
+  if (solution_count) *solution_count = 0;
+  if (best_solution_idx) *best_solution_idx = -1;
+  if (cam_id >= calib.intrinsics.size() ||
+      config.vio_init_apriltag_size_m <= 0.0) {
+    return false;
+  }
+
+  const auto object_points =
+      makeApriltagObjectPoints(config.vio_init_apriltag_size_m);
+  std::vector<cv::Point3d> obj;
+  std::vector<cv::Point2d> img;
+  obj.reserve(4);
+  img.reserve(4);
+
+  for (int i = 0; i < 4; i++) {
+    obj.emplace_back(object_points[i]);
+
+    Vec4 bearing_h;
+    if (!calib.intrinsics[cam_id].unproject(corners_px[i], bearing_h)) {
+      return false;
+    }
+    const Vec3 bearing = bearing_h.template head<3>();
+    if (!bearing.array().isFinite().all() ||
+        std::abs(static_cast<double>(bearing.z())) < 1e-12) {
+      return false;
+    }
+    img.emplace_back(static_cast<double>(bearing.x() / bearing.z()),
+                     static_cast<double>(bearing.y() / bearing.z()));
+  }
+
+  cv::Mat K = cv::Mat::eye(3, 3, CV_64F);
+  cv::Mat dist;
+  std::vector<cv::Mat> rvecs;
+  std::vector<cv::Mat> tvecs;
+  bool pnp_ok = false;
+  try {
+    pnp_ok = cv::solvePnPGeneric(obj, img, K, dist, rvecs, tvecs, false,
+                                 cv::SOLVEPNP_IPPE) > 0;
+  } catch (const cv::Exception&) {
+    pnp_ok = false;
+  }
+  if (!pnp_ok || rvecs.empty() || rvecs.size() != tvecs.size()) return false;
+  if (solution_count) *solution_count = static_cast<int>(rvecs.size());
+
+  bool found = false;
+  double best_rmse = std::numeric_limits<double>::infinity();
+  double best_norm_rmse = std::numeric_limits<double>::infinity();
+  int best_idx = -1;
+  SE3 best_T_c_tag;
+  for (size_t solution_idx = 0; solution_idx < rvecs.size(); solution_idx++) {
+    const Eigen::Matrix3d R_c_tag_d = rodriguesToMatrix(rvecs[solution_idx]);
+    Eigen::Vector3d t_c_tag_d(tvecs[solution_idx].at<double>(0),
+                              tvecs[solution_idx].at<double>(1),
+                              tvecs[solution_idx].at<double>(2));
+    SE3 candidate(R_c_tag_d.template cast<Scalar>(),
+                  t_c_tag_d.template cast<Scalar>());
+
+    double err2 = 0.0;
+    double norm_err2 = 0.0;
+    size_t proj_count = 0;
+    bool valid = true;
+    for (int i = 0; i < 4; i++) {
+      Vec4 p_tag;
+      p_tag << Scalar(object_points[i].x), Scalar(object_points[i].y),
+          Scalar(object_points[i].z), Scalar(1);
+      const Vec4 p_cam = candidate.matrix() * p_tag;
+      if (!p_cam.array().isFinite().all() || p_cam.z() <= Scalar(1e-6)) {
+        valid = false;
+        break;
+      }
+
+      Vec2 proj;
+      if (!calib.intrinsics[cam_id].project(p_cam, proj)) {
+        valid = false;
+        break;
+      }
+      const double inv_z = 1.0 / static_cast<double>(p_cam.z());
+      const double norm_x = static_cast<double>(p_cam.x()) * inv_z;
+      const double norm_y = static_cast<double>(p_cam.y()) * inv_z;
+      const double norm_dx = norm_x - img[i].x;
+      const double norm_dy = norm_y - img[i].y;
+      norm_err2 += norm_dx * norm_dx + norm_dy * norm_dy;
+      err2 += static_cast<double>((proj - corners_px[i]).squaredNorm());
+      proj_count++;
+    }
+    if (!valid || proj_count != 4) continue;
+
+    const double rmse = std::sqrt(err2 / static_cast<double>(proj_count));
+    const double norm_rmse =
+        std::sqrt(norm_err2 / static_cast<double>(proj_count));
+    if (std::isfinite(rmse) && std::isfinite(norm_rmse) &&
+        rmse < best_rmse) {
+      best_rmse = rmse;
+      best_norm_rmse = norm_rmse;
+      best_idx = static_cast<int>(solution_idx);
+      best_T_c_tag = candidate;
+      found = true;
+    }
+  }
+
+  if (!found) return false;
+  T_c_tag = best_T_c_tag;
+  reprojection_rmse_px = best_rmse;
+  if (normalized_rmse) *normalized_rmse = best_norm_rmse;
+  if (best_solution_idx) *best_solution_idx = best_idx;
+  return true;
+}
+
+template <class Scalar_>
+void SqrtKeypointVioEstimator<Scalar_>::updateApriltagLocalMapPoseDiagnostics(
+    int64_t current_t_ns) {
+  ApriltagLocalMapPoseDiagnostics diag;
+  if (!config.vio_apriltag_localmap_enabled ||
+      apriltag_localmap_tag_poses.empty() ||
+      apriltag_localmap_observations.empty()) {
+    return;
+  }
+
+  struct DetectionCorners {
+    std::array<Vec2, 4> corners;
+    std::array<bool, 4> valid{{false, false, false, false}};
+  };
+  struct SampleRow {
+    int64_t t_ns = 0;
+    size_t cam_id = 0;
+    int tag_id = -1;
+    double trans_error_m = 0.0;
+    double rot_error_deg = 0.0;
+    double pnp_rmse_px = 0.0;
+    double pnp_norm_rmse = 0.0;
+    int pnp_solution_count = 0;
+    int pnp_best_solution_idx = -1;
+    Vec3 vio_t = Vec3::Zero();
+    Vec3 pnp_t = Vec3::Zero();
+  };
+
+  const bool emit_log = apriltag_localmap_pose_last_log_t_ns == 0 ||
+                        current_t_ns - apriltag_localmap_pose_last_log_t_ns >=
+                            int64_t(1000000000);
+  std::vector<SampleRow> sample_rows;
+  std::set<int64_t> frames_with_samples;
+  const double pnp_rmse_gate_px =
+      config.vio_init_apriltag_max_reproj_error_px > 0.0
+          ? config.vio_init_apriltag_max_reproj_error_px
+          : std::numeric_limits<double>::infinity();
+  constexpr double kRadToDeg = 180.0 / 3.14159265358979323846;
+
+  for (const auto& frame_kv : apriltag_localmap_observations) {
+    const int64_t t_ns = frame_kv.first;
+    if (frame_poses.count(t_ns) == 0 && frame_states.count(t_ns) == 0) {
+      continue;
+    }
+
+    std::map<std::pair<size_t, int>, DetectionCorners> grouped;
+    for (const ApriltagLocalMapObservation& obs : frame_kv.second) {
+      if (obs.corner_idx < 0 || obs.corner_idx >= 4) continue;
+      auto& item = grouped[{obs.cam_id, obs.tag_id}];
+      item.corners[obs.corner_idx] = obs.corner_px;
+      item.valid[obs.corner_idx] = true;
+    }
+
+    const SE3 T_w_i_vio = getPoseStateWithLin(t_ns).getPose();
+    for (const auto& group_kv : grouped) {
+      const size_t cam_id = group_kv.first.first;
+      const int tag_id = group_kv.first.second;
+      const auto tag_pose_it = apriltag_localmap_tag_poses.find(tag_id);
+      if (tag_pose_it == apriltag_localmap_tag_poses.end() ||
+          cam_id >= calib.T_i_c.size()) {
+        continue;
+      }
+
+      const DetectionCorners& item = group_kv.second;
+      bool complete = true;
+      for (bool v : item.valid) complete = complete && v;
+      if (!complete) {
+        diag.pnp_failed++;
+        continue;
+      }
+
+      SE3 T_c_tag_pnp;
+      double pnp_rmse_px = 0.0;
+      double pnp_norm_rmse = 0.0;
+      int pnp_solution_count = 0;
+      int pnp_best_solution_idx = -1;
+      if (!estimateApriltagT_c_tagFromCorners(
+              cam_id, item.corners, T_c_tag_pnp, pnp_rmse_px,
+              &pnp_norm_rmse, &pnp_solution_count, &pnp_best_solution_idx)) {
+        diag.pnp_failed++;
+        continue;
+      }
+
+      if (pnp_rmse_px > pnp_rmse_gate_px) {
+        diag.pnp_rmse_rejected++;
+        continue;
+      }
+
+      const SE3 T_w_i_pnp = tag_pose_it->second * T_c_tag_pnp.inverse() *
+                             calib.T_i_c[cam_id].inverse();
+      const SE3 T_pnp_vio = T_w_i_pnp.inverse() * T_w_i_vio;
+      const double trans_error_m =
+          static_cast<double>((T_w_i_vio.translation() -
+                               T_w_i_pnp.translation())
+                                  .norm());
+      const double rot_error_deg =
+          static_cast<double>(T_pnp_vio.so3().log().norm()) * kRadToDeg;
+
+      if (!std::isfinite(trans_error_m) || !std::isfinite(rot_error_deg) ||
+          !std::isfinite(pnp_rmse_px)) {
+        diag.projection_failed++;
+        continue;
+      }
+
+      diag.samples++;
+      diag.trans_error_sum_m += trans_error_m;
+      diag.trans_error_max_m = std::max(diag.trans_error_max_m, trans_error_m);
+      diag.rot_error_sum_deg += rot_error_deg;
+      diag.rot_error_max_deg = std::max(diag.rot_error_max_deg, rot_error_deg);
+      diag.pnp_rmse_sum_px += pnp_rmse_px;
+      diag.pnp_rmse_max_px = std::max(diag.pnp_rmse_max_px, pnp_rmse_px);
+      diag.pnp_norm_rmse_sum += pnp_norm_rmse;
+      diag.pnp_norm_rmse_max =
+          std::max(diag.pnp_norm_rmse_max, pnp_norm_rmse);
+      frames_with_samples.emplace(t_ns);
+
+      if (emit_log) {
+        SampleRow row;
+        row.t_ns = t_ns;
+        row.cam_id = cam_id;
+        row.tag_id = tag_id;
+        row.trans_error_m = trans_error_m;
+        row.rot_error_deg = rot_error_deg;
+        row.pnp_rmse_px = pnp_rmse_px;
+        row.pnp_norm_rmse = pnp_norm_rmse;
+        row.pnp_solution_count = pnp_solution_count;
+        row.pnp_best_solution_idx = pnp_best_solution_idx;
+        row.vio_t = T_w_i_vio.translation();
+        row.pnp_t = T_w_i_pnp.translation();
+        sample_rows.emplace_back(row);
+      }
+    }
+  }
+
+  diag.frames = frames_with_samples.size();
+  const double inv_samples = diag.samples > 0 ? 1.0 / diag.samples : 0.0;
+  const double trans_mean = diag.trans_error_sum_m * inv_samples;
+  const double rot_mean = diag.rot_error_sum_deg * inv_samples;
+  const double rmse_mean = diag.pnp_rmse_sum_px * inv_samples;
+  const double norm_rmse_mean = diag.pnp_norm_rmse_sum * inv_samples;
+
+  stats_sums_
+      .add("vio_apriltag_localmap_pose_frames",
+           static_cast<double>(diag.frames))
+      .format("count");
+  stats_sums_
+      .add("vio_apriltag_localmap_pose_samples",
+           static_cast<double>(diag.samples))
+      .format("count");
+  stats_sums_
+      .add("vio_apriltag_localmap_pose_trans_error_mean_m", trans_mean)
+      .format("m");
+  stats_sums_
+      .add("vio_apriltag_localmap_pose_trans_error_max_m",
+           diag.trans_error_max_m)
+      .format("m");
+  stats_sums_
+      .add("vio_apriltag_localmap_pose_rot_error_mean_deg", rot_mean)
+      .format("deg");
+  stats_sums_
+      .add("vio_apriltag_localmap_pose_rot_error_max_deg",
+           diag.rot_error_max_deg)
+      .format("deg");
+  stats_sums_
+      .add("vio_apriltag_localmap_pose_pnp_rmse_mean_px", rmse_mean)
+      .format("px");
+  stats_sums_
+      .add("vio_apriltag_localmap_pose_pnp_rmse_max_px",
+           diag.pnp_rmse_max_px)
+      .format("px");
+  stats_sums_
+      .add("vio_apriltag_localmap_pose_pnp_norm_rmse_mean",
+           norm_rmse_mean)
+      .format("none");
+  stats_sums_
+      .add("vio_apriltag_localmap_pose_pnp_norm_rmse_max",
+           diag.pnp_norm_rmse_max)
+      .format("none");
+  stats_sums_
+      .add("vio_apriltag_localmap_pose_pnp_failed",
+           static_cast<double>(diag.pnp_failed))
+      .format("count");
+  stats_sums_
+      .add("vio_apriltag_localmap_pose_pnp_rmse_rejected",
+           static_cast<double>(diag.pnp_rmse_rejected))
+      .format("count");
+  stats_sums_
+      .add("vio_apriltag_localmap_pose_projection_failed",
+           static_cast<double>(diag.projection_failed))
+      .format("count");
+
+  if (emit_log && (diag.samples > 0 || diag.pnp_failed > 0 ||
+                   diag.pnp_rmse_rejected > 0 ||
+                   diag.projection_failed > 0)) {
+    std::cout << "AprilTag localmap pose diagnostics: t_ns " << current_t_ns
+              << " frames " << diag.frames << " samples " << diag.samples
+              << " trans_mean_m " << trans_mean << " trans_max_m "
+              << diag.trans_error_max_m << " rot_mean_deg " << rot_mean
+              << " rot_max_deg " << diag.rot_error_max_deg
+              << " pnp_rmse_mean_px " << rmse_mean << " pnp_rmse_max_px "
+              << diag.pnp_rmse_max_px << " pnp_norm_rmse_mean "
+              << norm_rmse_mean << " pnp_norm_rmse_max "
+              << diag.pnp_norm_rmse_max << " pnp_failed " << diag.pnp_failed
+              << " pnp_rmse_rejected " << diag.pnp_rmse_rejected
+              << " projection_failed " << diag.projection_failed << std::endl;
+    apriltag_localmap_pose_last_log_t_ns = current_t_ns;
+
+    if (!debug_output_dir.empty() && !sample_rows.empty()) {
+      const std::string path = debug_output_dir +
+                               "/apriltag_localmap_pose_debug.csv";
+      const bool write_header = !std::ifstream(path).good();
+      std::ofstream os(path, std::ios::app);
+      if (os.is_open()) {
+        if (write_header) {
+          os << "log_t_ns,t_ns,cam_id,tag_id,trans_error_m,rot_error_deg,"
+                "pnp_rmse_px,pnp_norm_rmse,pnp_solution_count,"
+                "pnp_best_solution_idx,vio_tx,vio_ty,vio_tz,pnp_tx,pnp_ty,"
+                "pnp_tz\n";
+        }
+        os << std::setprecision(17);
+        for (const SampleRow& row : sample_rows) {
+          os << current_t_ns << ',' << row.t_ns << ',' << row.cam_id << ','
+             << row.tag_id << ',' << row.trans_error_m << ','
+             << row.rot_error_deg << ',' << row.pnp_rmse_px << ','
+             << row.pnp_norm_rmse << ',' << row.pnp_solution_count << ','
+             << row.pnp_best_solution_idx << ',' << row.vio_t.x() << ','
+             << row.vio_t.y() << ',' << row.vio_t.z() << ','
+             << row.pnp_t.x() << ',' << row.pnp_t.y() << ','
+             << row.pnp_t.z() << "\n";
+        }
+      }
+    }
   }
 }
 
@@ -2872,6 +3633,11 @@ void SqrtKeypointVioEstimator<Scalar_>::setupInitialState(
   init_ba = ba;
 
   last_state_t_ns = t_ns;
+  apriltag_localmap_corners.clear();
+  apriltag_localmap_tag_poses.clear();
+  apriltag_localmap_observations.clear();
+  apriltag_localmap_pose_last_log_t_ns = 0;
+
   imu_meas[t_ns] = IntegratedImuMeasurement<Scalar>(t_ns, bg, ba);
   frame_states[t_ns] =
       PoseVelBiasStateWithLin<Scalar>(t_ns, T_w_i_init, vel_w_i, bg, ba, true);
@@ -2929,6 +3695,8 @@ bool SqrtKeypointVioEstimator<Scalar_>::setupInitialWindowState(
   kf_ids.clear();
   num_points_kf.clear();
   pending_init_landmarks.clear();
+  apriltag_localmap_observations.clear();
+  apriltag_localmap_pose_last_log_t_ns = 0;
 
   for (size_t i = 0; i < metric_result.backend_keyframe_t_ns.size(); i++) {
     const int64_t t_ns = metric_result.backend_keyframe_t_ns[i];
@@ -2980,6 +3748,11 @@ bool SqrtKeypointVioEstimator<Scalar_>::setupInitialWindowState(
   }
 
   last_state_t_ns = metric_result.backend_keyframe_t_ns.back();
+
+  buildApriltagLocalMap(metric_result.apriltag);
+  for (const auto& kv : prev_opt_flow_res) {
+    appendApriltagLocalMapObservations(kv.second);
+  }
 
   marg_data.order.abs_order_map.clear();
   marg_data.order.total_size = 0;
@@ -3736,6 +4509,7 @@ bool SqrtKeypointVioEstimator<Scalar_>::measure(
   // Save only active observations so future triangulation and marginalization
   // use the same camera set that entered this VIO frame.
   prev_opt_flow_res[active_opt_flow_meas->t_ns] = active_opt_flow_meas;
+  appendApriltagLocalMapObservations(active_opt_flow_meas);
 
   const size_t num_tracks_for_kf = connected_for_kf + unconnected_obs.size();
   if (num_tracks_for_kf > 0 &&
@@ -3976,6 +4750,7 @@ bool SqrtKeypointVioEstimator<Scalar_>::measure(
   }
 
   optimize_and_marg(num_points_connected, lost_landmaks);
+  updateApriltagLocalMapPoseDiagnostics(last_state_t_ns);
 
   if (init_state_t_ns > 0 && last_state_t_ns >= init_state_t_ns &&
       last_state_t_ns - init_state_t_ns <= static_cast<int64_t>(10e9)) {
@@ -4022,6 +4797,8 @@ bool SqrtKeypointVioEstimator<Scalar_>::measure(
 
     data->projections.resize(active_opt_flow_meas->observations.size());
     computeProjections(data->projections, last_state_t_ns);
+    computeApriltagCornerVisualization(last_state_t_ns,
+                                       data->apriltag_corners);
 
     data->opt_flow_res = prev_opt_flow_res[last_state_t_ns];
 
@@ -4251,6 +5028,28 @@ void SqrtKeypointVioEstimator<Scalar_>::marginalize(
         lqr->get_dense_H_b(Q2Jp_or_H, Q2r_or_b);
       }
 
+      ApriltagLocalMapLinearization apriltag_marg_lin;
+      linearizeApriltagLocalMap(aom, !(is_lin_sqrt && marg_data.is_sqrt),
+                                is_lin_sqrt && marg_data.is_sqrt,
+                                apriltag_marg_lin);
+      if (apriltag_marg_lin.used > 0) {
+        if (is_lin_sqrt && marg_data.is_sqrt) {
+          const Eigen::Index old_rows = Q2Jp_or_H.rows();
+          const Eigen::Index add_rows = apriltag_marg_lin.J.rows();
+          Q2Jp_or_H.conservativeResize(old_rows + add_rows, Eigen::NoChange);
+          Q2r_or_b.conservativeResize(old_rows + add_rows);
+          Q2Jp_or_H.bottomRows(add_rows) = apriltag_marg_lin.J;
+          Q2r_or_b.tail(add_rows) = apriltag_marg_lin.r;
+        } else {
+          Q2Jp_or_H += apriltag_marg_lin.H;
+          Q2r_or_b += apriltag_marg_lin.b;
+        }
+      }
+      stats_sums_
+          .add("marg_apriltag_localmap_used",
+               static_cast<double>(apriltag_marg_lin.used))
+          .format("count");
+
       stats_sums_.add("marg_linearize", t_linearize.elapsed()).format("ms");
     }
 
@@ -4370,6 +5169,25 @@ void SqrtKeypointVioEstimator<Scalar_>::marginalize(
         lqr->get_dense_H_b(Q2Jp_or_H_nullspace, Q2r_or_b_nullspace);
       }
 
+      ApriltagLocalMapLinearization apriltag_nullspace_lin;
+      linearizeApriltagLocalMap(aom, !(is_lin_sqrt && marg_data.is_sqrt),
+                                is_lin_sqrt && marg_data.is_sqrt,
+                                apriltag_nullspace_lin);
+      if (apriltag_nullspace_lin.used > 0) {
+        if (is_lin_sqrt && marg_data.is_sqrt) {
+          const Eigen::Index old_rows = Q2Jp_or_H_nullspace.rows();
+          const Eigen::Index add_rows = apriltag_nullspace_lin.J.rows();
+          Q2Jp_or_H_nullspace.conservativeResize(old_rows + add_rows,
+                                                 Eigen::NoChange);
+          Q2r_or_b_nullspace.conservativeResize(old_rows + add_rows);
+          Q2Jp_or_H_nullspace.bottomRows(add_rows) = apriltag_nullspace_lin.J;
+          Q2r_or_b_nullspace.tail(add_rows) = apriltag_nullspace_lin.r;
+        } else {
+          Q2Jp_or_H_nullspace += apriltag_nullspace_lin.H;
+          Q2r_or_b_nullspace += apriltag_nullspace_lin.b;
+        }
+      }
+
       MatX nullspace_sqrt_H_new;
       VecX nullspace_sqrt_b_new;
 
@@ -4424,6 +5242,7 @@ void SqrtKeypointVioEstimator<Scalar_>::marginalize(
       frame_states.erase(id);
       imu_meas.erase(id);
       prev_opt_flow_res.erase(id);
+      apriltag_localmap_observations.erase(id);
     }
 
     for (const int64_t id : states_to_marg_vel_bias) {
@@ -4443,6 +5262,7 @@ void SqrtKeypointVioEstimator<Scalar_>::marginalize(
         frame_poses.erase(pose_it);
       }
       prev_opt_flow_res.erase(id);
+      apriltag_localmap_observations.erase(id);
     }
 
     int64_t oldest_active_t_ns = std::numeric_limits<int64_t>::max();
@@ -4632,6 +5452,7 @@ bool SqrtKeypointVioEstimator<Scalar_>::optimize() {
 
       Scalar error_total = 0;
       VecX Jp_column_norm2;
+      ApriltagLocalMapLinearization apriltag_lin;
 
       {
         // TODO: execution could be done staged
@@ -4642,6 +5463,66 @@ bool SqrtKeypointVioEstimator<Scalar_>::optimize() {
         bool numerically_valid;
         error_total = lqr->linearizeProblem(&numerically_valid);
         stats.add("linearizeProblem", t.reset()).format("ms");
+
+        linearizeApriltagLocalMap(aom, true, false, apriltag_lin);
+        error_total += apriltag_lin.error;
+        stats.add("linearizeApriltagLocalMap", t.reset()).format("ms");
+        stats.add("vio_apriltag_localmap_points",
+                  static_cast<double>(apriltag_localmap_corners.size()))
+            .format("count");
+        stats.add("vio_apriltag_localmap_frames",
+                  static_cast<double>(apriltag_lin.frames))
+            .format("count");
+        stats.add("vio_apriltag_localmap_observations",
+                  static_cast<double>(apriltag_lin.observations))
+            .format("count");
+        stats.add("vio_apriltag_localmap_used",
+                  static_cast<double>(apriltag_lin.used))
+            .format("count");
+        stats.add("vio_apriltag_localmap_gated",
+                  static_cast<double>(apriltag_lin.gated))
+            .format("count");
+        stats.add("vio_apriltag_localmap_project_failed",
+                  static_cast<double>(apriltag_lin.project_failed))
+            .format("count");
+        stats.add("vio_apriltag_localmap_tag_groups",
+                  static_cast<double>(apriltag_lin.tag_groups))
+            .format("count");
+        stats.add("vio_apriltag_localmap_tag_groups_used",
+                  static_cast<double>(apriltag_lin.tag_groups_used))
+            .format("count");
+        stats.add("vio_apriltag_localmap_tag_groups_rejected",
+                  static_cast<double>(apriltag_lin.tag_groups_rejected))
+            .format("count");
+        stats.add("vio_apriltag_localmap_tag_groups_incomplete",
+                  static_cast<double>(apriltag_lin.tag_groups_incomplete))
+            .format("count");
+        double apriltag_reproj_mean_px = 0.0;
+        double apriltag_reproj_p90_px = 0.0;
+        if (!apriltag_lin.reproj_errors_px.empty()) {
+          apriltag_reproj_mean_px =
+              apriltag_lin.reproj_error_sum_px /
+              static_cast<double>(apriltag_lin.reproj_errors_px.size());
+          std::vector<double> sorted_reproj = apriltag_lin.reproj_errors_px;
+          std::sort(sorted_reproj.begin(), sorted_reproj.end());
+          const size_t p90_idx = std::min(
+              sorted_reproj.size() - 1,
+              static_cast<size_t>(0.9 * static_cast<double>(sorted_reproj.size())));
+          apriltag_reproj_p90_px = sorted_reproj[p90_idx];
+        }
+        stats.add("vio_apriltag_localmap_reproj_mean_px",
+                  apriltag_reproj_mean_px)
+            .format("px");
+        stats.add("vio_apriltag_localmap_reproj_p90_px",
+                  apriltag_reproj_p90_px)
+            .format("px");
+        stats.add("vio_apriltag_localmap_reproj_max_px",
+                  apriltag_lin.reproj_error_max_px)
+            .format("px");
+        stats.add("vio_apriltag_localmap_error",
+                  static_cast<double>(apriltag_lin.error))
+            .format("none");
+
         if (!numerically_valid) {
           std::unordered_set<KeypointId> failed_landmarks;
           const size_t num_failed =
@@ -4758,6 +5639,10 @@ bool SqrtKeypointVioEstimator<Scalar_>::optimize() {
           VecX b;
 
           lqr->get_dense_H_b(H, b);
+          if (apriltag_lin.used > 0) {
+            H += apriltag_lin.H;
+            b += apriltag_lin.b;
+          }
 
           stats.add("get_dense_H_b", t.reset()).format("ms");
 
@@ -4800,6 +5685,7 @@ bool SqrtKeypointVioEstimator<Scalar_>::optimize() {
 
           Timer t;
           l_diff = lqr->backSubstitute(inc);
+          l_diff += computeApriltagLocalMapModelCostChange(apriltag_lin, inc);
           stats.add("backSubstitute", t.reset()).format("ms");
         }
 
@@ -4840,6 +5726,11 @@ bool SqrtKeypointVioEstimator<Scalar_>::optimize() {
 
           after_update_vision_and_inertial_error +=
               after_update_imu_error + after_bg_error + after_ba_error;
+
+          ApriltagLocalMapLinearization apriltag_after_update;
+          linearizeApriltagLocalMap(aom, false, false, apriltag_after_update);
+          after_update_vision_and_inertial_error +=
+              apriltag_after_update.error;
 
           stats.add("computerError2", t.reset()).format("ms");
         }

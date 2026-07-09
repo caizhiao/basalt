@@ -52,10 +52,13 @@ DatasetIoInterfacePtr DatasetIoFactory::getDatasetIo(
   if (dataset_type == "x3_jpeg") {
     return DatasetIoInterfacePtr(new X3JpegIO);
   }
+  if (dataset_type == "x3_mcap") {
+    return DatasetIoInterfacePtr(new X3McapIO);
+  }
   if (dataset_type == "x3") {
     std::cerr << "Dataset type x3 is not built into the X3-only VIO target; "
                  "export .insv files with basalt_x3_export and run with "
-                 "--dataset-type x3_jpeg."
+                 "--dataset-type x3_jpeg, or use --dataset-type x3_mcap for MCAP inputs."
               << std::endl;
   } else {
     std::cerr << "Dataset type " << dataset_type
@@ -75,6 +78,8 @@ DatasetIoInterfacePtr DatasetIoFactory::getDatasetIo(
     return DatasetIoInterfacePtr(new X3IO);
   } else if (dataset_type == "x3_jpeg") {
     return DatasetIoInterfacePtr(new X3JpegIO);
+  } else if (dataset_type == "x3_mcap") {
+    return DatasetIoInterfacePtr(new X3McapIO);
   } else {
     std::cerr << "Dataset type " << dataset_type << " is not supported"
               << std::endl;

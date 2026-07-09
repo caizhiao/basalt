@@ -37,9 +37,11 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 #include <array>
 #include <deque>
 #include <limits>
+#include <map>
 #include <string>
 #include <thread>
 #include <unordered_map>
+#include <vector>
 
 #include <basalt/imu/preintegration.h>
 #include <basalt/utils/time_utils.hpp>
@@ -380,6 +382,56 @@ class SqrtKeypointVioEstimator : public VioEstimatorBase,
     int64_t last_log_t_ns = 0;
   };
 
+  struct ApriltagLocalMapCorner {
+    int tag_id = -1;
+    int corner_idx = -1;
+    Vec3 p_w = Vec3::Zero();
+  };
+
+  struct ApriltagLocalMapObservation {
+    int64_t t_ns = 0;
+    size_t cam_id = 0;
+    int tag_id = -1;
+    int corner_idx = -1;
+    Vec2 corner_px = Vec2::Zero();
+  };
+
+  struct ApriltagLocalMapLinearization {
+    MatX H;
+    VecX b;
+    MatX J;
+    VecX r;
+    Scalar error = 0;
+    size_t frames = 0;
+    size_t observations = 0;
+    size_t used = 0;
+    size_t gated = 0;
+    size_t project_failed = 0;
+    size_t tag_groups = 0;
+    size_t tag_groups_used = 0;
+    size_t tag_groups_rejected = 0;
+    size_t tag_groups_incomplete = 0;
+    double reproj_error_sum_px = 0.0;
+    double reproj_error_max_px = 0.0;
+    std::vector<double> reproj_errors_px;
+  };
+
+  struct ApriltagLocalMapPoseDiagnostics {
+    size_t frames = 0;
+    size_t samples = 0;
+    size_t pnp_failed = 0;
+    size_t pnp_rmse_rejected = 0;
+    size_t projection_failed = 0;
+    double trans_error_sum_m = 0.0;
+    double trans_error_max_m = 0.0;
+    double rot_error_sum_deg = 0.0;
+    double rot_error_max_deg = 0.0;
+    double pnp_rmse_sum_px = 0.0;
+    double pnp_rmse_max_px = 0.0;
+    double pnp_norm_rmse_sum = 0.0;
+    double pnp_norm_rmse_max = 0.0;
+  };
+
   struct InitMetricResult {
     bool accepted = false;
     std::string reject_reason;
@@ -412,6 +464,25 @@ class SqrtKeypointVioEstimator : public VioEstimatorBase,
   void appendInitFrame(const OpticalFlowResult::Ptr& frame);
   void trimInitBuffers(int64_t newest_t_ns);
   void detectInitApriltags(const OpticalFlowResult::Ptr& frame);
+  bool isApriltagCamAllowed(size_t cam_id) const;
+  void buildApriltagLocalMap(const InitApriltagResult& apriltag_result);
+  void writeApriltagLocalMapDebugCsv() const;
+  void appendApriltagLocalMapObservations(
+      const OpticalFlowResult::Ptr& active_opt_flow_meas);
+  void linearizeApriltagLocalMap(
+      const AbsOrderMap& aom, bool build_normal_equations,
+      bool build_sqrt_system, ApriltagLocalMapLinearization& lin) const;
+  Scalar computeApriltagLocalMapModelCostChange(
+      const ApriltagLocalMapLinearization& lin, const VecX& inc) const;
+  bool estimateApriltagT_c_tagFromCorners(
+      size_t cam_id, const std::array<Vec2, 4>& corners_px, SE3& T_c_tag,
+      double& reprojection_rmse_px, double* normalized_rmse = nullptr,
+      int* solution_count = nullptr, int* best_solution_idx = nullptr) const;
+  void computeApriltagCornerVisualization(
+      int64_t t_ns,
+      std::vector<Eigen::aligned_vector<ApriltagCornerVisualization>>&
+          apriltag_corners) const;
+  void updateApriltagLocalMapPoseDiagnostics(int64_t current_t_ns);
   InitQualityStats computeInitQualityStats() const;
   bool computeInitImuMean(double window_s, int64_t t_ns, Vec3& accel_mean,
                           Vec3& gyro_mean, size_t& sample_count) const;
@@ -507,6 +578,12 @@ class SqrtKeypointVioEstimator : public VioEstimatorBase,
   std::deque<InitApriltagObservation> init_apriltag_observations;
   InitApriltagDetectionStats init_apriltag_detection_stats;
   std::shared_ptr<ApriltagDetectionCache> init_apriltag_cache;
+  std::map<std::pair<int, int>, ApriltagLocalMapCorner>
+      apriltag_localmap_corners;
+  Eigen::aligned_map<int, SE3> apriltag_localmap_tag_poses;
+  std::map<int64_t, std::vector<ApriltagLocalMapObservation>>
+      apriltag_localmap_observations;
+  int64_t apriltag_localmap_pose_last_log_t_ns = 0;
   std::vector<char> init_active_cams;
   std::vector<char> backend_active_cams;
   int init_reference_cam = -1;

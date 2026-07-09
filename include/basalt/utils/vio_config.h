@@ -136,6 +136,11 @@ struct VioConfig {
   double vio_init_apriltag_scale_weight;
   std::string vio_init_apriltag_cache_path;
   std::vector<int> vio_init_apriltag_allowed_cams;
+  bool vio_apriltag_localmap_enabled;
+  double vio_apriltag_localmap_obs_std_dev;
+  double vio_apriltag_localmap_huber_thresh;
+  double vio_apriltag_localmap_max_reproj_error_px;
+  double vio_apriltag_localmap_max_pnp_rmse_px;
   int vio_no_overlap_reference_cam;
   int vio_no_overlap_secondary_start_frame;
   bool vio_no_overlap_lock_selected_cam_after_init;
