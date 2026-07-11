@@ -1113,6 +1113,176 @@ def estimate_hand_eye_translation_from_relative_motions(
     return t_x, diagnostics
 
 
+def quaternion_left_matrix(q: np.ndarray) -> np.ndarray:
+    q = np.asarray(q, dtype=np.float64)
+    if q.shape != (4,):
+        raise ValueError("quaternion must have shape (4,)")
+    x, y, z, w = q
+    return np.array(
+        [
+            [w, -z, y, x],
+            [z, w, -x, y],
+            [-y, x, w, z],
+            [-x, -y, -z, w],
+        ],
+        dtype=np.float64,
+    )
+
+
+def quaternion_right_matrix(q: np.ndarray) -> np.ndarray:
+    q = np.asarray(q, dtype=np.float64)
+    if q.shape != (4,):
+        raise ValueError("quaternion must have shape (4,)")
+    x, y, z, w = q
+    return np.array(
+        [
+            [w, z, -y, x],
+            [-z, w, x, y],
+            [y, -x, w, z],
+            [-x, -y, -z, w],
+        ],
+        dtype=np.float64,
+    )
+
+
+def hand_eye_rotation_residuals_deg(
+    vio_motions: Sequence[np.ndarray],
+    gt_motions: Sequence[np.ndarray],
+    r_vio_body_to_gt_body: np.ndarray,
+) -> np.ndarray:
+    if len(vio_motions) != len(gt_motions):
+        raise ValueError("VIO and GT motion pair counts differ")
+    residuals: List[float] = []
+    for vio_rel, gt_rel in zip(vio_motions, gt_motions):
+        r_a = vio_rel[:3, :3]
+        r_b = gt_rel[:3, :3]
+        r_err = (r_a @ r_vio_body_to_gt_body).T @ (
+            r_vio_body_to_gt_body @ r_b
+        )
+        residuals.append(float(math.degrees(rot_angle_rad(r_err))))
+    return np.array(residuals, dtype=np.float64)
+
+
+def estimate_hand_eye_rotation_from_relative_motions(
+    vio_motions: Sequence[np.ndarray],
+    gt_motions: Sequence[np.ndarray],
+    initial_rotation: Optional[np.ndarray] = None,
+) -> Tuple[np.ndarray, Dict[str, object]]:
+    if len(vio_motions) != len(gt_motions):
+        raise ValueError("VIO and GT motion pair counts differ")
+    if len(vio_motions) < 3:
+        raise RuntimeError("not enough relative motion pairs to estimate hand-eye rotation")
+
+    normal_matrix = np.zeros((4, 4), dtype=np.float64)
+    for vio_rel, gt_rel in zip(vio_motions, gt_motions):
+        q_a = rot_to_quat(vio_rel[:3, :3])
+        q_b = rot_to_quat(gt_rel[:3, :3])
+        if q_a[3] < 0.0:
+            q_a *= -1.0
+        if q_b[3] < 0.0:
+            q_b *= -1.0
+        constraint = quaternion_left_matrix(q_a) - quaternion_right_matrix(q_b)
+        normal_matrix += constraint.T @ constraint
+
+    if not np.all(np.isfinite(normal_matrix)):
+        raise RuntimeError("non-finite hand-eye rotation normal matrix")
+    eigenvalues, eigenvectors = np.linalg.eigh(normal_matrix)
+    if not np.all(np.isfinite(eigenvalues)) or not np.all(np.isfinite(eigenvectors)):
+        raise RuntimeError("non-finite hand-eye rotation eigensystem")
+    largest_eigenvalue = max(float(eigenvalues[-1]), np.finfo(np.float64).eps)
+    observability_ratio = float(eigenvalues[1] / largest_eigenvalue)
+    if observability_ratio <= 1e-8:
+        raise RuntimeError(
+            "hand-eye rotation is unobservable: "
+            f"second-smallest-to-largest eigenvalue ratio={observability_ratio:.3g}"
+        )
+
+    q_x = np.array(eigenvectors[:, 0], dtype=np.float64, copy=True)
+    q_norm = float(np.linalg.norm(q_x))
+    if q_norm <= np.finfo(np.float64).eps:
+        raise RuntimeError("zero-length hand-eye rotation quaternion")
+    q_x /= q_norm
+    if q_x[3] < 0.0:
+        q_x *= -1.0
+    refined_rotation = quat_to_rot(q_x)
+    refined_residuals = hand_eye_rotation_residuals_deg(
+        vio_motions, gt_motions, refined_rotation
+    )
+    diagnostics: Dict[str, object] = {
+        "solver": "quaternion_left_right_eigen",
+        "normal_matrix_eigenvalues": [float(v) for v in eigenvalues],
+        "observability_ratio": observability_ratio,
+        "weak_observability_threshold": 1e-4,
+        "unobservable_threshold": 1e-8,
+        "weakly_observable": observability_ratio <= 1e-4,
+        "refined_motion_rotation_residual_deg": value_stats(refined_residuals),
+    }
+    if initial_rotation is not None:
+        initial_residuals = hand_eye_rotation_residuals_deg(
+            vio_motions, gt_motions, initial_rotation
+        )
+        diagnostics["initial_motion_rotation_residual_deg"] = value_stats(
+            initial_residuals
+        )
+        diagnostics["rotation_change_deg"] = float(
+            math.degrees(rot_angle_rad(initial_rotation.T @ refined_rotation))
+        )
+    return refined_rotation, diagnostics
+
+
+def refine_hand_eye_transforms(
+    vio_poses: np.ndarray,
+    gt_poses: np.ndarray,
+    vio_motions: Sequence[np.ndarray],
+    gt_motions: Sequence[np.ndarray],
+    align_start_idx: int,
+    align_end_idx: int,
+    initial_rotation: Optional[np.ndarray] = None,
+) -> Tuple[np.ndarray, np.ndarray, Dict[str, object]]:
+    if align_start_idx < 0 or align_end_idx < align_start_idx:
+        raise ValueError("invalid refined hand-eye alignment window")
+    if align_end_idx >= len(vio_poses) or align_end_idx >= len(gt_poses):
+        raise ValueError("refined hand-eye alignment window exceeds pose range")
+
+    refined_rotation, rotation_diagnostics = (
+        estimate_hand_eye_rotation_from_relative_motions(
+            vio_motions, gt_motions, initial_rotation
+        )
+    )
+    refined_translation, translation_diagnostics = (
+        estimate_hand_eye_translation_from_relative_motions(
+            vio_motions, gt_motions, refined_rotation
+        )
+    )
+    body_transform = make_hand_eye_transform(refined_rotation, refined_translation)
+    local_poses = vio_poses @ body_transform
+    alignment_indices = range(align_start_idx, align_end_idx + 1)
+    world_rotation = average_rotations(
+        [
+            gt_poses[i, :3, :3] @ local_poses[i, :3, :3].T
+            for i in alignment_indices
+        ]
+    )
+    local_positions = local_poses[align_start_idx : align_end_idx + 1, :3, 3]
+    gt_positions = gt_poses[align_start_idx : align_end_idx + 1, :3, 3]
+    world_translation = np.mean(
+        gt_positions - (world_rotation @ local_positions.T).T, axis=0
+    )
+    world_transform = make_transform(world_rotation, world_translation)
+    diagnostics = {
+        "rotation_solver": rotation_diagnostics,
+        "translation_solver": translation_diagnostics,
+        "world_alignment": {
+            "rotation_source": "absolute_attitude_average",
+            "translation_source": "mean_position_residual",
+            "start_index": int(align_start_idx),
+            "end_index": int(align_end_idx),
+            "sample_count": int(align_end_idx - align_start_idx + 1),
+        },
+    }
+    return world_transform, body_transform, diagnostics
+
+
 def make_hand_eye_transform(
     r_vio_body_to_gt_body: np.ndarray, t_vio_body_to_gt_body: np.ndarray
 ) -> np.ndarray:
@@ -1201,10 +1371,12 @@ def format_core_metrics_table(rows: Sequence[Dict[str, object]]) -> str:
 
 
 def write_core_metrics_table(
-    output_dir: Path, rows: Sequence[Dict[str, object]]
+    output_dir: Path,
+    rows: Sequence[Dict[str, object]],
+    stem: str = "hand_eye",
 ) -> Dict[str, str]:
-    csv_path = output_dir / "hand_eye_core_metrics.csv"
-    md_path = output_dir / "hand_eye_core_metrics.md"
+    csv_path = output_dir / f"{stem}_core_metrics.csv"
+    md_path = output_dir / f"{stem}_core_metrics.md"
     with csv_path.open("w", newline="", encoding="utf-8") as f:
         writer = csv.writer(f)
         writer.writerow(
@@ -1361,6 +1533,7 @@ def evaluate_trajectory(
         }
 
     hand_eye_summary = {"enabled": False}
+    refined_hand_eye_summary = {"enabled": False}
     hand_eye_positions: Optional[np.ndarray] = None
     hand_eye_ate_translation: Optional[np.ndarray] = None
     if estimate_hand_eye:
@@ -1576,6 +1749,261 @@ def evaluate_trajectory(
                 write_core_metrics_table(output_dir, core_metric_rows)
             )
 
+        refined_invalid_reasons: List[str] = []
+        refined_quality_warnings: List[str] = []
+        refined_diagnostics: Dict[str, object] = {}
+        try:
+            refined_world_transform, refined_body_transform, refined_diagnostics = (
+                refine_hand_eye_transforms(
+                    vio_poses,
+                    gt_poses,
+                    he_vio_motions,
+                    he_gt_motions,
+                    align_start_local,
+                    align_end_local,
+                    hand_eye_attitude_rotation,
+                )
+            )
+        except (RuntimeError, ValueError, np.linalg.LinAlgError) as exc:
+            refined_hand_eye_summary = {
+                "enabled": True,
+                "valid": False,
+                "invalid_reasons": [str(exc)],
+                "quality": {
+                    "status": "invalid",
+                    "warnings": [],
+                    "used_pair_ratio": used_pair_ratio,
+                    "quick_checks": {
+                        "used_pair_count": used_pairs,
+                        "candidate_pair_count": candidate_pairs,
+                    },
+                },
+                "scope": hand_eye_scope,
+                "motion_pair_diagnostics": he_pair_diag,
+                "estimation_diagnostics": refined_diagnostics,
+                "outputs": {},
+            }
+        else:
+            refined_body_translation = refined_body_transform[:3, 3]
+            refined_translation_norm = float(np.linalg.norm(refined_body_translation))
+            refined_local_poses = vio_poses @ refined_body_transform
+            refined_vio_poses = apply_transform_to_poses(
+                refined_world_transform, refined_local_poses
+            )
+            refined_positions = refined_vio_poses[:, :3, 3]
+            refined_ate_translation, refined_ate_rotation_deg = pose_error_arrays(
+                gt_poses, refined_vio_poses
+            )
+            refined_ate_translation_stats = value_stats(refined_ate_translation)
+            refined_ate_rotation_stats = value_stats(refined_ate_rotation_deg)
+            refined_rpe_time = rpe_metrics(
+                eval_gt_t, gt_poses, refined_vio_poses, rpe_deltas_s
+            )
+            refined_rpe_distance = rpe_distance_metrics(
+                gt_distance,
+                gt_poses,
+                refined_vio_poses,
+                rpe_distance_segments_m,
+            )
+            refined_final_error = float(
+                np.linalg.norm(refined_positions[-1] - eval_gt_positions[-1])
+            )
+            refined_tum_path = output_dir / "refined_hand_eye_aligned_vio.tum"
+            write_tum_trajectory(refined_tum_path, eval_gt_t, refined_vio_poses)
+
+            rotation_solver_diag = refined_diagnostics.get("rotation_solver", {})
+            translation_solver_diag = refined_diagnostics.get(
+                "translation_solver", {}
+            )
+            observability_ratio = rotation_solver_diag.get("observability_ratio")
+            refined_rotation_residual = rotation_solver_diag.get(
+                "refined_motion_rotation_residual_deg", {}
+            )
+            initial_rotation_residual = rotation_solver_diag.get(
+                "initial_motion_rotation_residual_deg", {}
+            )
+            refined_rotation_residual_rmse = (
+                safe_rmse(refined_rotation_residual)
+                if isinstance(refined_rotation_residual, dict)
+                else None
+            )
+            initial_rotation_residual_rmse = (
+                safe_rmse(initial_rotation_residual)
+                if isinstance(initial_rotation_residual, dict)
+                else None
+            )
+            refined_linear_rank = translation_solver_diag.get("linear_rank")
+            refined_condition_number = translation_solver_diag.get(
+                "linear_condition_number"
+            )
+            refined_translation_residual = translation_solver_diag.get(
+                "translation_residual_m", {}
+            )
+            refined_translation_residual_rmse = (
+                safe_rmse(refined_translation_residual)
+                if isinstance(refined_translation_residual, dict)
+                else None
+            )
+
+            refined_valid = True
+            if used_pairs < 30:
+                refined_valid = False
+                refined_invalid_reasons.append(
+                    f"only {used_pairs} usable hand-eye motion pairs"
+                )
+            if refined_linear_rank is not None and int(refined_linear_rank) < 3:
+                refined_valid = False
+                refined_invalid_reasons.append(
+                    "refined hand-eye translation system rank is "
+                    f"{refined_linear_rank}, expected 3"
+                )
+            if refined_translation_norm > hand_eye_max_translation_m:
+                refined_valid = False
+                refined_invalid_reasons.append(
+                    f"estimated translation norm {refined_translation_norm:.6f} m exceeds "
+                    f"--hand-eye-max-translation-m {hand_eye_max_translation_m:.6f} m"
+                )
+            if used_pair_ratio < 0.2:
+                refined_quality_warnings.append(
+                    f"low usable motion-pair ratio {used_pair_ratio:.3f}; "
+                    "check motion excitation or min rotation threshold"
+                )
+            if rotation_solver_diag.get("weakly_observable"):
+                refined_quality_warnings.append(
+                    "weakly observable hand-eye rotation system: "
+                    f"observability_ratio={float(observability_ratio):.3g}"
+                )
+            if (
+                refined_condition_number is not None
+                and float(refined_condition_number) > 100.0
+            ):
+                refined_quality_warnings.append(
+                    "ill-conditioned refined hand-eye translation system: "
+                    f"condition_number={float(refined_condition_number):.3g}"
+                )
+            if (
+                refined_rotation_residual_rmse is not None
+                and refined_rotation_residual_rmse > 5.0
+            ):
+                refined_quality_warnings.append(
+                    "large refined hand-eye rotation motion residual rmse "
+                    f"{refined_rotation_residual_rmse:.3f} deg"
+                )
+            if (
+                refined_translation_residual_rmse is not None
+                and refined_translation_residual_rmse > 0.05
+            ):
+                refined_quality_warnings.append(
+                    "large refined hand-eye translation residual rmse "
+                    f"{refined_translation_residual_rmse:.3f} m"
+                )
+            if refined_translation_norm > 0.8 * hand_eye_max_translation_m:
+                refined_quality_warnings.append(
+                    f"refined hand-eye translation norm {refined_translation_norm:.3f} m "
+                    f"is close to max threshold {hand_eye_max_translation_m:.3f} m"
+                )
+
+            refined_rpe_time_delta: Dict[str, object] = {}
+            for key in sorted(set(hand_eye_rpe_time) & set(refined_rpe_time)):
+                refined_rpe_time_delta[key] = {
+                    "translation_m": rmse_delta(
+                        hand_eye_rpe_time[key]["translation_m"],
+                        refined_rpe_time[key]["translation_m"],
+                    ),
+                    "rotation_deg": rmse_delta(
+                        hand_eye_rpe_time[key]["rotation_deg"],
+                        refined_rpe_time[key]["rotation_deg"],
+                    ),
+                }
+            refined_rpe_distance_delta: Dict[str, object] = {}
+            for key in sorted(set(hand_eye_rpe_distance) & set(refined_rpe_distance)):
+                refined_rpe_distance_delta[key] = {
+                    "translation_m": rmse_delta(
+                        hand_eye_rpe_distance[key]["translation_m"],
+                        refined_rpe_distance[key]["translation_m"],
+                    ),
+                    "rotation_deg": rmse_delta(
+                        hand_eye_rpe_distance[key]["rotation_deg"],
+                        refined_rpe_distance[key]["rotation_deg"],
+                    ),
+                }
+            refined_quality_status = (
+                "invalid"
+                if not refined_valid
+                else ("warning" if refined_quality_warnings else "ok")
+            )
+            refined_hand_eye_summary = {
+                "enabled": True,
+                "valid": refined_valid,
+                "invalid_reasons": refined_invalid_reasons,
+                "quality": {
+                    "status": refined_quality_status,
+                    "warnings": refined_quality_warnings,
+                    "used_pair_ratio": used_pair_ratio,
+                    "baseline_comparison": {
+                        "ate_translation_rmse_delta_m": rmse_delta(
+                            hand_eye_ate_translation_stats,
+                            refined_ate_translation_stats,
+                        ),
+                        "ate_rotation_rmse_delta_deg": rmse_delta(
+                            hand_eye_ate_rotation_stats, refined_ate_rotation_stats
+                        ),
+                        "rpe_time_rmse_delta": refined_rpe_time_delta,
+                        "rpe_distance_rmse_delta": refined_rpe_distance_delta,
+                    },
+                    "quick_checks": {
+                        "translation_norm_m": refined_translation_norm,
+                        "max_translation_m": hand_eye_max_translation_m,
+                        "linear_rank": refined_linear_rank,
+                        "linear_condition_number": refined_condition_number,
+                        "observability_ratio": observability_ratio,
+                        "initial_rotation_residual_rmse_deg": initial_rotation_residual_rmse,
+                        "refined_rotation_residual_rmse_deg": refined_rotation_residual_rmse,
+                        "translation_residual_rmse_m": refined_translation_residual_rmse,
+                        "used_pair_count": used_pairs,
+                        "candidate_pair_count": candidate_pairs,
+                    },
+                },
+                "scope": hand_eye_scope,
+                "world_alignment_scope": "align_window",
+                "transform_convention": (
+                    "T_gt_world_from_gt_body = T_gt_vio_hand_eye_se3 @ "
+                    "T_vio_world_from_vio_body @ T_vio_body_to_gt_body"
+                ),
+                "T_gt_vio_hand_eye_se3": matrix_to_list(refined_world_transform),
+                "T_vio_body_to_gt_body": matrix_to_list(refined_body_transform),
+                "translation_m": [float(v) for v in refined_body_translation],
+                "translation_norm_m": refined_translation_norm,
+                "max_translation_m": hand_eye_max_translation_m,
+                "motion_pair_diagnostics": he_pair_diag,
+                "estimation_diagnostics": refined_diagnostics,
+                "ate_translation_m": refined_ate_translation_stats,
+                "ate_rotation_deg": refined_ate_rotation_stats,
+                "rpe_time": refined_rpe_time,
+                "rpe_distance": refined_rpe_distance,
+                "final_drift": {
+                    "translation_error_m": refined_final_error,
+                    "percentage_of_gt_path": float(
+                        100.0 * refined_final_error / gt_len
+                    )
+                    if gt_len > 0.0
+                    else None,
+                },
+                "outputs": {"aligned_vio_tum": str(refined_tum_path)},
+            }
+            refined_core_metric_rows = hand_eye_core_metric_rows(
+                refined_hand_eye_summary
+            )
+            if refined_core_metric_rows:
+                refined_hand_eye_summary["core_metrics"] = refined_core_metric_rows
+                refined_hand_eye_summary["outputs"].update(
+                    write_core_metrics_table(
+                        output_dir,
+                        refined_core_metric_rows,
+                        stem="refined_hand_eye",
+                    )
+                )
+
     se3_final_error = float(np.linalg.norm(aligned_vio_positions[-1] - eval_gt_positions[-1]))
     sim3_final_error = float(np.linalg.norm(sim3_positions[-1] - eval_gt_positions[-1]))
     samples_path = output_dir / "trajectory_eval_samples.csv"
@@ -1720,7 +2148,9 @@ def evaluate_trajectory(
             "when enabled, VIO positions are scale-aligned to GT from overlapping path lengths before distance-window selection; "
             "VIO poses are aligned to GT with an SE3 Umeyama transform estimated from an initial distance window; "
             "ATE/RPE are evaluated after this SE3 alignment and optional right-side attitude-frame alignment, "
-            "without camera-robot hand-eye translation estimation"
+            "without camera-robot hand-eye translation estimation; parallel hand-eye diagnostics include the "
+            "existing alternating alignment and a relative-motion rotation refinement followed by world-frame "
+            "attitude and translation alignment on the initial distance window"
         ),
         "scale_alignment": {
             "enabled": align_scale,
@@ -1765,6 +2195,7 @@ def evaluate_trajectory(
             },
         },
         "hand_eye_alignment": hand_eye_summary,
+        "refined_hand_eye_alignment": refined_hand_eye_summary,
         "sim3_diagnostic": {
             "scale": sim3_scale,
             "R_gt_vio_sim3": matrix_to_list(sim3_r),

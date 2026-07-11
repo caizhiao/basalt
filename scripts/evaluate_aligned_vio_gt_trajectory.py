@@ -222,6 +222,66 @@ def main() -> None:
             print(f"hand_eye_warning: {warning}")
         for reason in hand_eye.get("invalid_reasons", []):
             print(f"hand_eye_invalid_reason: {reason}")
+    refined_hand_eye = trajectory_eval_summary.get(
+        "refined_hand_eye_alignment", {"enabled": False}
+    )
+    if refined_hand_eye.get("enabled"):
+        quality = refined_hand_eye.get("quality", {})
+        quick_checks = quality.get("quick_checks", {})
+        print(f"refined_hand_eye_valid: {refined_hand_eye['valid']}")
+        print(
+            "refined_hand_eye_quality_status: "
+            f"{quality.get('status', 'unknown')}"
+        )
+        translation_norm = refined_hand_eye.get("translation_norm_m")
+        if translation_norm is not None:
+            print(
+                "refined_hand_eye_translation_norm_m: "
+                f"{float(translation_norm):.6f}"
+            )
+        ate_translation = refined_hand_eye.get("ate_translation_m", {})
+        if isinstance(ate_translation, dict) and ate_translation.get("rmse") is not None:
+            print(
+                "refined_hand_eye_ate_translation_rmse_m: "
+                f"{float(ate_translation['rmse']):.6f}"
+            )
+        print(
+            "refined_hand_eye_used_pair_count: "
+            f"{quick_checks.get('used_pair_count')}"
+        )
+        print(
+            "refined_hand_eye_condition_number: "
+            f"{quick_checks.get('linear_condition_number')}"
+        )
+        print(
+            "refined_hand_eye_observability_ratio: "
+            f"{quick_checks.get('observability_ratio')}"
+        )
+        print(
+            "refined_hand_eye_rotation_residual_rmse_deg: "
+            f"{quick_checks.get('initial_rotation_residual_rmse_deg')} -> "
+            f"{quick_checks.get('refined_rotation_residual_rmse_deg')}"
+        )
+        core_metrics = refined_hand_eye.get("core_metrics", [])
+        if core_metrics:
+            print("refined_hand_eye_core_metrics:")
+            print(align.format_core_metrics_table(core_metrics))
+            outputs = refined_hand_eye.get("outputs", {})
+            if isinstance(outputs, dict):
+                if outputs.get("core_metrics_csv"):
+                    print(
+                        "refined_hand_eye_core_metrics_csv: "
+                        f"{outputs['core_metrics_csv']}"
+                    )
+                if outputs.get("core_metrics_md"):
+                    print(
+                        "refined_hand_eye_core_metrics_md: "
+                        f"{outputs['core_metrics_md']}"
+                    )
+        for warning in quality.get("warnings", []):
+            print(f"refined_hand_eye_warning: {warning}")
+        for reason in refined_hand_eye.get("invalid_reasons", []):
+            print(f"refined_hand_eye_invalid_reason: {reason}")
     print(f"trajectory_eval_summary: {trajectory_eval_summary['summary_json']}")
 
 

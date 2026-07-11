@@ -618,6 +618,7 @@ int main(int argc, char** argv) {
   size_t gui_vis_history_arg = gui_vis_history;
   int x3_cam_index = 0;
   double x3_resize_ratio = 0.25;
+  int x3_downsample = 2;
   std::string x3_mcap_sensor_group;
   std::string x3_mcap_camera_order = "front,back";
   double x3_mcap_resize_ratio = 0.375;
@@ -682,6 +683,8 @@ int main(int argc, char** argv) {
                  "X3 physical lens index to read for dataset-type x3 or x3_jpeg (0 or 1; -1 means all cameras for x3_jpeg).");
   app.add_option("--x3-resize-ratio", x3_resize_ratio,
                  "Image resize ratio for dataset-type x3; default 0.25 gives 720x720 for 2880x2880 input.");
+  app.add_option("--x3-downsample", x3_downsample,
+                 "Keep every Nth X3 image frame before VIO; default 2 halves the image input frame rate. Use 1 to disable.");
   app.add_option("--x3-mcap-sensor-group", x3_mcap_sensor_group,
                  "Required for dataset-type x3_mcap: left or right sensor group.");
   app.add_option("--x3-mcap-camera-order", x3_mcap_camera_order,
@@ -723,6 +726,11 @@ int main(int argc, char** argv) {
     app.parse(argc, argv);
   } catch (const CLI::ParseError& e) {
     return app.exit(e);
+  }
+
+  if (x3_downsample < 1) {
+    std::cerr << "--x3-downsample must be >= 1" << std::endl;
+    return 1;
   }
 
   if (x3_remap_model != "none") {
@@ -830,6 +838,7 @@ int main(int argc, char** argv) {
       basalt::X3IO::Options x3_options;
       x3_options.cam_index = x3_cam_index;
       x3_options.resize_ratio = x3_resize_ratio;
+      x3_options.downsample = x3_downsample;
       x3_options.time_reference = x3_time_reference;
       x3_options.cam_time_offset_ns = x3_cam_time_offset_ns;
       x3_options.remap_model = x3_remap_model;
@@ -851,6 +860,7 @@ int main(int argc, char** argv) {
       basalt::X3IO::setOptions(x3_options);
     } else if (dataset_type == "x3_jpeg") {
       basalt::X3JpegIO::Options x3_jpeg_options;
+      x3_jpeg_options.downsample = x3_downsample;
       std::vector<int> selected_physical_cams;
       if (x3_cam_index >= 0) {
         select_single_camera_calibration(static_cast<size_t>(x3_cam_index));
@@ -894,6 +904,7 @@ int main(int argc, char** argv) {
       x3_mcap_options.sensor_group = x3_mcap_sensor_group;
       x3_mcap_options.camera_order = parseX3McapCameraOrder(x3_mcap_camera_order);
       x3_mcap_options.resize_ratio = x3_mcap_resize_ratio;
+      x3_mcap_options.downsample = x3_downsample;
       x3_mcap_options.cache_dir = x3_mcap_cache_dir;
       x3_mcap_options.expected_resolutions = calib.resolution;
       x3_mcap_options.start_frame_index = start_frame;

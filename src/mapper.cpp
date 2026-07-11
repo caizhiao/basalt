@@ -36,6 +36,7 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 #include <algorithm>
 #include <chrono>
 #include <iostream>
+#include <stdexcept>
 #include <thread>
 
 #include <sophus/se3.hpp>
@@ -58,6 +59,7 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 #include <basalt/spline/se3_spline.h>
 #include <basalt/utils/filesystem.h>
 #include <basalt/utils/imu_types.h>
+#include <basalt/utils/mapper_trajectory.h>
 #include <basalt/utils/nfr.h>
 #include <basalt/utils/vis_utils.h>
 #include <basalt/vi_estimator/nfr_mapper.h>
@@ -88,6 +90,12 @@ std::map<int64_t, basalt::MargData::Ptr> marg_data;
 Eigen::aligned_vector<Eigen::Vector3d> edges_vis;
 Eigen::aligned_vector<Eigen::Vector3d> roll_pitch_vis;
 Eigen::aligned_vector<Eigen::Vector3d> rel_edges_vis;
+Eigen::aligned_vector<Eigen::Vector3d> keyframe_trajectory_vis;
+Eigen::aligned_vector<Eigen::Vector3d> full_rate_trajectory_vis;
+basalt::PoseTrajectory vio_trajectory;
+basalt::PoseTrajectory full_rate_trajectory;
+basalt::fs::path trajectory_output_dir;
+std::string vio_trajectory_path;
 
 void draw_image_overlay(pangolin::View& v, size_t cam_id);
 void draw_scene();
@@ -106,6 +114,11 @@ void match();
 void tracks();
 void optimize();
 void filter();
+void loadVioTrajectory();
+void invalidateFullRateTrajectory();
+void recoverFullRateTrajectory();
+void recoverFullRateTrajectoryButton();
+void saveFullRateTrajectory(bool tum_format);
 void saveTrajectoryButton();
 
 constexpr int UI_WIDTH = 200;
@@ -127,6 +140,9 @@ pangolin::Var<int> num_opt_iter("ui.num_opt_iter", 10, 0, 20);
 pangolin::Var<bool> show_gt("ui.show_gt", true, true);
 pangolin::Var<bool> show_edges("ui.show_edges", true, true);
 pangolin::Var<bool> show_points("ui.show_points", true, true);
+pangolin::Var<bool> show_keyframe_trajectory("ui.show_keyframe_trajectory",
+                                             true, true);
+pangolin::Var<bool> show_full_trajectory("ui.show_full_trajectory", true, true);
 
 using Button = pangolin::Var<std::function<void(void)>>;
 
@@ -138,6 +154,8 @@ Button optimize_btn("ui.optimize", &optimize);
 pangolin::Var<double> outlier_threshold("ui.outlier_threshold", 3.0, 0.01, 10);
 
 Button filter_btn("ui.filter", &filter);
+Button recover_full_traj_btn("ui.recover_full_trajectory",
+                             &recoverFullRateTrajectoryButton);
 Button align_btn("ui.aling_se3", &alignButton);
 
 pangolin::Var<bool> euroc_fmt("ui.euroc_fmt", true, true);
@@ -176,6 +194,14 @@ int main(int argc, char** argv) {
 
   if (!config_path.empty()) {
     vio_config.load(config_path);
+  }
+
+  try {
+    loadVioTrajectory();
+  } catch (const std::exception& e) {
+    std::cerr << "Failed to load full-rate VIO trajectory: " << e.what()
+              << std::endl;
+    if (!show_gui) return 1;
   }
 
   load_data(cam_calib_path, marg_data_path);
@@ -344,6 +370,15 @@ int main(int argc, char** argv) {
     filter();
     optimize();
 
+    try {
+      recoverFullRateTrajectory();
+      saveFullRateTrajectory(true);
+    } catch (const std::exception& e) {
+      std::cerr << "Failed to recover full-rate mapper trajectory: " << e.what()
+                << std::endl;
+      return 1;
+    }
+
     auto time_end = std::chrono::high_resolution_clock::now();
 
     if (!result_path.empty()) {
@@ -364,6 +399,84 @@ int main(int argc, char** argv) {
   }
 
   return 0;
+}
+
+void loadVioTrajectory() {
+  const basalt::fs::path marg_dir =
+      basalt::fs::canonical(basalt::fs::path(marg_data_path));
+  trajectory_output_dir = marg_dir.parent_path();
+  vio_trajectory_path = (trajectory_output_dir / "trajectory.txt").string();
+  vio_trajectory = basalt::loadTumTrajectory(vio_trajectory_path);
+  std::cout << "Loaded " << vio_trajectory.size()
+            << " full-rate VIO poses from " << vio_trajectory_path << std::endl;
+}
+
+void invalidateFullRateTrajectory() {
+  full_rate_trajectory.clear();
+  full_rate_trajectory_vis.clear();
+}
+
+void recoverFullRateTrajectory() {
+  if (vio_trajectory.empty()) {
+    throw std::runtime_error("VIO trajectory is not available at " +
+                             vio_trajectory_path);
+  }
+
+  basalt::PoseTrajectory optimized_keyframes;
+  optimized_keyframes.reserve(nrf_mapper->getFramePoses().size());
+  for (const auto& kv : nrf_mapper->getFramePoses()) {
+    basalt::TimedPose pose;
+    pose.t_ns = kv.first;
+    pose.T_w_i = kv.second.getPose();
+    optimized_keyframes.emplace_back(std::move(pose));
+  }
+
+  size_t num_anchors_used = 0;
+  full_rate_trajectory = basalt::recoverFullRateTrajectory(
+      vio_trajectory, optimized_keyframes,
+      basalt::kMapperTrajectoryTimestampToleranceNs, &num_anchors_used);
+  full_rate_trajectory_vis.clear();
+  full_rate_trajectory_vis.reserve(full_rate_trajectory.size());
+  for (const basalt::TimedPose& pose : full_rate_trajectory) {
+    full_rate_trajectory_vis.emplace_back(pose.T_w_i.translation());
+  }
+
+  const double duration_s =
+      (full_rate_trajectory.back().t_ns - full_rate_trajectory.front().t_ns) *
+      1e-9;
+  const double rate_hz =
+      duration_s > 0 ? (full_rate_trajectory.size() - 1) / duration_s : 0;
+  std::cout << "Recovered full-rate mapper trajectory: "
+            << full_rate_trajectory.size() << " poses, " << num_anchors_used
+            << " keyframe anchors (" << optimized_keyframes.size()
+            << " mapper keyframes), " << rate_hz << " Hz" << std::endl;
+}
+
+void recoverFullRateTrajectoryButton() {
+  try {
+    recoverFullRateTrajectory();
+  } catch (const std::exception& e) {
+    invalidateFullRateTrajectory();
+    std::cerr << "Failed to recover full-rate mapper trajectory: " << e.what()
+              << std::endl;
+  }
+}
+
+void saveFullRateTrajectory(bool tum_format) {
+  if (full_rate_trajectory.empty()) {
+    throw std::runtime_error("Full-rate trajectory has not been recovered");
+  }
+
+  const basalt::fs::path output_path =
+      trajectory_output_dir / (tum_format ? "mapper_full_trajectory.txt"
+                                          : "mapper_full_trajectory.csv");
+  if (tum_format) {
+    basalt::saveTumTrajectory(output_path.string(), full_rate_trajectory);
+  } else {
+    basalt::saveEurocTrajectory(output_path.string(), full_rate_trajectory);
+  }
+  std::cout << "Saved full-rate mapper trajectory in " << output_path.string()
+            << std::endl;
 }
 
 void draw_image_overlay(pangolin::View& v, size_t view_id) {
@@ -523,8 +636,23 @@ void draw_scene() {
   glColor3f(1.0, 0.0, 0.0);
   if (show_edges) pangolin::glDrawLines(rel_edges_vis);
 
-  for (const auto& kv : nrf_mapper->getFramePoses()) {
-    pangolin::glDrawAxis(kv.second.getPose().matrix(), 0.1);
+  glLineWidth(3);
+  glColor3f(0.0, 0.75, 1.0);
+  if (show_full_trajectory && !full_rate_trajectory_vis.empty()) {
+    pangolin::glDrawLineStrip(full_rate_trajectory_vis);
+  }
+
+  glLineWidth(2);
+  glColor3f(1.0, 0.65, 0.0);
+  if (show_keyframe_trajectory && !keyframe_trajectory_vis.empty()) {
+    pangolin::glDrawLineStrip(keyframe_trajectory_vis);
+  }
+  glLineWidth(1);
+
+  if (show_keyframe_trajectory) {
+    for (const auto& kv : nrf_mapper->getFramePoses()) {
+      pangolin::glDrawAxis(kv.second.getPose().matrix(), 0.1);
+    }
   }
 
   pangolin::glDrawAxis(Sophus::SE3d().matrix(), 1.0);
@@ -629,9 +757,16 @@ void computeEdgeVis() {
     rel_edges_vis.emplace_back(p1);
     rel_edges_vis.emplace_back(p2);
   }
+
+  keyframe_trajectory_vis.clear();
+  keyframe_trajectory_vis.reserve(nrf_mapper->getFramePoses().size());
+  for (const auto& kv : nrf_mapper->getFramePoses()) {
+    keyframe_trajectory_vis.emplace_back(kv.second.getPose().translation());
+  }
 }
 
 void optimize() {
+  invalidateFullRateTrajectory();
   nrf_mapper->optimize(num_opt_iter);
   nrf_mapper->get_current_points(mapper_points, mapper_point_ids);
 
@@ -659,7 +794,14 @@ void detect() {
 
 void match() {
   nrf_mapper->feature_matches.clear();
-  nrf_mapper->match_stereo();
+
+  if (vio_config.optical_flow_rig_mode == "no_overlap_multicam") {
+    std::cout << "Skipping same-timestamp stereo matching for "
+              << vio_config.optical_flow_rig_mode << std::endl;
+  } else {
+    nrf_mapper->match_stereo();
+  }
+
   nrf_mapper->match_all();
 }
 
@@ -719,5 +861,19 @@ void saveTrajectoryButton() {
     std::cout
         << "Saved trajectory in Euroc Dataset format in keyframeTrajectory.csv"
         << std::endl;
+  }
+
+  if (full_rate_trajectory.empty()) {
+    std::cerr << "Full-rate trajectory is unavailable; run "
+                 "recover_full_trajectory first."
+              << std::endl;
+    return;
+  }
+
+  try {
+    saveFullRateTrajectory(tum_rgbd_fmt);
+  } catch (const std::exception& e) {
+    std::cerr << "Failed to save full-rate mapper trajectory: " << e.what()
+              << std::endl;
   }
 }

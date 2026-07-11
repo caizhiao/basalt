@@ -1,10 +1,14 @@
+#include <basalt/io/dataset_io_x3.h>
 #include <basalt/io/x3_offset_remap.h>
+#include <basalt/utils/filesystem.h>
 #include <basalt/utils/vio_config.h>
 
 #include <gtest/gtest.h>
 
+#include <chrono>
 #include <fstream>
 #include <string>
+#include <vector>
 
 namespace {
 
@@ -245,4 +249,73 @@ TEST(X3OffsetRemap, LoadsVirtualDsCamerasFromVioConfig) {
   EXPECT_EQ(config.x3_remap_virtual_cameras[1].height, 720);
   EXPECT_DOUBLE_EQ(config.x3_remap_virtual_cameras[1].fy, 203.3);
   EXPECT_DOUBLE_EQ(config.x3_remap_virtual_cameras[1].xi, 0.0049);
+}
+
+
+TEST(X3JpegIO, DownsamplesReferenceFramesBeforeVio) {
+  const basalt::fs::path root =
+      basalt::fs::temp_directory_path() /
+      ("basalt_x3_jpeg_downsample_test_" +
+       std::to_string(std::chrono::steady_clock::now()
+                          .time_since_epoch()
+                          .count()));
+
+  basalt::fs::create_directories(root / "cam0" / "data");
+  basalt::fs::create_directories(root / "cam1" / "data");
+  basalt::fs::create_directories(root / "imu0");
+
+  const std::string image_csv =
+      "1000000000,000000.pgm\n"
+      "2000000000,000001.pgm\n"
+      "3000000000,000002.pgm\n"
+      "4000000000,000003.pgm\n"
+      "5000000000,000004.pgm\n";
+  {
+    std::ofstream cam0((root / "cam0" / "data.csv").string());
+    cam0 << image_csv;
+    std::ofstream cam1((root / "cam1" / "data.csv").string());
+    cam1 << image_csv;
+
+    const std::vector<std::string> image_names = {
+        "000000.pgm", "000001.pgm", "000002.pgm", "000003.pgm",
+        "000004.pgm"};
+    for (const std::string& image_name : image_names) {
+      const std::string pgm = "P2\n1 1\n255\n128\n";
+      std::ofstream cam0_image((root / "cam0" / "data" / image_name).string());
+      cam0_image << pgm;
+      std::ofstream cam1_image((root / "cam1" / "data" / image_name).string());
+      cam1_image << pgm;
+    }
+    std::ofstream imu((root / "imu0" / "data.csv").string());
+    imu << "500000000,0,0,0,0,0,9.8\n"
+        << "5500000000,0,0,0,0,0,9.8\n";
+  }
+
+  basalt::X3JpegIO::Options options;
+  options.cam_indices = {0, 1};
+  options.downsample = 2;
+  basalt::X3JpegIO::setOptions(options);
+
+  basalt::X3JpegIO io;
+  io.read(root.string());
+  const std::vector<int64_t>& timestamps =
+      io.get_data()->get_image_timestamps();
+
+  ASSERT_EQ(timestamps.size(), 3);
+  EXPECT_EQ(timestamps[0], 1000000000);
+  EXPECT_EQ(timestamps[1], 3000000000);
+  EXPECT_EQ(timestamps[2], 5000000000);
+
+  options.downsample = 1;
+  basalt::X3JpegIO::setOptions(options);
+  basalt::X3JpegIO io_full_rate;
+  io_full_rate.read(root.string());
+  const std::vector<int64_t>& full_rate_timestamps =
+      io_full_rate.get_data()->get_image_timestamps();
+
+  ASSERT_EQ(full_rate_timestamps.size(), 5);
+  EXPECT_EQ(full_rate_timestamps.front(), 1000000000);
+  EXPECT_EQ(full_rate_timestamps.back(), 5000000000);
+
+  basalt::fs::remove_all(root);
 }

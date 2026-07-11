@@ -26,6 +26,7 @@ option(BASALT_X3_ONLY "Build only the X3 JPEG export and VIO workflow" ON)
 option(BASALT_BUILD_SHARED_LIB "Build basalt core library as shared" ON)
 option(BASALT_FULLY_STATIC_BINARIES "Link executables fully static" OFF)
 option(BASALT_BUILD_GUI "Build GUI-capable executables with Pangolin" ON)
+option(BASALT_BUILD_MAPPER "Build basalt_mapper executable" ON)
 option(BASALT_BUILD_TOOLS "Build non-core Basalt tools" OFF)
 option(BASALT_BUILD_TESTS "Build the full test suite" OFF)
 option(BASALT_BUILD_X3_TESTS "Build X3-specific tests" ON)
@@ -163,6 +164,12 @@ set(BASALT_CXX_FLAGS "${BASALT_CXX_FLAGS} -DEIGEN_DONT_PARALLELIZE")
 
 option(BASALT_INSTANTIATIONS_DOUBLE "Instantiate templates for Scalar=double." OFF)
 option(BASALT_INSTANTIATIONS_FLOAT "Instantiate templates for Scalar=float." ON)
+
+if(BASALT_BUILD_MAPPER AND NOT BASALT_INSTANTIATIONS_DOUBLE)
+  message(STATUS "Enabling BASALT_INSTANTIATIONS_DOUBLE because BASALT_BUILD_MAPPER is ON")
+  set(BASALT_INSTANTIATIONS_DOUBLE ON CACHE BOOL
+      "Instantiate templates for Scalar=double." FORCE)
+endif()
 
 if(BASALT_INSTANTIATIONS_DOUBLE)
   list(APPEND BASALT_COMPILE_DEFINITIONS BASALT_INSTANTIATIONS_DOUBLE)
@@ -397,6 +404,7 @@ target_sources(basalt
     ${CMAKE_CURRENT_SOURCE_DIR}/include/basalt/utils/format.hpp
     ${CMAKE_CURRENT_SOURCE_DIR}/include/basalt/utils/imu_types.h
     ${CMAKE_CURRENT_SOURCE_DIR}/include/basalt/utils/keypoints.h
+    ${CMAKE_CURRENT_SOURCE_DIR}/include/basalt/utils/mapper_trajectory.h
     ${CMAKE_CURRENT_SOURCE_DIR}/include/basalt/utils/nfr.h
     ${CMAKE_CURRENT_SOURCE_DIR}/include/basalt/utils/sim_utils.h
     ${CMAKE_CURRENT_SOURCE_DIR}/include/basalt/utils/system_utils.h
@@ -430,6 +438,7 @@ target_sources(basalt
     ${CMAKE_CURRENT_SOURCE_DIR}/src/linearization/linearization_rel_sc.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/optical_flow/optical_flow.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/utils/keypoints.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/utils/mapper_trajectory.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/utils/apriltag_cache.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/utils/system_utils.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/utils/time_utils.cpp
@@ -446,12 +455,17 @@ target_sources(basalt
 )
 
 if(BASALT_X3_ONLY)
-  set_source_files_properties(
+  set(_basalt_x3_header_only_sources
     ${CMAKE_CURRENT_SOURCE_DIR}/src/calibration/aprilgrid.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/calibration/calibraiton_helper.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/calibration/vignette.cpp
-    ${CMAKE_CURRENT_SOURCE_DIR}/src/vi_estimator/nfr_mapper.cpp
-    ${CMAKE_CURRENT_SOURCE_DIR}/src/vi_estimator/sqrt_keypoint_vo.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/vi_estimator/sqrt_keypoint_vo.cpp)
+  if(NOT BASALT_BUILD_MAPPER)
+    list(APPEND _basalt_x3_header_only_sources
+      ${CMAKE_CURRENT_SOURCE_DIR}/src/vi_estimator/nfr_mapper.cpp)
+  endif()
+  set_source_files_properties(
+    ${_basalt_x3_header_only_sources}
     PROPERTIES HEADER_FILE_ONLY ON)
 endif()
 
@@ -506,17 +520,20 @@ if(BASALT_BUILD_TOOLS AND NOT BASALT_X3_ONLY)
     list(APPEND BASALT_INSTALL_TARGETS basalt_mapper_sim_naive)
   endif()
 
-  add_executable(basalt_mapper src/mapper.cpp)
-  target_link_libraries(basalt_mapper basalt ${BASALT_PANGO_TARGETS} basalt::cli11)
-  basalt_add_gui_link_options(basalt_mapper)
-  basalt_add_macos_runtime_paths(basalt_mapper)
-  list(APPEND BASALT_INSTALL_TARGETS basalt_mapper)
 
   add_executable(basalt_opt_flow src/opt_flow.cpp)
   target_link_libraries(basalt_opt_flow basalt ${BASALT_PANGO_TARGETS} basalt::cli11)
   basalt_add_gui_link_options(basalt_opt_flow)
   basalt_add_macos_runtime_paths(basalt_opt_flow)
   list(APPEND BASALT_INSTALL_TARGETS basalt_opt_flow)
+endif()
+
+if(BASALT_BUILD_MAPPER)
+  add_executable(basalt_mapper src/mapper.cpp)
+  target_link_libraries(basalt_mapper basalt ${BASALT_PANGO_TARGETS} basalt::cli11)
+  basalt_add_gui_link_options(basalt_mapper)
+  basalt_add_macos_runtime_paths(basalt_mapper)
+  list(APPEND BASALT_INSTALL_TARGETS basalt_mapper)
 endif()
 
 add_executable(basalt_vio src/vio.cpp)

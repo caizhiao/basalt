@@ -774,11 +774,131 @@ def identity_transform_dict() -> Dict[str, float]:
     return {"px": 0.0, "py": 0.0, "pz": 0.0, "qx": 0.0, "qy": 0.0, "qz": 0.0, "qw": 1.0}
 
 
-def minimal_calib(results: Dict[int, FitResult], model: str) -> Dict:
+def rot_x(theta: float) -> np.ndarray:
+    c = math.cos(theta)
+    s = math.sin(theta)
+    return np.array([[1.0, 0.0, 0.0], [0.0, c, -s], [0.0, s, c]], dtype=np.float64)
+
+
+def rot_y(theta: float) -> np.ndarray:
+    c = math.cos(theta)
+    s = math.sin(theta)
+    return np.array([[c, 0.0, s], [0.0, 1.0, 0.0], [-s, 0.0, c]], dtype=np.float64)
+
+
+def rot_z(theta: float) -> np.ndarray:
+    c = math.cos(theta)
+    s = math.sin(theta)
+    return np.array([[c, -s, 0.0], [s, c, 0.0], [0.0, 0.0, 1.0]], dtype=np.float64)
+
+
+def legacy_r_imu_body() -> np.ndarray:
+    return np.array([[0.0, 0.0, -1.0], [0.0, 1.0, 0.0], [1.0, 0.0, 0.0]], dtype=np.float64)
+
+
+def deg_to_rad(deg: float) -> float:
+    return deg * math.pi / 180.0
+
+
+def legacy_v3_body_to_camera_rotation(lens: X3V3Lens) -> np.ndarray:
+    return rot_z(deg_to_rad(lens.yaw)) @ rot_y(deg_to_rad(lens.pitch)) @ rot_x(deg_to_rad(lens.roll))
+
+
+def v3_body_to_camera_rotation(lens: X3V3Lens, physical_cam_id: int, num_lenses: int) -> np.ndarray:
+    r_body_to_cam = (
+        rot_y(deg_to_rad(lens.pitch + 90.0))
+        @ rot_z(deg_to_rad(lens.yaw))
+        @ rot_x(deg_to_rad(lens.roll))
+    )
+    if num_lenses == 2 and physical_cam_id == 0:
+        r_body_to_cam = r_body_to_cam @ rot_z(math.pi)
+    return r_body_to_cam
+
+
+def adjusted_r_imu_body(lenses: Sequence[X3V3Lens]) -> np.ndarray:
+    if not lenses:
+        raise ValueError("cannot compute X3 IMU/body rotation without lenses")
+    reference_cam_id = 1 if len(lenses) > 1 else 0
+    reference_lens = lenses[reference_cam_id]
+    r_legacy_body_to_cam = legacy_v3_body_to_camera_rotation(reference_lens)
+    r_doc_body_to_cam = v3_body_to_camera_rotation(reference_lens, reference_cam_id, len(lenses))
+    return legacy_r_imu_body() @ r_legacy_body_to_cam.T @ r_doc_body_to_cam
+
+
+def quaternion_xyzw_from_rotation(r: np.ndarray) -> np.ndarray:
+    trace = float(np.trace(r))
+    if trace > 0.0:
+        scale = math.sqrt(trace + 1.0) * 2.0
+        qw = 0.25 * scale
+        qx = (r[2, 1] - r[1, 2]) / scale
+        qy = (r[0, 2] - r[2, 0]) / scale
+        qz = (r[1, 0] - r[0, 1]) / scale
+    elif r[0, 0] > r[1, 1] and r[0, 0] > r[2, 2]:
+        scale = math.sqrt(max(1.0 + r[0, 0] - r[1, 1] - r[2, 2], 0.0)) * 2.0
+        qw = (r[2, 1] - r[1, 2]) / scale
+        qx = 0.25 * scale
+        qy = (r[0, 1] + r[1, 0]) / scale
+        qz = (r[0, 2] + r[2, 0]) / scale
+    elif r[1, 1] > r[2, 2]:
+        scale = math.sqrt(max(1.0 + r[1, 1] - r[0, 0] - r[2, 2], 0.0)) * 2.0
+        qw = (r[0, 2] - r[2, 0]) / scale
+        qx = (r[0, 1] + r[1, 0]) / scale
+        qy = 0.25 * scale
+        qz = (r[1, 2] + r[2, 1]) / scale
+    else:
+        scale = math.sqrt(max(1.0 + r[2, 2] - r[0, 0] - r[1, 1], 0.0)) * 2.0
+        qw = (r[1, 0] - r[0, 1]) / scale
+        qx = (r[0, 2] + r[2, 0]) / scale
+        qy = (r[1, 2] + r[2, 1]) / scale
+        qz = 0.25 * scale
+    q = np.array([qx, qy, qz, qw], dtype=np.float64)
+    norm = float(np.linalg.norm(q))
+    if not math.isfinite(norm) or norm <= 0.0:
+        raise ValueError("invalid rotation matrix for quaternion conversion")
+    q /= norm
+    if q[3] < 0.0:
+        q = -q
+    return q
+
+
+def v3_lens_to_basalt_t_imu_cam(
+    lens: X3V3Lens, physical_cam_id: int, num_lenses: int, r_imu_body: np.ndarray
+) -> Dict[str, float]:
+    r_body_to_cam = v3_body_to_camera_rotation(lens, physical_cam_id, num_lenses)
+    r_i_c = r_imu_body @ r_body_to_cam.T
+    if physical_cam_id == 0:
+        t_i_c = np.zeros(3, dtype=np.float64)
+    else:
+        t_0_n = np.array([lens.tx, lens.ty, lens.tz], dtype=np.float64)
+        t_i_c = -r_i_c @ t_0_n
+    q = quaternion_xyzw_from_rotation(r_i_c)
+    return {
+        "px": float(t_i_c[0]),
+        "py": float(t_i_c[1]),
+        "pz": float(t_i_c[2]),
+        "qx": float(q[0]),
+        "qy": float(q[1]),
+        "qz": float(q[2]),
+        "qw": float(q[3]),
+    }
+
+
+def x3_extrinsics_for_results(lenses: Sequence[X3V3Lens], results: Dict[int, FitResult]) -> List[Dict[str, float]]:
+    max_lens_index = max(results)
+    r_imu_body = adjusted_r_imu_body(lenses)
+    t_imu_cam: List[Dict[str, float]] = []
+    for idx in range(max_lens_index + 1):
+        if idx in results:
+            t_imu_cam.append(v3_lens_to_basalt_t_imu_cam(lenses[idx], idx, len(lenses), r_imu_body))
+        else:
+            t_imu_cam.append(identity_transform_dict())
+    return t_imu_cam
+
+
+def minimal_calib(results: Dict[int, FitResult], model: str, lenses: Sequence[X3V3Lens]) -> Dict:
     max_lens_index = max(results)
     intrinsics = []
     resolution = []
-    t_imu_cam = []
     for idx in range(max_lens_index + 1):
         result = results.get(idx)
         if result is None:
@@ -787,7 +907,8 @@ def minimal_calib(results: Dict[int, FitResult], model: str) -> Dict:
         else:
             intrinsics.append({"camera_type": model, "intrinsics": model_intrinsics_dict(model, result.params)})
             resolution.append([result.mapping.target_width, result.mapping.target_height])
-        t_imu_cam.append(identity_transform_dict())
+
+    t_imu_cam = x3_extrinsics_for_results(lenses, results)
 
     return {
         "value0": {
@@ -807,7 +928,7 @@ def minimal_calib(results: Dict[int, FitResult], model: str) -> Dict:
     }
 
 
-def write_calib_json(results: Dict[int, FitResult], args: argparse.Namespace) -> None:
+def write_calib_json(results: Dict[int, FitResult], lenses: Sequence[X3V3Lens], args: argparse.Namespace) -> None:
     if args.output_json is None:
         return
 
@@ -819,7 +940,7 @@ def write_calib_json(results: Dict[int, FitResult], args: argparse.Namespace) ->
         with output_path.open("r", encoding="utf-8") as f:
             calib = json.load(f)
     else:
-        calib = minimal_calib(results, args.model)
+        calib = minimal_calib(results, args.model, lenses)
 
     value0 = calib.setdefault("value0", {})
     max_lens_index = max(results)
@@ -1052,7 +1173,7 @@ def main() -> int:
             print("")
         print_fit_result(lens, lens_index, result, compare.get(lens_index))
 
-    write_calib_json(results, args)
+    write_calib_json(results, lenses, args)
     if args.output_json:
         print(f"Wrote {args.output_json}")
     return 0

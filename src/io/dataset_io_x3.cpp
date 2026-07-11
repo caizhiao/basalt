@@ -294,6 +294,10 @@ void X3IO::read(const std::string& path_str) {
     std::cerr << "X3IO: --x3-resize-ratio must be in (0, 1]" << std::endl;
     std::abort();
   }
+  if (g_x3_options.downsample < 1) {
+    std::cerr << "X3IO: --x3-downsample must be >= 1" << std::endl;
+    std::abort();
+  }
   if (g_x3_options.time_reference != "exposure_center" &&
       g_x3_options.time_reference != "frame_pts") {
     std::cerr << "X3IO: --x3-time-reference must be exposure_center or "
@@ -488,8 +492,10 @@ void X3IO::read(const std::string& path_str) {
           : x3TimestampToNs(parser->GetFirstTimeStamp());
   data->first_frame_t_ns = first_frame_ns;
 
-  data->image_timestamps.reserve(frame_count);
+  data->image_timestamps.reserve(
+      (frame_count + g_x3_options.downsample - 1) / g_x3_options.downsample);
   for (int i = 0; i < frame_count; ++i) {
+    if (i % g_x3_options.downsample != 0) continue;
     int64_t frame_t_ns = use_metadata_frame_times
                              ? x3TimestampToNs(frame_time_items[i].timestamp)
                              : first_frame_ns + roundToNs(i / fps);
@@ -528,7 +534,9 @@ void X3IO::read(const std::string& path_str) {
   }
 
   std::cout << "X3IO: video=" << video_file << " metadata=" << metadata_file
-            << " frames=" << frame_count << " fps=" << fps << " source="
+            << " frames=" << frame_count << " kept_frames="
+            << data->image_timestamps.size() << " downsample="
+            << g_x3_options.downsample << " fps=" << fps << " source="
             << width << "x" << height << " resized=" << data->dst_width << "x"
             << data->dst_height << " imu_samples=" << data->gyro_data.size()
             << " imu_raw_median_dt=" << imu_raw_dt
@@ -731,6 +739,11 @@ void X3JpegIO::read(const std::string& path_str) {
     std::abort();
   }
 
+  if (g_x3_jpeg_options.downsample < 1) {
+    std::cerr << "X3JpegIO: --x3-downsample must be >= 1" << std::endl;
+    std::abort();
+  }
+
   std::vector<int> selected_cams = g_x3_jpeg_options.cam_indices;
   if (selected_cams.empty()) selected_cams = detectX3JpegCameras(dataset_path);
   if (selected_cams.empty()) {
@@ -764,26 +777,33 @@ void X3JpegIO::read(const std::string& path_str) {
     per_camera_frame_counts.emplace_back(data->image_paths[logical_cam].size());
   }
 
-  if (data->image_paths.size() > 1) {
-    std::vector<int64_t> common_timestamps;
-    common_timestamps.reserve(data->image_timestamps.size());
-    for (const int64_t t_ns : data->image_timestamps) {
-      bool has_all = true;
-      for (size_t cam_id = 1; cam_id < data->image_paths.size(); ++cam_id) {
-        if (data->image_paths[cam_id].count(t_ns) == 0) {
-          has_all = false;
-          break;
-        }
+  const size_t raw_reference_frame_count = data->image_timestamps.size();
+  std::vector<int64_t> selected_timestamps;
+  selected_timestamps.reserve((raw_reference_frame_count +
+                               g_x3_jpeg_options.downsample - 1) /
+                              g_x3_jpeg_options.downsample);
+  for (size_t frame_idx = 0; frame_idx < data->image_timestamps.size();
+       ++frame_idx) {
+    if (frame_idx % g_x3_jpeg_options.downsample != 0) continue;
+
+    const int64_t t_ns = data->image_timestamps[frame_idx];
+    bool has_all = true;
+    for (size_t cam_id = 1; cam_id < data->image_paths.size(); ++cam_id) {
+      if (data->image_paths[cam_id].count(t_ns) == 0) {
+        has_all = false;
+        break;
       }
-      if (has_all) common_timestamps.emplace_back(t_ns);
     }
-    if (common_timestamps.size() != data->image_timestamps.size()) {
-      std::cout << "X3JpegIO: keeping " << common_timestamps.size()
-                << " timestamps common to all selected cameras out of "
-                << data->image_timestamps.size() << std::endl;
-    }
-    data->image_timestamps.swap(common_timestamps);
+    if (has_all) selected_timestamps.emplace_back(t_ns);
   }
+  if (selected_timestamps.size() != raw_reference_frame_count) {
+    std::cout << "X3JpegIO: keeping " << selected_timestamps.size()
+              << " timestamps after downsample="
+              << g_x3_jpeg_options.downsample
+              << " and common-camera filtering out of "
+              << raw_reference_frame_count << std::endl;
+  }
+  data->image_timestamps.swap(selected_timestamps);
 
   parseX3JpegImuCsv(dataset_path / "imu0" / "data.csv", data->gyro_data,
                     data->accel_data);
@@ -794,7 +814,8 @@ void X3JpegIO::read(const std::string& path_str) {
   }
 
   std::cout << "X3JpegIO: loaded " << data->image_timestamps.size()
-            << " common image timestamps, " << data->cam_dirs.size()
+            << " common image timestamps, downsample="
+            << g_x3_jpeg_options.downsample << ", " << data->cam_dirs.size()
             << " cameras, " << data->gyro_data.size() << " IMU samples from "
             << dataset_path << std::endl;
 
@@ -1122,6 +1143,9 @@ void validateX3McapOptions(const X3McapIO::Options& options) {
   if (!(options.resize_ratio > 0.0 && options.resize_ratio <= 1.0)) {
     throw std::runtime_error("--x3-mcap-resize-ratio must be in (0, 1]");
   }
+  if (options.downsample < 1) {
+    throw std::runtime_error("--x3-downsample must be >= 1");
+  }
   if (options.expected_resolutions.size() != 2) {
     throw std::runtime_error("x3_mcap requires exactly two external calibration resolutions");
   }
@@ -1418,6 +1442,7 @@ void X3McapIO::read(const std::string& path_str) {
 
     int64_t last_common_t_ns = std::numeric_limits<int64_t>::min();
     for (size_t i = 0; i < data->camera_timestamps[0].size(); ++i) {
+      if (i % g_x3_mcap_options.downsample != 0) continue;
       const int64_t t_ns = data->camera_timestamps[0][i];
       const auto other = cam1_by_timestamp.find(t_ns);
       if (other == cam1_by_timestamp.end() || t_ns <= last_common_t_ns) continue;
@@ -1457,7 +1482,8 @@ void X3McapIO::read(const std::string& path_str) {
               << " sensor_group=" << g_x3_mcap_options.sensor_group
               << " camera_order=[" << g_x3_mcap_options.camera_order[0] << ", "
               << g_x3_mcap_options.camera_order[1] << "] resize_ratio="
-              << g_x3_mcap_options.resize_ratio << " messages=" << total_messages
+              << g_x3_mcap_options.resize_ratio << " downsample="
+              << g_x3_mcap_options.downsample << " messages=" << total_messages
               << " ignored=" << ignored_messages << " common_frames="
               << data->image_timestamps.size() << " cam0_raw="
               << raw_camera_message_counts[0] << " cam1_raw="

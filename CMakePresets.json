@@ -16,6 +16,7 @@
         "CXX_MARCH": "native",
         "BASALT_X3_ONLY": "ON",
         "BASALT_BUILD_GUI": "ON",
+        "BASALT_BUILD_MAPPER": "ON",
         "BASALT_BUILD_TOOLS": "OFF",
         "BASALT_BUILD_TESTS": "OFF",
         "BASALT_BUILD_X3_TESTS": "ON",

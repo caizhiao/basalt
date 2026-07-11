@@ -42,6 +42,8 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 #include <basalt/hash_bow/hash_bow.h>
 
+#include <mutex>
+
 namespace basalt {
 
 NfrMapper::NfrMapper(const Calibration<double>& calib, const VioConfig& config)
@@ -530,8 +532,8 @@ void NfrMapper::match_stereo() {
     MatchData md;
     md.T_i_j = T_0_1;
 
-    const KeypointsData& kd1 = feature_corners[tcid1];
-    const KeypointsData& kd2 = feature_corners[tcid2];
+    const KeypointsData& kd1 = feature_corners.at(tcid1);
+    const KeypointsData& kd2 = feature_corners.at(tcid2);
 
     matchDescriptors(kd1.corner_descriptors, kd2.corner_descriptors, md.matches,
                      config.mapper_max_hamming_distance,
@@ -543,7 +545,8 @@ void NfrMapper::match_stereo() {
 
     if (md.inliers.size() > 16) {
       num_inliers += md.inliers.size();
-      feature_matches[std::make_pair(tcid1, tcid2)] = md;
+      feature_matches.insert_or_assign(std::make_pair(tcid1, tcid2),
+                                       std::move(md));
     }
   }
 
@@ -610,6 +613,7 @@ void NfrMapper::match_all() {
             << std::endl;
 
   std::atomic<int> total_matched = 0;
+  std::mutex feature_matches_mutex;
 
   tbb::blocked_range<size_t> range(0, ids_to_match.size());
   auto match_func = [&](const tbb::blocked_range<size_t>& r) {
@@ -619,8 +623,8 @@ void NfrMapper::match_all() {
       const TimeCamId& id1 = keys[ids_to_match[j].i];
       const TimeCamId& id2 = keys[ids_to_match[j].j];
 
-      const KeypointsData& f1 = feature_corners[id1];
-      const KeypointsData& f2 = feature_corners[id2];
+      const KeypointsData& f1 = feature_corners.at(id1);
+      const KeypointsData& f2 = feature_corners.at(id2);
 
       MatchData md;
 
@@ -634,7 +638,11 @@ void NfrMapper::match_all() {
                           config.mapper_min_matches, md);
       }
 
-      if (!md.inliers.empty()) feature_matches[std::make_pair(id1, id2)] = md;
+      if (!md.inliers.empty()) {
+        std::lock_guard<std::mutex> lock(feature_matches_mutex);
+        feature_matches.insert_or_assign(std::make_pair(id1, id2),
+                                         std::move(md));
+      }
     }
     total_matched += matched;
   };
