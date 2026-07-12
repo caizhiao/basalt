@@ -147,6 +147,12 @@ struct VioConfig {
   int vio_init_orb_visual_ba_iterations;
   int vio_init_orb_inertial_iterations;
   int vio_init_orb_full_ba_iterations;
+  int vio_init_visual_retry_interval_frames;
+  int vio_init_metric_retry_interval_frames;
+  std::string vio_init_apriltag_detection_mode;
+  std::string vio_init_debug_csv_mode;
+  bool vio_init_parallel_pair_estimation;
+  std::string vio_init_inertial_jacobian_mode;
   bool vio_init_apriltag_enabled;
   std::string vio_init_apriltag_family;
   double vio_init_apriltag_size_m;

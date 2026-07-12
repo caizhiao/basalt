@@ -115,6 +115,12 @@ VioConfig::VioConfig() {
   vio_init_orb_visual_ba_iterations = 20;
   vio_init_orb_inertial_iterations = 50;
   vio_init_orb_full_ba_iterations = 20;
+  vio_init_visual_retry_interval_frames = 1;
+  vio_init_metric_retry_interval_frames = 1;
+  vio_init_apriltag_detection_mode = "eager";
+  vio_init_debug_csv_mode = "all";
+  vio_init_parallel_pair_estimation = false;
+  vio_init_inertial_jacobian_mode = "numeric";
   vio_init_apriltag_enabled = false;
   vio_init_apriltag_family = "tag36h11";
   vio_init_apriltag_size_m = 0.16;
@@ -305,6 +311,17 @@ void VioConfig::load(const std::string& filename) {
              vio_init_orb_inertial_iterations);
     read_int("config.vio_init_orb_full_ba_iterations",
              vio_init_orb_full_ba_iterations);
+    read_int("config.vio_init_visual_retry_interval_frames",
+             vio_init_visual_retry_interval_frames);
+    read_int("config.vio_init_metric_retry_interval_frames",
+             vio_init_metric_retry_interval_frames);
+    read_string("config.vio_init_apriltag_detection_mode",
+                vio_init_apriltag_detection_mode);
+    read_string("config.vio_init_debug_csv_mode", vio_init_debug_csv_mode);
+    read_bool("config.vio_init_parallel_pair_estimation",
+              vio_init_parallel_pair_estimation);
+    read_string("config.vio_init_inertial_jacobian_mode",
+                vio_init_inertial_jacobian_mode);
     read_bool("config.vio_init_apriltag_enabled",
               vio_init_apriltag_enabled);
     read_string("config.vio_init_apriltag_family",
@@ -520,6 +537,34 @@ void VioConfig::load(const std::string& filename) {
     std::abort();
   }
 
+  if (vio_init_visual_retry_interval_frames < 1 ||
+      vio_init_metric_retry_interval_frames < 1) {
+    std::cerr << "VIO init retry intervals must be >= 1" << std::endl;
+    std::abort();
+  }
+
+  if (vio_init_apriltag_detection_mode != "eager" &&
+      vio_init_apriltag_detection_mode != "lazy_keyframes") {
+    std::cerr << "Unsupported config.vio_init_apriltag_detection_mode "
+              << vio_init_apriltag_detection_mode << std::endl;
+    std::abort();
+  }
+
+  if (vio_init_debug_csv_mode != "off" &&
+      vio_init_debug_csv_mode != "accepted" &&
+      vio_init_debug_csv_mode != "all") {
+    std::cerr << "Unsupported config.vio_init_debug_csv_mode "
+              << vio_init_debug_csv_mode << std::endl;
+    std::abort();
+  }
+
+  if (vio_init_inertial_jacobian_mode != "numeric" &&
+      vio_init_inertial_jacobian_mode != "analytic") {
+    std::cerr << "Unsupported config.vio_init_inertial_jacobian_mode "
+              << vio_init_inertial_jacobian_mode << std::endl;
+    std::abort();
+  }
+
   if (vio_init_apriltag_enabled &&
       vio_init_apriltag_family != "tag36h11") {
     std::cerr << "Unsupported config.vio_init_apriltag_family "
@@ -647,6 +692,12 @@ void serialize(Archive& ar, basalt::VioConfig& config) {
   ar(CEREAL_NVP(config.vio_init_orb_visual_ba_iterations));
   ar(CEREAL_NVP(config.vio_init_orb_inertial_iterations));
   ar(CEREAL_NVP(config.vio_init_orb_full_ba_iterations));
+  ar(CEREAL_NVP(config.vio_init_visual_retry_interval_frames));
+  ar(CEREAL_NVP(config.vio_init_metric_retry_interval_frames));
+  ar(CEREAL_NVP(config.vio_init_apriltag_detection_mode));
+  ar(CEREAL_NVP(config.vio_init_debug_csv_mode));
+  ar(CEREAL_NVP(config.vio_init_parallel_pair_estimation));
+  ar(CEREAL_NVP(config.vio_init_inertial_jacobian_mode));
   ar(CEREAL_NVP(config.vio_init_apriltag_enabled));
   ar(CEREAL_NVP(config.vio_init_apriltag_family));
   ar(CEREAL_NVP(config.vio_init_apriltag_size_m));

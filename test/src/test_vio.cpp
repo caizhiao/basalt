@@ -3,6 +3,7 @@
 #include <basalt/imu/preintegration.h>
 #include <basalt/spline/se3_spline.h>
 #include <basalt/utils/ba_utils.h>
+#include <basalt/utils/vio_config.h>
 #include <basalt/vi_estimator/sc_ba_base.h>
 #include <basalt/linearization/imu_block.hpp>
 
@@ -10,6 +11,16 @@
 
 #include "gtest/gtest.h"
 #include "test_utils.h"
+
+TEST(VioTestSuite, InitPerformanceConfigDefaultsPreserveLegacyBehavior) {
+  const basalt::VioConfig config;
+  EXPECT_EQ(config.vio_init_visual_retry_interval_frames, 1);
+  EXPECT_EQ(config.vio_init_metric_retry_interval_frames, 1);
+  EXPECT_EQ(config.vio_init_apriltag_detection_mode, "eager");
+  EXPECT_EQ(config.vio_init_debug_csv_mode, "all");
+  EXPECT_FALSE(config.vio_init_parallel_pair_estimation);
+  EXPECT_EQ(config.vio_init_inertial_jacobian_mode, "numeric");
+}
 
 static const double accel_std_dev = 0.23;
 static const double gyro_std_dev = 0.0027;

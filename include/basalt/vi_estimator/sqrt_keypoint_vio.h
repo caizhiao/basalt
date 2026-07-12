@@ -38,6 +38,8 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 #include <deque>
 #include <limits>
 #include <map>
+#include <mutex>
+#include <set>
 #include <string>
 #include <thread>
 #include <unordered_map>
@@ -55,6 +57,7 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 namespace basalt {
 
 class ApriltagDetectionCache;
+class ApriltagDetector;
 
 template <class Scalar_>
 class SqrtKeypointVioEstimator : public VioEstimatorBase,
@@ -301,6 +304,14 @@ class SqrtKeypointVioEstimator : public VioEstimatorBase,
     bool accepted = false;
   };
 
+  struct CachedInitRelativePose {
+    EIGEN_MAKE_ALIGNED_OPERATOR_NEW
+    bool accepted = false;
+    SE3 T_i0_i1 = SE3();
+    size_t inlier_count = 0;
+    InitRelativePoseDebug debug;
+  };
+
   struct InitReprojectionDebug {
     KeypointId lm_id = 0;
     int cam_id = -1;
@@ -463,6 +474,7 @@ class SqrtKeypointVioEstimator : public VioEstimatorBase,
       const std::vector<typename ImuData<Scalar>::Ptr>& samples);
   void appendInitFrame(const OpticalFlowResult::Ptr& frame);
   void trimInitBuffers(int64_t newest_t_ns);
+  void ensureInitApriltagsForKeyframes();
   void detectInitApriltags(const OpticalFlowResult::Ptr& frame);
   bool isApriltagCamAllowed(size_t cam_id) const;
   void buildApriltagLocalMap(const InitApriltagResult& apriltag_result);
@@ -495,6 +507,9 @@ class SqrtKeypointVioEstimator : public VioEstimatorBase,
   bool estimateVisualRelativePose(size_t idx0, size_t idx1, int cam_id,
                                   SE3& T_i0_i1, size_t& inlier_count,
                                   InitRelativePoseDebug* debug = nullptr) const;
+  bool estimateVisualRelativePoseUncached(
+      size_t idx0, size_t idx1, int cam_id, SE3& T_i0_i1,
+      size_t& inlier_count, InitRelativePoseDebug* debug) const;
   bool integrateInitImuInterval(int64_t start_t_ns, int64_t end_t_ns,
                                 const Vec3& bg, const Vec3& ba,
                                 IntegratedImuMeasurement<Scalar>& meas) const;
@@ -577,7 +592,21 @@ class SqrtKeypointVioEstimator : public VioEstimatorBase,
   std::deque<typename ImuData<Scalar>::Ptr> init_imu_buffer;
   std::deque<InitApriltagObservation> init_apriltag_observations;
   InitApriltagDetectionStats init_apriltag_detection_stats;
+  std::set<std::pair<int64_t, size_t>> init_apriltag_processed_frames;
   std::shared_ptr<ApriltagDetectionCache> init_apriltag_cache;
+  std::shared_ptr<ApriltagDetector> init_apriltag_detector;
+  size_t init_input_frame_counter = 0;
+  size_t init_last_attempt_frame = 0;
+  bool init_has_attempt = false;
+  std::string init_last_failure_stage;
+  std::vector<int64_t> init_last_keyframe_signature;
+  bool init_write_accepted_debug = false;
+  using InitRelativePoseCacheKey = std::tuple<int, int64_t, int64_t>;
+  mutable std::map<InitRelativePoseCacheKey,
+                   std::shared_ptr<CachedInitRelativePose>>
+      init_relative_pose_cache;
+  mutable std::mutex init_relative_pose_cache_mutex;
+  mutable std::mutex init_apriltag_detection_mutex;
   std::map<std::pair<int, int>, ApriltagLocalMapCorner>
       apriltag_localmap_corners;
   Eigen::aligned_map<int, SE3> apriltag_localmap_tag_poses;

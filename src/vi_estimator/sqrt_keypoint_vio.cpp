@@ -267,7 +267,10 @@ template <class Scalar_>
 void SqrtKeypointVioEstimator<Scalar_>::appendInitFrame(
     const OpticalFlowResult::Ptr& frame) {
   init_frame_buffer.emplace_back(frame);
-  detectInitApriltags(frame);
+  ++init_input_frame_counter;
+  if (config.vio_init_apriltag_detection_mode == "eager") {
+    detectInitApriltags(frame);
+  }
   trimInitBuffers(frame->t_ns);
 }
 
@@ -291,8 +294,44 @@ void SqrtKeypointVioEstimator<Scalar_>::trimInitBuffers(int64_t newest_t_ns) {
          init_apriltag_observations.front().t_ns < min_t_ns) {
     init_apriltag_observations.pop_front();
   }
+  for (auto it = init_apriltag_processed_frames.begin();
+       it != init_apriltag_processed_frames.end();) {
+    if (it->first < min_t_ns) {
+      it = init_apriltag_processed_frames.erase(it);
+    } else {
+      ++it;
+    }
+  }
+  std::lock_guard<std::mutex> cache_lock(init_relative_pose_cache_mutex);
+  for (auto it = init_relative_pose_cache.begin();
+       it != init_relative_pose_cache.end();) {
+    if (std::get<1>(it->first) < min_t_ns ||
+        std::get<2>(it->first) < min_t_ns) {
+      it = init_relative_pose_cache.erase(it);
+    } else {
+      ++it;
+    }
+  }
 }
 
+
+template <class Scalar_>
+void SqrtKeypointVioEstimator<Scalar_>::ensureInitApriltagsForKeyframes() {
+  Timer timer;
+  if (config.vio_init_parallel_pair_estimation &&
+      init_keyframe_buffer.size() > 1) {
+    tbb::parallel_for(
+        tbb::blocked_range<size_t>(0, init_keyframe_buffer.size()),
+        [&](const tbb::blocked_range<size_t>& range) {
+          for (size_t i = range.begin(); i != range.end(); ++i) {
+            detectInitApriltags(init_keyframe_buffer[i]);
+          }
+        });
+  } else {
+    for (const auto& frame : init_keyframe_buffer) detectInitApriltags(frame);
+  }
+  stats_sums_.add("vio_init_apriltag_detection_s", timer.elapsed()).format("s");
+}
 
 template <class Scalar_>
 void SqrtKeypointVioEstimator<Scalar_>::detectInitApriltags(
@@ -303,83 +342,79 @@ void SqrtKeypointVioEstimator<Scalar_>::detectInitApriltags(
     return;
   }
 
-  ApriltagDetector detector(0);
-  const auto object_points =
-      makeApriltagObjectPoints(config.vio_init_apriltag_size_m);
-  auto& stats = init_apriltag_detection_stats;
+  std::shared_ptr<ApriltagDetector> detector;
+  if (!init_apriltag_cache) {
+    if (config.vio_init_apriltag_detection_mode == "lazy_keyframes" &&
+        config.vio_init_parallel_pair_estimation) {
+      detector = std::make_shared<ApriltagDetector>(0);
+    } else {
+      std::lock_guard<std::mutex> lock(init_apriltag_detection_mutex);
+      if (!init_apriltag_detector) {
+        init_apriltag_detector = std::make_shared<ApriltagDetector>(0);
+      }
+      detector = init_apriltag_detector;
+    }
+  }
+
+  InitApriltagDetectionStats local_stats;
+  std::vector<InitApriltagObservation> accepted_observations;
 
   for (size_t cam_id = 0; cam_id < frame->input_images->img_data.size();
        cam_id++) {
-    if (!config.vio_init_apriltag_allowed_cams.empty() &&
-        std::find(config.vio_init_apriltag_allowed_cams.begin(),
-                  config.vio_init_apriltag_allowed_cams.end(),
-                  static_cast<int>(cam_id)) ==
-            config.vio_init_apriltag_allowed_cams.end()) {
-      continue;
-    }
+    if (!isApriltagCamAllowed(cam_id)) continue;
     if (cam_id >= calib.intrinsics.size() || cam_id >= calib.T_i_c.size()) {
       continue;
     }
+    {
+      std::lock_guard<std::mutex> lock(init_apriltag_detection_mutex);
+      const auto processed_key = std::make_pair(frame->t_ns, cam_id);
+      if (!init_apriltag_processed_frames.insert(processed_key).second) {
+        continue;
+      }
+    }
+
     const auto& img_data = frame->input_images->img_data[cam_id];
     if (!init_apriltag_cache && !img_data.img) continue;
 
     std::vector<ApriltagDetection> detections;
     if (init_apriltag_cache) {
-      const auto* cached_detections = init_apriltag_cache->find(
-          frame->t_ns, static_cast<int>(cam_id));
+      const auto* cached_detections =
+          init_apriltag_cache->find(frame->t_ns, static_cast<int>(cam_id));
       if (!cached_detections) continue;
       detections = *cached_detections;
-      stats.cache_hits++;
+      ++local_stats.cache_hits;
     } else {
-      detector.detectTagQuads(*img_data.img, detections);
+      detector->detectTagQuads(*img_data.img, detections);
     }
-    stats.detections += detections.size();
+    local_stats.detections += detections.size();
 
     for (const ApriltagDetection& detection : detections) {
-      std::vector<cv::Point3d> obj;
-      std::vector<cv::Point2d> img;
-      obj.reserve(4);
-      img.reserve(4);
-
-      bool unproject_ok = true;
-      for (int i = 0; i < 4; i++) {
-        obj.emplace_back(object_points[i]);
-
-        Vec4 bearing_h;
-        const Vec2 corner = detection.corners[i].template cast<Scalar>();
-        if (!calib.intrinsics[cam_id].unproject(corner, bearing_h)) {
-          unproject_ok = false;
-          break;
-        }
-
-        const Vec3 bearing = bearing_h.template head<3>();
-        if (!bearing.array().isFinite().all() ||
-            std::abs(static_cast<double>(bearing.z())) < 1e-12) {
-          unproject_ok = false;
-          break;
-        }
-        img.emplace_back(static_cast<double>(bearing.x() / bearing.z()),
-                         static_cast<double>(bearing.y() / bearing.z()));
-      }
-      if (!unproject_ok || img.size() != 4) {
-        stats.unproject_failed++;
-        continue;
-      }
-
       std::array<Vec2, 4> corners_px;
-      for (int i = 0; i < 4; i++) {
+      bool unproject_ok = true;
+      for (int i = 0; i < 4; ++i) {
         corners_px[i] = detection.corners[i].template cast<Scalar>();
+        Vec4 bearing_h;
+        if (!calib.intrinsics[cam_id].unproject(corners_px[i], bearing_h) ||
+            !bearing_h.template head<3>().array().isFinite().all() ||
+            std::abs(static_cast<double>(bearing_h.z())) < 1e-12) {
+          unproject_ok = false;
+          break;
+        }
+      }
+      if (!unproject_ok) {
+        ++local_stats.unproject_failed;
+        continue;
       }
 
       SE3 T_c_tag;
       double rmse = 0.0;
       if (!estimateApriltagT_c_tagFromCorners(cam_id, corners_px, T_c_tag,
-                                               rmse)) {
-        stats.pnp_failed++;
+                                              rmse)) {
+        ++local_stats.pnp_failed;
         continue;
       }
       if (rmse > config.vio_init_apriltag_max_reproj_error_px) {
-        stats.rmse_rejected++;
+        ++local_stats.rmse_rejected;
         continue;
       }
 
@@ -389,13 +424,31 @@ void SqrtKeypointVioEstimator<Scalar_>::detectInitApriltags(
       obs.tag_id = detection.id;
       obs.T_c_tag = T_c_tag;
       obs.reprojection_rmse_px = rmse;
-      for (int i = 0; i < 4; i++) {
-        obs.corners_px[i] = detection.corners[i].template cast<Scalar>();
-      }
-      init_apriltag_observations.emplace_back(obs);
-      stats.accepted++;
+      obs.corners_px = corners_px;
+      accepted_observations.emplace_back(std::move(obs));
+      ++local_stats.accepted;
     }
   }
+
+  std::lock_guard<std::mutex> lock(init_apriltag_detection_mutex);
+  auto& stats = init_apriltag_detection_stats;
+  stats.cache_hits += local_stats.cache_hits;
+  stats.detections += local_stats.detections;
+  stats.unproject_failed += local_stats.unproject_failed;
+  stats.pnp_failed += local_stats.pnp_failed;
+  stats.projection_failed += local_stats.projection_failed;
+  stats.rmse_rejected += local_stats.rmse_rejected;
+  stats.accepted += local_stats.accepted;
+  for (auto& obs : accepted_observations) {
+    init_apriltag_observations.emplace_back(std::move(obs));
+  }
+  std::sort(init_apriltag_observations.begin(),
+            init_apriltag_observations.end(),
+            [](const InitApriltagObservation& lhs,
+               const InitApriltagObservation& rhs) {
+              return std::tie(lhs.t_ns, lhs.cam_id, lhs.tag_id) <
+                     std::tie(rhs.t_ns, rhs.cam_id, rhs.tag_id);
+            });
 
   if (stats.detections > 0 &&
       (stats.last_log_t_ns == 0 ||
@@ -405,18 +458,16 @@ void SqrtKeypointVioEstimator<Scalar_>::detectInitApriltags(
       active_frames.insert(obs.t_ns);
     }
     std::cout << "AprilTag init diagnostics: t_ns " << frame->t_ns
-              << " cache_hits " << stats.cache_hits
-              << " detections " << stats.detections
-              << " unproject_failed " << stats.unproject_failed
-              << " pnp_failed " << stats.pnp_failed
+              << " cache_hits " << stats.cache_hits << " detections "
+              << stats.detections << " unproject_failed "
+              << stats.unproject_failed << " pnp_failed " << stats.pnp_failed
               << " projection_failed " << stats.projection_failed
-              << " rmse_rejected " << stats.rmse_rejected
-              << " accepted_total " << stats.accepted
-              << " active_observations " << init_apriltag_observations.size()
-              << " active_frames " << active_frames.size() << std::endl;
+              << " rmse_rejected " << stats.rmse_rejected << " accepted_total "
+              << stats.accepted << " active_observations "
+              << init_apriltag_observations.size() << " active_frames "
+              << active_frames.size() << std::endl;
     stats.last_log_t_ns = frame->t_ns;
   }
-
 }
 
 template <class Scalar_>
@@ -1491,8 +1542,54 @@ bool SqrtKeypointVioEstimator<Scalar_>::computeInitImuMean(
 
 template <class Scalar_>
 bool SqrtKeypointVioEstimator<Scalar_>::estimateVisualRelativePose(
-    size_t idx0, size_t idx1, int cam_id, SE3& T_i0_i1,
-    size_t& inlier_count, InitRelativePoseDebug* debug) const {
+    size_t idx0, size_t idx1, int cam_id, SE3& T_i0_i1, size_t& inlier_count,
+    InitRelativePoseDebug* debug) const {
+  if (cam_id < 0 || idx0 >= init_keyframe_buffer.size() ||
+      idx1 >= init_keyframe_buffer.size() || !init_keyframe_buffer[idx0] ||
+      !init_keyframe_buffer[idx1]) {
+    return estimateVisualRelativePoseUncached(idx0, idx1, cam_id, T_i0_i1,
+                                              inlier_count, debug);
+  }
+
+  const int64_t t0_ns = init_keyframe_buffer[idx0]->t_ns;
+  const int64_t t1_ns = init_keyframe_buffer[idx1]->t_ns;
+  const InitRelativePoseCacheKey key(cam_id, t0_ns, t1_ns);
+  {
+    std::lock_guard<std::mutex> lock(init_relative_pose_cache_mutex);
+    const auto it = init_relative_pose_cache.find(key);
+    if (it != init_relative_pose_cache.end()) {
+      const CachedInitRelativePose& cached = *it->second;
+      T_i0_i1 = cached.T_i0_i1;
+      inlier_count = cached.inlier_count;
+      if (debug) {
+        *debug = cached.debug;
+        debug->idx0 = idx0;
+        debug->idx1 = idx1;
+      }
+      return cached.accepted;
+    }
+  }
+
+  InitRelativePoseDebug computed_debug;
+  const bool accepted = estimateVisualRelativePoseUncached(
+      idx0, idx1, cam_id, T_i0_i1, inlier_count, &computed_debug);
+  auto cached = std::make_shared<CachedInitRelativePose>();
+  cached->accepted = accepted;
+  cached->T_i0_i1 = T_i0_i1;
+  cached->inlier_count = inlier_count;
+  cached->debug = computed_debug;
+  {
+    std::lock_guard<std::mutex> lock(init_relative_pose_cache_mutex);
+    init_relative_pose_cache.emplace(key, cached);
+  }
+  if (debug) *debug = computed_debug;
+  return accepted;
+}
+
+template <class Scalar_>
+bool SqrtKeypointVioEstimator<Scalar_>::estimateVisualRelativePoseUncached(
+    size_t idx0, size_t idx1, int cam_id, SE3& T_i0_i1, size_t& inlier_count,
+    InitRelativePoseDebug* debug) const {
   inlier_count = 0;
   T_i0_i1 = SE3();
 
@@ -1548,8 +1645,9 @@ bool SqrtKeypointVioEstimator<Scalar_>::estimateVisualRelativePose(
     kd1.corners_3d.emplace_back(b1);
     md.matches.emplace_back(feature_id, feature_id);
     parallax_px.emplace_back((p1 - p0).norm());
-    const double cos_angle = std::max(-1.0, std::min(1.0,
-        b0.head<3>().normalized().dot(b1.head<3>().normalized())));
+    const double cos_angle =
+        std::max(-1.0, std::min(1.0, b0.head<3>().normalized().dot(
+                                         b1.head<3>().normalized())));
     parallax_deg.emplace_back(std::acos(cos_angle) * 180.0 / M_PI);
   }
 
@@ -1564,9 +1662,10 @@ bool SqrtKeypointVioEstimator<Scalar_>::estimateVisualRelativePose(
   const int min_inliers =
       orb_opts.enabled
           ? orb_opts.min_matches
-          : std::max(16, std::min(30,
-                                  std::max(1,
-                                           config.vio_init_min_tracks_per_cam / 2)));
+          : std::max(
+                16,
+                std::min(30,
+                         std::max(1, config.vio_init_min_tracks_per_cam / 2)));
   if (md.matches.size() < static_cast<size_t>(min_inliers)) return false;
 
   findInliersRansac(kd0, kd1, config.mapper_ransac_threshold, min_inliers, md);
@@ -1585,8 +1684,8 @@ bool SqrtKeypointVioEstimator<Scalar_>::estimateVisualRelativePose(
     for (const auto& inlier : md.inliers) {
       const Vec4 b0 = kd0.corners_3d[inlier.first].template cast<Scalar>();
       const Vec4 b1 = kd1.corners_3d[inlier.second].template cast<Scalar>();
-      const Vec4 p0 = triangulate(b0.template head<3>(),
-                                  b1.template head<3>(), T_0_1);
+      const Vec4 p0 =
+          triangulate(b0.template head<3>(), b1.template head<3>(), T_0_1);
       if (!p0.array().isFinite().all() || p0[3] <= Scalar(0)) continue;
 
       Vec4 p0_h;
@@ -1622,8 +1721,8 @@ bool SqrtKeypointVioEstimator<Scalar_>::estimateVisualRelativePose(
   for (const auto& inlier : md.inliers) {
     const Vec4 b0 = kd0.corners_3d[inlier.first].template cast<Scalar>();
     const Vec4 b1 = kd1.corners_3d[inlier.second].template cast<Scalar>();
-    const Vec4 p0 = triangulate(b0.template head<3>(),
-                                b1.template head<3>(), T_c0_c1);
+    const Vec4 p0 =
+        triangulate(b0.template head<3>(), b1.template head<3>(), T_c0_c1);
     if (!p0.array().isFinite().all() || p0[3] <= Scalar(0)) continue;
 
     Vec4 p0_h;
@@ -1634,15 +1733,13 @@ bool SqrtKeypointVioEstimator<Scalar_>::estimateVisualRelativePose(
 
     Vec2 proj0;
     if (calib.intrinsics[cam].project(p0_h, proj0)) {
-      reproj_errors.emplace_back(
-          static_cast<double>((proj0 - kd0.corners[inlier.first].cast<Scalar>())
-                                  .norm()));
+      reproj_errors.emplace_back(static_cast<double>(
+          (proj0 - kd0.corners[inlier.first].cast<Scalar>()).norm()));
     }
     Vec2 proj1;
     if (calib.intrinsics[cam].project(p1_h, proj1)) {
-      reproj_errors.emplace_back(
-          static_cast<double>((proj1 - kd1.corners[inlier.second].cast<Scalar>())
-                                  .norm()));
+      reproj_errors.emplace_back(static_cast<double>(
+          (proj1 - kd1.corners[inlier.second].cast<Scalar>()).norm()));
     }
   }
 
@@ -1652,9 +1749,9 @@ bool SqrtKeypointVioEstimator<Scalar_>::estimateVisualRelativePose(
     debug->rotation_deg =
         static_cast<double>(T_c0_c1.so3().log().norm()) * 180.0 / M_PI;
     if (!reproj_errors.empty()) {
-      const double sum2 = std::inner_product(reproj_errors.begin(),
-                                             reproj_errors.end(),
-                                             reproj_errors.begin(), 0.0);
+      const double sum2 =
+          std::inner_product(reproj_errors.begin(), reproj_errors.end(),
+                             reproj_errors.begin(), 0.0);
       debug->reprojection_rmse_px =
           std::sqrt(sum2 / static_cast<double>(reproj_errors.size()));
       debug->reprojection_p95_px = percentileCopy(reproj_errors, 0.95);
@@ -1785,6 +1882,19 @@ SqrtKeypointVioEstimator<Scalar_>::computeVisualRigInit(
   };
 
   std::map<std::tuple<size_t, size_t, size_t>, SE3> relative_pose_by_pair;
+  struct PairTask {
+    size_t i = 0;
+    size_t j = 0;
+    size_t cam_id = 0;
+  };
+  struct PairResult {
+    EIGEN_MAKE_ALIGNED_OPERATOR_NEW
+    SE3 T_i0_i1 = SE3();
+    size_t inliers = 0;
+    InitRelativePoseDebug debug;
+    bool accepted = false;
+  };
+  std::vector<PairTask> pair_tasks;
   for (size_t cam_id = 0; cam_id < cam_count; cam_id++) {
     if (cam_id >= calib.intrinsics.size() || cam_id >= calib.T_i_c.size()) {
       continue;
@@ -1795,22 +1905,40 @@ SqrtKeypointVioEstimator<Scalar_>::computeVisualRigInit(
     if (reference_cam_only && static_cast<int>(cam_id) != reference_cam) {
       continue;
     }
-
     for (size_t i = 0; i < init_keyframe_buffer.size(); i++) {
       for (size_t j = i + 1; j < init_keyframe_buffer.size(); j++) {
-        SE3 T_i0_i1;
-        size_t inliers = 0;
-        InitRelativePoseDebug pose_debug;
-        if (estimateVisualRelativePose(i, j, static_cast<int>(cam_id),
-                                       T_i0_i1, inliers, &pose_debug)) {
-          relative_pose_by_pair.emplace(std::make_tuple(i, j, cam_id),
-                                        T_i0_i1);
-          result.relative_pose_debug.emplace_back(pose_debug);
-        } else {
-          result.relative_pose_debug.emplace_back(pose_debug);
-        }
+        pair_tasks.push_back(PairTask{i, j, cam_id});
       }
     }
+  }
+
+  Eigen::aligned_vector<PairResult> pair_results(pair_tasks.size());
+  auto evaluate_pair = [&](size_t task_idx) {
+    const PairTask& task = pair_tasks[task_idx];
+    PairResult& pair = pair_results[task_idx];
+    pair.accepted = estimateVisualRelativePose(
+        task.i, task.j, static_cast<int>(task.cam_id), pair.T_i0_i1,
+        pair.inliers, &pair.debug);
+  };
+  if (config.vio_init_parallel_pair_estimation && pair_tasks.size() > 1) {
+    tbb::parallel_for(tbb::blocked_range<size_t>(0, pair_tasks.size()),
+                      [&](const tbb::blocked_range<size_t>& range) {
+                        for (size_t i = range.begin(); i != range.end(); ++i) {
+                          evaluate_pair(i);
+                        }
+                      });
+  } else {
+    for (size_t i = 0; i < pair_tasks.size(); ++i) evaluate_pair(i);
+  }
+
+  for (size_t task_idx = 0; task_idx < pair_tasks.size(); ++task_idx) {
+    const PairTask& task = pair_tasks[task_idx];
+    const PairResult& pair = pair_results[task_idx];
+    if (pair.accepted) {
+      relative_pose_by_pair.emplace(
+          std::make_tuple(task.i, task.j, task.cam_id), pair.T_i0_i1);
+    }
+    result.relative_pose_debug.emplace_back(pair.debug);
   }
 
   std::unordered_map<KeypointId, std::vector<VisualTrackObservation>> tracks;
@@ -2138,6 +2266,11 @@ template <class Scalar_>
 void SqrtKeypointVioEstimator<Scalar_>::writeVisualInitDebugCsv(
     const VisualRigInitResult& result, int cam_id) {
   if (!(config.vio_debug || config.vio_extended_logging)) return;
+  if (config.vio_init_debug_csv_mode == "off" ||
+      (config.vio_init_debug_csv_mode == "accepted" &&
+       !init_write_accepted_debug)) {
+    return;
+  }
   if (debug_output_dir.empty()) return;
 
   const std::string path = useOrbStyleVioInit()
@@ -2494,8 +2627,7 @@ bool SqrtKeypointVioEstimator<Scalar_>::refineMetricInitWithApriltags(
 
 template <class Scalar_>
 bool SqrtKeypointVioEstimator<Scalar_>::refineOrbStyleInertialInit(
-    const VisualRigInitResult& visual_result,
-    const std::vector<int64_t>& t_ns,
+    const VisualRigInitResult& visual_result, const std::vector<int64_t>& t_ns,
     const Eigen::aligned_vector<IntegratedImuMeasurement<Scalar>>& intervals,
     double& scale, Vec3& gravity_visual_w,
     Eigen::aligned_map<int64_t, Vec3>& vel_w_i_by_t_ns, Vec3& bg, Vec3& ba,
@@ -2518,7 +2650,8 @@ bool SqrtKeypointVioEstimator<Scalar_>::refineOrbStyleInertialInit(
   const int dim = ba_idx + 3;
   const bool use_apriltag_scale_prior =
       apriltag_result && apriltag_result->accepted &&
-      apriltag_result->scale > 0.0 && config.vio_init_apriltag_scale_weight > 0.0;
+      apriltag_result->scale > 0.0 &&
+      config.vio_init_apriltag_scale_weight > 0.0;
   const int rows = static_cast<int>(9 * interval_count + 7 +
                                     (use_apriltag_scale_prior ? 1 : 0));
 
@@ -2542,8 +2675,8 @@ bool SqrtKeypointVioEstimator<Scalar_>::refineOrbStyleInertialInit(
       std::sqrt(Scalar(std::max(0.0, config.vio_init_bg_weight)));
   const Scalar sqrt_ba_weight =
       std::sqrt(Scalar(std::max(0.0, config.vio_init_ba_weight)));
-  const Scalar sqrt_apriltag_scale_weight = std::sqrt(
-      Scalar(std::max(0.0, config.vio_init_apriltag_scale_weight)));
+  const Scalar sqrt_apriltag_scale_weight =
+      std::sqrt(Scalar(std::max(0.0, config.vio_init_apriltag_scale_weight)));
 
   auto build_residual = [&](const VecX& x_eval, VecX& r) -> bool {
     r.setZero(rows);
@@ -2591,6 +2724,85 @@ bool SqrtKeypointVioEstimator<Scalar_>::refineOrbStyleInertialInit(
     return r.array().isFinite().all();
   };
 
+  auto build_analytic_jacobian = [&](const VecX& x_eval, VecX& r_eval,
+                                     MatX& J) -> bool {
+    r_eval.setZero(rows);
+    J.setZero(rows, dim);
+    const Scalar eval_scale = std::exp(x_eval[log_scale_idx]);
+    const Vec3 eval_gravity = x_eval.template segment<3>(gravity_idx);
+    const Vec3 eval_bg = x_eval.template segment<3>(bg_idx);
+    const Vec3 eval_ba = x_eval.template segment<3>(ba_idx);
+    if (!std::isfinite(static_cast<double>(eval_scale)) ||
+        eval_scale <= Scalar(0) || !eval_gravity.array().isFinite().all() ||
+        !eval_bg.array().isFinite().all() ||
+        !eval_ba.array().isFinite().all()) {
+      return false;
+    }
+
+    for (size_t i = 0; i < interval_count; i++) {
+      PoseVelState<Scalar> state0;
+      PoseVelState<Scalar> state1;
+      state0.t_ns = t_ns[i];
+      state1.t_ns = t_ns[i + 1];
+      state0.T_w_i = visual_result.T_w_i_by_t_ns.at(t_ns[i]);
+      state1.T_w_i = visual_result.T_w_i_by_t_ns.at(t_ns[i + 1]);
+      state0.T_w_i.translation() *= eval_scale;
+      state1.T_w_i.translation() *= eval_scale;
+      state0.vel_w_i =
+          x_eval.template segment<3>(velocity_idx + static_cast<int>(3 * i));
+      state1.vel_w_i = x_eval.template segment<3>(
+          velocity_idx + static_cast<int>(3 * (i + 1)));
+
+      Eigen::Matrix<Scalar, N, N> J_state0;
+      Eigen::Matrix<Scalar, N, N> J_state1;
+      MatN3 J_bg;
+      MatN3 J_ba;
+      const VecN imu_r =
+          intervals[i].residual(state0, eval_gravity, state1, eval_bg, eval_ba,
+                                &J_state0, &J_state1, &J_bg, &J_ba);
+      if (!imu_r.array().isFinite().all()) return false;
+
+      const int row = static_cast<int>(N * i);
+      r_eval.template segment<N>(row) = imu_r;
+      J.template block<N, 1>(row, log_scale_idx) =
+          J_state0.template block<N, 3>(0, 0) * state0.T_w_i.translation() +
+          J_state1.template block<N, 3>(0, 0) * state1.T_w_i.translation();
+      const Scalar dt = Scalar(intervals[i].get_dt_ns()) * Scalar(1e-9);
+      const Mat3 R0_inv = state0.T_w_i.so3().inverse().matrix();
+      J.template block<3, 3>(row, gravity_idx) =
+          Scalar(-0.5) * dt * dt * R0_inv;
+      J.template block<3, 3>(row + 6, gravity_idx) = -dt * R0_inv;
+      J.template block<N, 3>(row, velocity_idx + static_cast<int>(3 * i)) =
+          J_state0.template block<N, 3>(0, 6);
+      J.template block<N, 3>(row,
+                             velocity_idx + static_cast<int>(3 * (i + 1))) =
+          J_state1.template block<N, 3>(0, 6);
+      J.template block<N, 3>(row, bg_idx) = J_bg;
+      J.template block<N, 3>(row, ba_idx) = J_ba;
+    }
+
+    int row = static_cast<int>(N * interval_count);
+    const Scalar eval_gravity_norm = eval_gravity.norm();
+    r_eval[row] = sqrt_gravity_weight * (eval_gravity_norm - gravity_norm);
+    if (eval_gravity_norm > Scalar(1e-12)) {
+      J.template block<1, 3>(row, gravity_idx) =
+          sqrt_gravity_weight * eval_gravity.transpose() / eval_gravity_norm;
+    }
+    ++row;
+    r_eval.template segment<3>(row) = sqrt_bg_weight * (eval_bg - bg_prior);
+    J.template block<3, 3>(row, bg_idx) = sqrt_bg_weight * Mat3::Identity();
+    row += 3;
+    r_eval.template segment<3>(row) = sqrt_ba_weight * (eval_ba - ba_prior);
+    J.template block<3, 3>(row, ba_idx) = sqrt_ba_weight * Mat3::Identity();
+    row += 3;
+    if (use_apriltag_scale_prior) {
+      r_eval[row] = sqrt_apriltag_scale_weight *
+                    (eval_scale - Scalar(apriltag_result->scale));
+      J(row, log_scale_idx) = sqrt_apriltag_scale_weight * eval_scale;
+    }
+    return r_eval.array().isFinite().all() && J.array().isFinite().all();
+  };
+
   VecX r;
   if (!build_residual(x, r)) return false;
   Scalar best_cost = r.squaredNorm();
@@ -2598,17 +2810,24 @@ bool SqrtKeypointVioEstimator<Scalar_>::refineOrbStyleInertialInit(
   step_norm = 0.0;
   iteration_count = 0;
 
-  for (int iter = 0; iter < orb_opts.inertial_iterations; iter++) {
+  bool use_analytic = config.vio_init_inertial_jacobian_mode == "analytic";
+  const int iteration_limit = use_analytic
+                                  ? std::max(orb_opts.inertial_iterations, 30)
+                                  : orb_opts.inertial_iterations;
+  for (int iter = 0; iter < iteration_limit; iter++) {
     MatX J(rows, dim);
-    J.setZero();
-    for (int c = 0; c < dim; c++) {
-      VecX x_eps = x;
-      const Scalar eps =
-          c == log_scale_idx ? Scalar(1e-4) : Scalar(1e-5);
-      x_eps[c] += eps;
-      VecX r_eps;
-      if (!build_residual(x_eps, r_eps)) return false;
-      J.col(c) = (r_eps - r) / eps;
+    bool analytic_ok = use_analytic && build_analytic_jacobian(x, r, J);
+    if (!analytic_ok) {
+      use_analytic = false;
+      J.setZero();
+      for (int c = 0; c < dim; c++) {
+        VecX x_eps = x;
+        const Scalar eps = c == log_scale_idx ? Scalar(1e-4) : Scalar(1e-5);
+        x_eps[c] += eps;
+        VecX r_eps;
+        if (!build_residual(x_eps, r_eps)) return false;
+        J.col(c) = (r_eps - r) / eps;
+      }
     }
 
     MatX H = J.transpose() * J;
@@ -2617,7 +2836,13 @@ bool SqrtKeypointVioEstimator<Scalar_>::refineOrbStyleInertialInit(
         H.diagonal().array().abs().matrix().cwiseMax(Scalar(1e-9));
     H.diagonal() += lambda_lm * damping_diag;
     const VecX step = -H.ldlt().solve(b);
-    if (!step.array().isFinite().all()) return false;
+    if (!step.array().isFinite().all()) {
+      if (use_analytic) {
+        use_analytic = false;
+        continue;
+      }
+      return false;
+    }
 
     VecX x_candidate = x + step;
     VecX r_candidate;
@@ -2637,16 +2862,19 @@ bool SqrtKeypointVioEstimator<Scalar_>::refineOrbStyleInertialInit(
   }
 
   MatX J_final(rows, dim);
-  J_final.setZero();
-  for (int c = 0; c < dim; c++) {
-    VecX x_eps = x;
-    const Scalar eps = c == log_scale_idx ? Scalar(1e-4) : Scalar(1e-5);
-    x_eps[c] += eps;
-    VecX r_eps;
-    if (!build_residual(x_eps, r_eps)) return false;
-    J_final.col(c) = (r_eps - r) / eps;
+  if (!(use_analytic && build_analytic_jacobian(x, r, J_final))) {
+    J_final.setZero();
+    for (int c = 0; c < dim; c++) {
+      VecX x_eps = x;
+      const Scalar eps = c == log_scale_idx ? Scalar(1e-4) : Scalar(1e-5);
+      x_eps[c] += eps;
+      VecX r_eps;
+      if (!build_residual(x_eps, r_eps)) return false;
+      J_final.col(c) = (r_eps - r) / eps;
+    }
   }
-  Eigen::JacobiSVD<MatX> svd(J_final, Eigen::ComputeThinU | Eigen::ComputeThinV);
+  Eigen::JacobiSVD<MatX> svd(J_final,
+                             Eigen::ComputeThinU | Eigen::ComputeThinV);
   const VecX sv = svd.singularValues();
   Scalar min_sv = std::numeric_limits<Scalar>::max();
   if (sv.size() > 0 && sv[0] > Scalar(0)) {
@@ -2669,14 +2897,19 @@ bool SqrtKeypointVioEstimator<Scalar_>::refineOrbStyleInertialInit(
   residual =
       static_cast<double>(std::sqrt(best_cost / Scalar(std::max(1, rows))));
   return std::isfinite(scale) && std::isfinite(residual) &&
-         gravity_visual_w.array().isFinite().all() && bg.array().isFinite().all() &&
-         ba.array().isFinite().all();
+         gravity_visual_w.array().isFinite().all() &&
+         bg.array().isFinite().all() && ba.array().isFinite().all();
 }
 
 template <class Scalar_>
 void SqrtKeypointVioEstimator<Scalar_>::writeOrbStyleInertialDebugCsv(
     const InitMetricResult& result, int cam_id) const {
   if (!(config.vio_debug || config.vio_extended_logging)) return;
+  if (config.vio_init_debug_csv_mode == "off" ||
+      (config.vio_init_debug_csv_mode == "accepted" &&
+       !init_write_accepted_debug)) {
+    return;
+  }
   if (debug_output_dir.empty()) return;
 
   const std::string path = debug_output_dir + "/vio_init_orb_inertial_debug.csv";
@@ -3266,6 +3499,28 @@ SqrtKeypointVioEstimator<Scalar_>::computeInitBootstrap(
     return result;
   }
 
+  const size_t retry_interval =
+      init_last_failure_stage == "metric"
+          ? static_cast<size_t>(config.vio_init_metric_retry_interval_frames)
+          : static_cast<size_t>(config.vio_init_visual_retry_interval_frames);
+  const bool same_signature =
+      init_has_attempt &&
+      quality.selected_keyframe_t_ns == init_last_keyframe_signature;
+  const size_t frames_since_attempt =
+      init_has_attempt ? init_input_frame_counter - init_last_attempt_frame
+                       : retry_interval;
+  if (init_has_attempt &&
+      (frames_since_attempt < retry_interval || same_signature)) {
+    stats_sums_.add("vio_init_attempt_skipped", 1.0).format("count");
+    return result;
+  }
+
+  init_has_attempt = true;
+  init_last_attempt_frame = init_input_frame_counter;
+  init_last_keyframe_signature = quality.selected_keyframe_t_ns;
+  stats_sums_.add("vio_init_attempts", 1.0).format("count");
+  Timer init_attempt_timer;
+
   init_keyframe_buffer.clear();
   for (int64_t keyframe_t_ns : quality.selected_keyframe_t_ns) {
     for (const auto& frame : init_frame_buffer) {
@@ -3316,7 +3571,12 @@ SqrtKeypointVioEstimator<Scalar_>::computeInitBootstrap(
     for (int cam_id : candidate_cams) {
       InitHypothesis hyp;
       hyp.cam_id = cam_id;
+      Timer visual_timer;
       hyp.visual = computeVisualRigInit(cam_id, true);
+      stats_sums_
+          .add(fmt::format("vio_init_visual_s_cam{}", cam_id),
+               visual_timer.elapsed())
+          .format("s");
       recordVisualInitDiagnostics(hyp.visual, cam_id);
 
       stats_sums_
@@ -3359,7 +3619,15 @@ SqrtKeypointVioEstimator<Scalar_>::computeInitBootstrap(
       }
 
       if (config.vio_init_metric_initializer) {
+        if (config.vio_init_apriltag_detection_mode == "lazy_keyframes") {
+          ensureInitApriltagsForKeyframes();
+        }
+        Timer metric_timer;
         hyp.metric = computeMetricInit(hyp.visual, fallback_bg, fallback_ba);
+        stats_sums_
+            .add(fmt::format("vio_init_metric_s_cam{}", cam_id),
+                 metric_timer.elapsed())
+            .format("s");
         stats_sums_
             .add(fmt::format("vio_init_metric_accepted_cam{}", cam_id),
                  hyp.metric.accepted ? 1.0 : 0.0)
@@ -3441,6 +3709,13 @@ SqrtKeypointVioEstimator<Scalar_>::computeInitBootstrap(
     }
 
     if (!std::isfinite(best.score)) {
+      const bool metric_failure =
+          best_wait_reason.rfind("metric_", 0) == 0 ||
+          best_wait_reason.rfind("apriltag_", 0) == 0;
+      init_last_failure_stage = metric_failure ? "metric" : "visual";
+      stats_sums_
+          .add("vio_init_attempt_total_s", init_attempt_timer.elapsed())
+          .format("s");
       if (config.vio_debug || config.vio_extended_logging) {
         std::cout << "Buffered VIO init waiting: " << best_wait_reason
                   << " candidate_cams " << candidate_cams.size()
@@ -3457,6 +3732,15 @@ SqrtKeypointVioEstimator<Scalar_>::computeInitBootstrap(
     init_reference_cam = best.cam_id;
     init_visual_result = best.visual;
     init_metric_result = best.metric;
+    init_last_failure_stage.clear();
+    if (config.vio_init_debug_csv_mode == "accepted") {
+      init_write_accepted_debug = true;
+      writeVisualInitDebugCsv(init_visual_result, init_reference_cam);
+      if (config.vio_init_metric_initializer) {
+        writeOrbStyleInertialDebugCsv(init_metric_result, init_reference_cam);
+      }
+      init_write_accepted_debug = false;
+    }
     backend_active_cams = init_active_cams;
     if (config.vio_no_overlap_lock_selected_cam_after_init &&
         init_reference_cam >= 0 &&
@@ -3577,6 +3861,9 @@ SqrtKeypointVioEstimator<Scalar_>::computeInitBootstrap(
       result.imu_sample_count = metric_result.interval_count;
       pending_init_landmarks = metric_result.pending_landmarks;
 
+      stats_sums_
+          .add("vio_init_attempt_total_s", init_attempt_timer.elapsed())
+          .format("s");
       if (config.vio_debug || config.vio_extended_logging) {
         std::cout << "Buffered VIO metric init accepted: t_ns "
                   << metric_result.t_ns << " selected_cam "
@@ -3618,6 +3905,9 @@ SqrtKeypointVioEstimator<Scalar_>::computeInitBootstrap(
     result.T_w_i = static_bootstrap.T_w_i;
   }
 
+  stats_sums_
+      .add("vio_init_attempt_total_s", init_attempt_timer.elapsed())
+      .format("s");
   return result;
 }
 
