@@ -353,6 +353,10 @@ def robust_weight(norm: np.ndarray, huber_px: float) -> np.ndarray:
     return np.where(norm <= huber_px, 1.0, huber_px / np.maximum(norm, 1e-300))
 
 
+def l2_cost_from_residuals(residuals: np.ndarray) -> float:
+    return float(0.5 * np.sum(residuals * residuals))
+
+
 def generic_stats(errors: np.ndarray) -> Dict[str, float]:
     finite = errors[np.isfinite(errors)]
     if finite.size == 0:
@@ -426,7 +430,10 @@ def model_errors(model: str, params: Sequence[float], rays: np.ndarray, pixels: 
     uv, valid = project_model(model, params, rays)
     errors = np.linalg.norm(uv - pixels, axis=1)
     errors = errors[valid & np.isfinite(errors)]
-    cost = robust_cost_from_errors(errors, 2.0)
+    if model == "kb4":
+        cost = l2_cost_from_residuals(errors)
+    else:
+        cost = robust_cost_from_errors(errors, 2.0)
     return errors, cost
 
 
@@ -462,7 +469,8 @@ def fit_kb4_lm(initial: np.ndarray, rays: np.ndarray, pixels: np.ndarray, args: 
     params = initial.astype(np.float64).copy()
     eps = np.array([1e-3, 1e-3, 1e-3, 1e-3, 1e-6, 1e-6, 1e-6, 1e-6], dtype=np.float64)
     damping = 1e-3
-    current_cost = evaluate_cost("kb4", params, rays, pixels, args.robust_huber_px)
+    projections, _ = kb4_project(params, rays)
+    current_cost = l2_cost_from_residuals(projections - pixels)
     initial_cost = current_cost
     accepted = 0
     iterations = 0
@@ -471,7 +479,6 @@ def fit_kb4_lm(initial: np.ndarray, rays: np.ndarray, pixels: np.ndarray, args: 
         iterations = iteration + 1
         projections, _ = kb4_project(params, rays)
         residual = projections - pixels
-        weights = robust_weight(np.linalg.norm(residual, axis=1), args.robust_huber_px)
         jacobians = []
         for j in range(8):
             p2 = params.copy()
@@ -483,10 +490,10 @@ def fit_kb4_lm(initial: np.ndarray, rays: np.ndarray, pixels: np.ndarray, args: 
         g = np.zeros(8, dtype=np.float64)
         for a in range(8):
             ja = jacobians[a]
-            g[a] = np.sum(weights * np.einsum("ij,ij->i", ja, residual))
+            g[a] = np.sum(np.einsum("ij,ij->i", ja, residual))
             for b in range(a, 8):
                 jb = jacobians[b]
-                h[a, b] = np.sum(weights * np.einsum("ij,ij->i", ja, jb))
+                h[a, b] = np.sum(np.einsum("ij,ij->i", ja, jb))
         h = h + np.triu(h, 1).T
         diag = np.diag_indices_from(h)
         h[diag] += damping * np.maximum(1.0, h[diag])
@@ -498,7 +505,8 @@ def fit_kb4_lm(initial: np.ndarray, rays: np.ndarray, pixels: np.ndarray, args: 
             continue
 
         candidate = params + delta
-        candidate_cost = evaluate_cost("kb4", candidate, rays, pixels, args.robust_huber_px)
+        candidate_projection, _ = kb4_project(candidate, rays)
+        candidate_cost = l2_cost_from_residuals(candidate_projection - pixels)
         if math.isfinite(candidate_cost) and candidate_cost < current_cost:
             params = candidate
             current_cost = candidate_cost
@@ -1049,7 +1057,10 @@ def create_parser() -> argparse.ArgumentParser:
     parser.add_argument("--max-theta-deg", type=float, default=175.0)
     parser.add_argument("--max-horizontal-fov-deg", type=float, default=360.0)
     parser.add_argument("--max-vertical-fov-deg", type=float, default=360.0)
-    parser.add_argument("--robust-huber-px", type=float, default=2.0)
+    parser.add_argument(
+        "--robust-huber-px", type=float, default=2.0,
+        help="Huber threshold for DoubleSphere fitting; KB4 always uses pure L2.",
+    )
     parser.add_argument("--max-iters", type=int, default=60, help="Maximum LM iterations for KB4.")
     parser.add_argument("--max-nfev", type=int, default=200, help="Maximum local optimizer iterations per DS xi/alpha seed.")
     parser.add_argument("--initial-xi", type=float, default=0.0)
@@ -1112,7 +1123,7 @@ def validate_args(args: argparse.Namespace) -> None:
         raise ValueError("--max-horizontal-fov-deg must be in (0, 360]")
     if args.max_vertical_fov_deg <= 0.0 or args.max_vertical_fov_deg > 360.0:
         raise ValueError("--max-vertical-fov-deg must be in (0, 360]")
-    if args.robust_huber_px <= 0.0:
+    if args.model == "ds" and args.robust_huber_px <= 0.0:
         raise ValueError("--robust-huber-px must be positive")
     if args.max_iters <= 0 or args.max_nfev <= 0:
         raise ValueError("--max-iters and --max-nfev must be positive")

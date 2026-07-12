@@ -6,10 +6,11 @@ https://gitlab.com/VladyslavUsenko/basalt.git
 */
 #pragma once
 
-#include <basalt/camera/generic_camera.hpp>
 #include <basalt/io/dataset_io.h>
 #include <basalt/io/x3_offset_remap.h>
 #include <basalt/utils/filesystem.h>
+#include <basalt/calibration/calibration.hpp>
+#include <basalt/camera/generic_camera.hpp>
 
 #include <mutex>
 #include <unordered_map>
@@ -181,6 +182,15 @@ class X3McapVioDataset : public VioDataset {
     double resize_ratio = 0.375;
     std::string cache_dir;
     Eigen::aligned_vector<Eigen::Vector2i> expected_resolutions;
+    bool auto_calibration = false;
+    // Physical cam0 is the back camera. T_imu_cam0 maps cam0 points to IMU.
+    Sophus::SE3d T_imu_cam0;
+    bool has_T_imu_cam0 = false;
+    double calib_crop_src_width = 0.0;
+    double calib_crop_src_height = 0.0;
+    double calib_crop_dst_width = 0.0;
+    double calib_crop_dst_height = 0.0;
+    bool has_calib_crop = false;
     size_t start_frame_index = 0;
     int downsample = 2;
   };
@@ -206,8 +216,7 @@ class X3McapVioDataset : public VioDataset {
     return gt_timestamps;
   }
 
-  const Eigen::aligned_vector<Sophus::SE3d>& get_gt_pose_data()
-      const override {
+  const Eigen::aligned_vector<Sophus::SE3d>& get_gt_pose_data() const override {
     return gt_pose_data;
   }
 
@@ -243,6 +252,14 @@ class X3McapVioDataset : public VioDataset {
   mutable std::vector<ManagedImage<uint16_t>::Ptr> cached_images;
 };
 
+struct X3McapCameraExtrinsics {
+  EIGEN_MAKE_ALIGNED_OPERATOR_NEW
+
+  // T_imu_camera maps points from the named camera frame into the IMU frame.
+  Sophus::SE3d T_imu_back;
+  Sophus::SE3d T_imu_front;
+};
+
 class X3McapIO : public DatasetIoInterface {
  public:
   using Options = X3McapVioDataset::Options;
@@ -250,12 +267,36 @@ class X3McapIO : public DatasetIoInterface {
   static void setOptions(const Options& options);
   static Options getOptions();
 
+  static X3McapCameraExtrinsics buildMcapCameraExtrinsics(
+      const Sophus::SE3d& legacy_T_imu_back,
+      const Sophus::SE3d& legacy_T_imu_front);
+
+  static Calibration<double> buildCalibration(
+      const X3V3Lens& back_lens, const X3V3Lens& front_lens,
+      const Sophus::SE3d& legacy_T_imu_back,
+      const Sophus::SE3d& legacy_T_imu_front,
+      const Sophus::SE3d& configured_T_imu_cam0,
+      const std::vector<std::string>& camera_order);
+  static Calibration<double> buildCalibration(
+      const X3V3Lens& back_lens, const X3V3Lens& front_lens,
+      const Sophus::SE3d& legacy_T_imu_back,
+      const Sophus::SE3d& legacy_T_imu_front,
+      const std::vector<std::string>& camera_order);
+
+  const Calibration<double>& get_generated_calibration() const;
+  bool has_generated_calibration() const { return has_generated_calibration_; }
+
   void read(const std::string& path) override;
-  void reset() override { data.reset(); }
+  void reset() override {
+    data.reset();
+    has_generated_calibration_ = false;
+  }
   VioDatasetPtr get_data() override { return data; }
 
  private:
   std::shared_ptr<X3McapVioDataset> data;
+  Calibration<double> generated_calibration_;
+  bool has_generated_calibration_ = false;
 };
 
 class X3IO : public DatasetIoInterface {

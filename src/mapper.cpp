@@ -55,6 +55,7 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 #include <basalt/io/dataset_io.h>
 #include <basalt/io/marg_data_io.h>
+#include <basalt/io/mapper_map_io.h>
 #include <basalt/optimization/accumulator.h>
 #include <basalt/spline/se3_spline.h>
 #include <basalt/utils/filesystem.h>
@@ -165,6 +166,7 @@ Button save_traj_btn("ui.save_traj", &saveTrajectoryButton);
 pangolin::OpenGlRenderState camera;
 
 std::string marg_data_path;
+std::string mapper_map_output_path;
 
 int main(int argc, char** argv) {
   bool show_gui = true;
@@ -185,6 +187,9 @@ int main(int argc, char** argv) {
   app.add_option("--config-path", config_path, "Path to config file.");
 
   app.add_option("--result-path", result_path, "Path to config file.");
+
+  app.add_option("--map-output", mapper_map_output_path,
+                 "Write the optimized compact mapper map.");
 
   try {
     app.parse(argc, argv);
@@ -369,6 +374,21 @@ int main(int argc, char** argv) {
     optimize();
     filter();
     optimize();
+
+    if (!mapper_map_output_path.empty()) {
+      try {
+        const std::string session_name = trajectory_output_dir.filename().string();
+        basalt::saveMapperMap(
+            mapper_map_output_path,
+            basalt::createMapperMap(session_name, *nrf_mapper));
+        std::cout << "Saved compact mapper map in "
+                  << mapper_map_output_path << std::endl;
+      } catch (const std::exception& e) {
+        std::cerr << "Failed to save compact mapper map: " << e.what()
+                  << std::endl;
+        return 1;
+      }
+    }
 
     try {
       recoverFullRateTrajectory();

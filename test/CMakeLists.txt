@@ -38,6 +38,13 @@ if(BASALT_BUILD_TESTS OR BASALT_BUILD_X3_TESTS)
   target_include_directories(test_mapper_trajectory
     PRIVATE ${BASALT_TEST_INCLUDE_DIRS})
   gtest_add_tests(TARGET test_mapper_trajectory AUTO)
+
+  add_executable(test_map_alignment src/test_map_alignment.cpp)
+  target_link_libraries(test_map_alignment
+    GTest::gtest GTest::gtest_main basalt)
+  target_include_directories(test_map_alignment
+    PRIVATE ${BASALT_TEST_INCLUDE_DIRS})
+  gtest_add_tests(TARGET test_map_alignment AUTO)
 endif()
 
 if(BASALT_BUILD_X3_TESTS)

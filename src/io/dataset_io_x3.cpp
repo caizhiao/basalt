@@ -902,7 +902,6 @@ void X3JpegIO::read(const std::string& path_str) {
   }
 }
 
-
 namespace {
 
 X3McapIO::Options g_x3_mcap_options;
@@ -925,10 +924,28 @@ struct X3McapCompressedImageMsg {
   std::vector<uint8_t> data;
 };
 
+struct X3McapCameraInfoMsg {
+  X3McapHeaderStamp header;
+  uint32_t height = 0;
+  uint32_t width = 0;
+  std::string distortion_model;
+  std::vector<double> distortion;
+  std::array<double, 9> k{};
+};
+
+struct X3McapStaticTransform {
+  X3McapHeaderStamp header;
+  std::string child_frame_id;
+  Eigen::Vector3d translation = Eigen::Vector3d::Zero();
+  Eigen::Quaterniond rotation = Eigen::Quaterniond::Identity();
+};
+
 class X3McapCdrReader {
  public:
   X3McapCdrReader(const uint8_t* data, size_t size) : data_(data), size_(size) {
-    if (size_ < 4) throw std::runtime_error("CDR payload is shorter than encapsulation header");
+    if (size_ < 4)
+      throw std::runtime_error(
+          "CDR payload is shorter than encapsulation header");
     if (!(data_[0] == 0 && (data_[1] == 1 || data_[1] == 3))) {
       std::ostringstream os;
       os << "unsupported CDR encapsulation 0x" << std::hex
@@ -941,6 +958,11 @@ class X3McapCdrReader {
   }
 
   int32_t readInt32() { return static_cast<int32_t>(readUint32()); }
+
+  uint8_t readUint8() {
+    require(1);
+    return data_[offset_++];
+  }
 
   uint32_t readUint32() {
     align(4);
@@ -989,7 +1011,8 @@ class X3McapCdrReader {
     const size_t relative = offset_ - base_;
     const size_t padding = (alignment - (relative % alignment)) % alignment;
     offset_ += padding;
-    if (offset_ > size_) throw std::runtime_error("CDR alignment moved past end of payload");
+    if (offset_ > size_)
+      throw std::runtime_error("CDR alignment moved past end of payload");
   }
 
   void require(size_t bytes) const {
@@ -1063,23 +1086,411 @@ X3McapCompressedImageMsg parseX3McapCompressedImageMessage(
   return msg;
 }
 
+X3McapCameraInfoMsg parseX3McapCameraInfoMessage(const mcap::Message& message) {
+  X3McapCdrReader reader(reinterpret_cast<const uint8_t*>(message.data),
+                         static_cast<size_t>(message.dataSize));
+  X3McapCameraInfoMsg msg;
+  msg.header = readX3McapHeader(reader);
+  msg.height = reader.readUint32();
+  msg.width = reader.readUint32();
+  msg.distortion_model = reader.readString();
+  const uint32_t distortion_size = reader.readUint32();
+  msg.distortion.reserve(distortion_size);
+  for (uint32_t i = 0; i < distortion_size; ++i) {
+    msg.distortion.emplace_back(reader.readFloat64());
+  }
+  for (double& value : msg.k) value = reader.readFloat64();
+  for (int i = 0; i < 9; ++i) (void)reader.readFloat64();
+  for (int i = 0; i < 12; ++i) (void)reader.readFloat64();
+  (void)reader.readUint32();
+  (void)reader.readUint32();
+  for (int i = 0; i < 4; ++i) (void)reader.readUint32();
+  (void)reader.readUint8();
+  return msg;
+}
+
+std::vector<X3McapStaticTransform> parseX3McapTfMessage(
+    const mcap::Message& message) {
+  X3McapCdrReader reader(reinterpret_cast<const uint8_t*>(message.data),
+                         static_cast<size_t>(message.dataSize));
+  const uint32_t count = reader.readUint32();
+  std::vector<X3McapStaticTransform> transforms;
+  transforms.reserve(count);
+  for (uint32_t i = 0; i < count; ++i) {
+    X3McapStaticTransform transform;
+    transform.header = readX3McapHeader(reader);
+    transform.child_frame_id = reader.readString();
+    for (int j = 0; j < 3; ++j) {
+      transform.translation[j] = reader.readFloat64();
+    }
+    const double qx = reader.readFloat64();
+    const double qy = reader.readFloat64();
+    const double qz = reader.readFloat64();
+    const double qw = reader.readFloat64();
+    transform.rotation = Eigen::Quaterniond(qw, qx, qy, qz);
+    transforms.emplace_back(transform);
+  }
+  return transforms;
+}
+
+bool cameraInfoEquivalent(const X3McapCameraInfoMsg& lhs,
+                          const X3McapCameraInfoMsg& rhs) {
+  if (lhs.header.frame_id != rhs.header.frame_id || lhs.height != rhs.height ||
+      lhs.width != rhs.width || lhs.distortion_model != rhs.distortion_model ||
+      lhs.distortion.size() != rhs.distortion.size()) {
+    return false;
+  }
+  constexpr double kTolerance = 1e-12;
+  for (size_t i = 0; i < lhs.distortion.size(); ++i) {
+    if (std::abs(lhs.distortion[i] - rhs.distortion[i]) > kTolerance) {
+      return false;
+    }
+  }
+  for (size_t i = 0; i < lhs.k.size(); ++i) {
+    if (std::abs(lhs.k[i] - rhs.k[i]) > kTolerance) return false;
+  }
+  return true;
+}
+
+Eigen::Matrix3d rotX3X(double theta) {
+  const double c = std::cos(theta);
+  const double s = std::sin(theta);
+  Eigen::Matrix3d r;
+  r << 1.0, 0.0, 0.0, 0.0, c, -s, 0.0, s, c;
+  return r;
+}
+
+Eigen::Matrix3d rotX3Y(double theta) {
+  const double c = std::cos(theta);
+  const double s = std::sin(theta);
+  Eigen::Matrix3d r;
+  r << c, 0.0, s, 0.0, 1.0, 0.0, -s, 0.0, c;
+  return r;
+}
+
+Eigen::Matrix3d rotX3Z(double theta) {
+  const double c = std::cos(theta);
+  const double s = std::sin(theta);
+  Eigen::Matrix3d r;
+  r << c, -s, 0.0, s, c, 0.0, 0.0, 0.0, 1.0;
+  return r;
+}
+
+Eigen::Vector3d legacyX3EulerZyx(const Eigen::Matrix3d& rotation) {
+  const double pitch =
+      std::asin(std::max(-1.0, std::min(1.0, -rotation(2, 0))));
+  const double cos_pitch = std::cos(pitch);
+  if (std::abs(cos_pitch) < 1e-8) {
+    throw std::runtime_error(
+        "X3 /tf_static rotation is at a ZYX Euler singularity");
+  }
+  const double yaw = std::atan2(rotation(1, 0), rotation(0, 0));
+  const double roll = std::atan2(rotation(2, 1), rotation(2, 2));
+  return Eigen::Vector3d(yaw, pitch, roll);
+}
+
+Eigen::Matrix3d documentedX3BodyToCamera(const Eigen::Matrix3d& legacy_rotation,
+                                         const std::string& camera_name) {
+  const Eigen::Vector3d euler = legacyX3EulerZyx(legacy_rotation);
+  Eigen::Matrix3d rotation =
+      rotX3Y(euler.y() + M_PI_2) * rotX3Z(euler.x()) * rotX3X(euler.z());
+  if (camera_name == "back") rotation = rotation * rotX3Z(M_PI);
+  return rotation;
+}
+
+Eigen::Vector2d distortX3McapLens(const X3V3Lens& lens, double xp, double yp) {
+  const double r2 = xp * xp + yp * yp;
+  const double r4 = r2 * r2;
+  const double r6 = r4 * r2;
+  const double radial = 1.0 + lens.k1 * r2 + lens.k2 * r4 + lens.k3 * r6;
+  return {
+      xp * radial + 2.0 * lens.p1 * xp * yp + lens.p2 * (r2 + 2.0 * xp * xp),
+      yp * radial + 2.0 * lens.p2 * xp * yp + lens.p1 * (r2 + 2.0 * yp * yp)};
+}
+
+bool unprojectX3McapLens(const X3V3Lens& lens, double u, double v,
+                         Eigen::Vector3d* bearing) {
+  double xp = (u - lens.cx) / lens.fx;
+  double yp = (v - lens.cy) / lens.fy;
+  const double xd_target = xp;
+  const double yd_target = yp;
+  constexpr double kEps = 1e-6;
+  for (int iter = 0; iter < 30; ++iter) {
+    const Eigen::Vector2d distorted = distortX3McapLens(lens, xp, yp);
+    const Eigen::Vector2d residual =
+        distorted - Eigen::Vector2d(xd_target, yd_target);
+    if (residual.squaredNorm() < 1e-24) break;
+    const Eigen::Vector2d dx = distortX3McapLens(lens, xp + kEps, yp);
+    const Eigen::Vector2d dy = distortX3McapLens(lens, xp, yp + kEps);
+    Eigen::Matrix2d jacobian;
+    jacobian.col(0) = (dx - distorted) / kEps;
+    jacobian.col(1) = (dy - distorted) / kEps;
+    if (std::abs(jacobian.determinant()) < 1e-14) return false;
+    Eigen::Vector2d step = jacobian.inverse() * -residual;
+    if (step.norm() > 0.5) step *= 0.5 / step.norm();
+    xp += step.x();
+    yp += step.y();
+  }
+
+  const double rho2 = xp * xp + yp * yp;
+  const double a = rho2 + 1.0;
+  const double b = 2.0 * rho2 * lens.xi;
+  const double c = rho2 * lens.xi * lens.xi - 1.0;
+  const double discriminant = b * b - 4.0 * a * c;
+  if (discriminant < 0.0) return false;
+  const double z = (-b + std::sqrt(discriminant)) / (2.0 * a);
+  *bearing = Eigen::Vector3d(xp * (z + lens.xi), yp * (z + lens.xi), z);
+  const double norm = bearing->norm();
+  if (!(norm > 0.0) || !std::isfinite(norm)) return false;
+  *bearing /= norm;
+  return bearing->allFinite();
+}
+
+Eigen::Vector2d projectKb4(const Eigen::Matrix<double, 8, 1>& params,
+                           const Eigen::Vector3d& bearing) {
+  const double radius = std::hypot(bearing.x(), bearing.y());
+  if (radius < 1e-12) return {params[2], params[3]};
+  const double theta = std::atan2(radius, bearing.z());
+  const double theta2 = theta * theta;
+  double distorted =
+      (((params[7] * theta2 + params[6]) * theta2 + params[5]) * theta2 +
+       params[4]) *
+          theta2 +
+      1.0;
+  distorted *= theta;
+  return {params[0] * bearing.x() * distorted / radius + params[2],
+          params[1] * bearing.y() * distorted / radius + params[3]};
+}
+
+Eigen::Matrix<double, 8, 1> fitX3McapKb4(const X3V3Lens& lens) {
+  struct Sample {
+    Eigen::Vector3d bearing;
+    Eigen::Vector2d pixel;
+  };
+  constexpr int kSampleStep = 12;
+  constexpr double kValidRadiusRatio = 0.92;
+  constexpr int kMaxIterations = 60;
+  const double radius =
+      0.5 * std::min(lens.width, lens.height) * kValidRadiusRatio;
+  std::vector<Sample> samples;
+  for (double y = 0.5 * kSampleStep; y < lens.height; y += kSampleStep) {
+    for (double x = 0.5 * kSampleStep; x < lens.width; x += kSampleStep) {
+      if (std::hypot(x - lens.cx, y - lens.cy) > radius) continue;
+      Eigen::Vector3d bearing;
+      if (!unprojectX3McapLens(lens, x, y, &bearing)) continue;
+      if (std::atan2(std::hypot(bearing.x(), bearing.y()), bearing.z()) >
+          175.0 * M_PI / 180.0) {
+        continue;
+      }
+      samples.push_back({bearing, Eigen::Vector2d(x, y)});
+    }
+  }
+  if (samples.size() < 16) {
+    throw std::runtime_error(
+        "not enough valid Insta360 V3 samples for KB4 fitting");
+  }
+
+  Eigen::Matrix<double, 8, 1> params;
+  params << lens.fx, lens.fy, lens.cx, lens.cy, 0.0, 0.0, 0.0, 0.0;
+  const Eigen::Matrix<double, 8, 1> eps =
+      (Eigen::Matrix<double, 8, 1>() << 1e-3, 1e-3, 1e-3, 1e-3, 1e-6, 1e-6,
+       1e-6, 1e-6)
+          .finished();
+  auto cost = [&](const Eigen::Matrix<double, 8, 1>& candidate) {
+    double value = 0.0;
+    for (const Sample& sample : samples) {
+      const Eigen::Vector2d residual =
+          projectKb4(candidate, sample.bearing) - sample.pixel;
+      value += 0.5 * residual.squaredNorm();
+    }
+    return value;
+  };
+
+  double damping = 1e-3;
+  double current_cost = cost(params);
+  for (int iter = 0; iter < kMaxIterations; ++iter) {
+    Eigen::Matrix<double, 8, 8> hessian = Eigen::Matrix<double, 8, 8>::Zero();
+    Eigen::Matrix<double, 8, 1> gradient = Eigen::Matrix<double, 8, 1>::Zero();
+    for (const Sample& sample : samples) {
+      const Eigen::Vector2d projection = projectKb4(params, sample.bearing);
+      const Eigen::Vector2d residual = projection - sample.pixel;
+      Eigen::Matrix<double, 2, 8> jacobian;
+      for (int column = 0; column < 8; ++column) {
+        Eigen::Matrix<double, 8, 1> perturbed = params;
+        perturbed[column] += eps[column];
+        jacobian.col(column) =
+            (projectKb4(perturbed, sample.bearing) - projection) / eps[column];
+      }
+      hessian.noalias() += jacobian.transpose() * jacobian;
+      gradient.noalias() += jacobian.transpose() * residual;
+    }
+    for (int i = 0; i < 8; ++i) {
+      hessian(i, i) += damping * std::max(1.0, hessian(i, i));
+    }
+    const Eigen::Matrix<double, 8, 1> delta =
+        hessian.partialPivLu().solve(-gradient);
+    if (!delta.allFinite()) {
+      damping *= 10.0;
+      continue;
+    }
+    const Eigen::Matrix<double, 8, 1> candidate = params + delta;
+    const double candidate_cost = cost(candidate);
+    if (std::isfinite(candidate_cost) && candidate_cost < current_cost) {
+      params = candidate;
+      current_cost = candidate_cost;
+      damping = std::max(1e-12, damping * 0.3);
+      if (delta.norm() < 1e-9) break;
+    } else {
+      damping *= 10.0;
+    }
+  }
+  return params;
+}
+
+X3V3Lens x3LensFromCameraInfo(const X3McapCameraInfoMsg& info,
+                              const X3McapIO::Options& options) {
+  if (info.distortion_model != "insta360_v3") {
+    throw std::runtime_error("CameraInfo frame " + info.header.frame_id +
+                             " uses unsupported distortion_model '" +
+                             info.distortion_model + "'");
+  }
+  if (info.distortion.size() != 6) {
+    throw std::runtime_error("CameraInfo frame " + info.header.frame_id +
+                             " must contain D=[xi,k1,k2,k3,p1,p2]");
+  }
+  if (info.width == 0 || info.height == 0 || info.width != info.height ||
+      !(info.k[0] > 0.0) || !(info.k[4] > 0.0)) {
+    throw std::runtime_error(
+        "CameraInfo frame " + info.header.frame_id +
+        " has invalid X3 image dimensions or focal lengths");
+  }
+  const int target_width =
+      std::max(1, static_cast<int>(std::llround(info.width *
+                                               options.resize_ratio)));
+  const int target_height =
+      std::max(1, static_cast<int>(std::llround(info.height *
+                                               options.resize_ratio)));
+  X3V3Lens lens;
+  lens.xi = info.distortion[0];
+  lens.fx = info.k[0];
+  lens.fy = info.k[4];
+  lens.cx = info.k[2];
+  lens.cy = info.k[5];
+  lens.k1 = info.distortion[1];
+  lens.k2 = info.distortion[2];
+  lens.k3 = info.distortion[3];
+  lens.p1 = info.distortion[4];
+  lens.p2 = info.distortion[5];
+  lens.width = static_cast<int>(info.width);
+  lens.height = static_cast<int>(info.height);
+
+  const double crop_width =
+      info.width * options.calib_crop_dst_width /
+      options.calib_crop_src_width;
+  const double crop_height =
+      info.height * options.calib_crop_dst_height /
+      options.calib_crop_src_height;
+  const double crop_x = lens.cx - 0.5 * crop_width;
+  const double crop_y = lens.cy - 0.5 * crop_height;
+  const double scale_x = target_width / crop_width;
+  const double scale_y = target_height / crop_height;
+  lens.fx *= scale_x;
+  lens.fy *= scale_y;
+  lens.cx = (lens.cx - crop_x) * scale_x;
+  lens.cy = (lens.cy - crop_y) * scale_y;
+  lens.width = target_width;
+  lens.height = target_height;
+  return lens;
+}
+
+const X3McapStaticTransform& findX3StaticTransform(
+    const std::vector<X3McapStaticTransform>& transforms,
+    const std::string& parent_frame, const std::string& child_frame) {
+  const X3McapStaticTransform* match = nullptr;
+  for (const X3McapStaticTransform& transform : transforms) {
+    if (transform.header.frame_id != parent_frame ||
+        transform.child_frame_id != child_frame) {
+      continue;
+    }
+    if (match) {
+      throw std::runtime_error("duplicate /tf_static transform " +
+                               parent_frame + " -> " + child_frame);
+    }
+    match = &transform;
+  }
+  if (!match) {
+    throw std::runtime_error("missing /tf_static transform " + parent_frame +
+                             " -> " + child_frame);
+  }
+  if (!match->translation.allFinite() ||
+      !match->rotation.coeffs().allFinite() || match->rotation.norm() < 1e-12) {
+    throw std::runtime_error("invalid /tf_static transform " + parent_frame +
+                             " -> " + child_frame);
+  }
+  return *match;
+}
+
+Calibration<double> makeX3McapCalibration(
+    const X3McapIO::Options& options,
+    const std::map<std::string, X3McapCameraInfoMsg>& camera_infos,
+    const std::vector<X3McapStaticTransform>& transforms) {
+  const std::string prefix = options.sensor_group + "_glove_";
+  const std::string imu_frame = prefix + "imu_frame";
+  std::map<std::string, X3V3Lens> lenses;
+  std::map<std::string, Sophus::SE3d> legacy_transforms;
+
+  for (const std::string& camera_name :
+       {std::string("back"), std::string("front")}) {
+    const std::string topic = "/" + options.sensor_group + "_glove/camera_" +
+                              camera_name + "/camera_info";
+    const auto info_it = camera_infos.find(topic);
+    if (info_it == camera_infos.end()) {
+      throw std::runtime_error("missing CameraInfo topic " + topic);
+    }
+    const std::string camera_frame = prefix + "camera_" + camera_name;
+    if (info_it->second.header.frame_id != camera_frame) {
+      throw std::runtime_error(topic + " frame_id is '" +
+                               info_it->second.header.frame_id +
+                               "', expected '" + camera_frame + "'");
+    }
+    lenses[camera_name] = x3LensFromCameraInfo(info_it->second, options);
+    const X3McapStaticTransform& transform =
+        findX3StaticTransform(transforms, imu_frame, camera_frame);
+    legacy_transforms.emplace(
+        camera_name,
+        Sophus::SE3d(transform.rotation.normalized(), transform.translation));
+  }
+  if (options.has_T_imu_cam0) {
+    return X3McapIO::buildCalibration(
+        lenses.at("back"), lenses.at("front"), legacy_transforms.at("back"),
+        legacy_transforms.at("front"), options.T_imu_cam0,
+        options.camera_order);
+  }
+  return X3McapIO::buildCalibration(
+      lenses.at("back"), lenses.at("front"), legacy_transforms.at("back"),
+      legacy_transforms.at("front"), options.camera_order);
+}
+
 bool isX3McapSchema(const mcap::MessageView& view,
                     const std::string& schema_name) {
   return view.schema && view.schema->encoding == "ros2msg" &&
-         view.channel->messageEncoding == "cdr" && view.schema->name == schema_name;
+         view.channel->messageEncoding == "cdr" &&
+         view.schema->name == schema_name;
 }
 
 fs::path resolveSingleMcapPath(const fs::path& input_path) {
   if (fs::is_regular_file(input_path)) {
     if (lowerAscii(input_path.extension().string()) != ".mcap") {
-      throw std::runtime_error("x3_mcap dataset path is a file but not .mcap: " +
-                               input_path.string());
+      throw std::runtime_error(
+          "x3_mcap dataset path is a file but not .mcap: " +
+          input_path.string());
     }
     return input_path;
   }
 
   if (!fs::is_directory(input_path)) {
-    throw std::runtime_error("x3_mcap dataset path does not exist: " + input_path.string());
+    throw std::runtime_error("x3_mcap dataset path does not exist: " +
+                             input_path.string());
   }
 
   std::vector<fs::path> mcap_files;
@@ -1092,10 +1503,12 @@ fs::path resolveSingleMcapPath(const fs::path& input_path) {
   std::sort(mcap_files.begin(), mcap_files.end());
 
   if (mcap_files.empty()) {
-    throw std::runtime_error("no .mcap file found under " + input_path.string());
+    throw std::runtime_error("no .mcap file found under " +
+                             input_path.string());
   }
   if (mcap_files.size() > 1) {
-    throw std::runtime_error("multiple .mcap files found under " + input_path.string() +
+    throw std::runtime_error("multiple .mcap files found under " +
+                             input_path.string() +
                              "; multi-file x3_mcap bags are not supported yet");
   }
   return mcap_files.front();
@@ -1146,13 +1559,39 @@ void validateX3McapOptions(const X3McapIO::Options& options) {
   if (options.downsample < 1) {
     throw std::runtime_error("--x3-downsample must be >= 1");
   }
-  if (options.expected_resolutions.size() != 2) {
-    throw std::runtime_error("x3_mcap requires exactly two external calibration resolutions");
-  }
-  for (size_t i = 0; i < options.expected_resolutions.size(); ++i) {
-    if (options.expected_resolutions[i].x() <= 0 ||
-        options.expected_resolutions[i].y() <= 0) {
-      throw std::runtime_error("x3_mcap external calibration resolution must be positive");
+  if (options.auto_calibration) {
+    if (!options.has_calib_crop) {
+      throw std::runtime_error(
+          "x3_mcap auto calibration requires "
+          "config.x3_mcap_calib_crop");
+    }
+    if (!std::isfinite(options.calib_crop_src_width) ||
+        !std::isfinite(options.calib_crop_src_height) ||
+        !std::isfinite(options.calib_crop_dst_width) ||
+        !std::isfinite(options.calib_crop_dst_height) ||
+        !(options.calib_crop_src_width > 0.0) ||
+        !(options.calib_crop_src_height > 0.0) ||
+        !(options.calib_crop_dst_width > 0.0) ||
+        !(options.calib_crop_dst_height > 0.0) ||
+        options.calib_crop_dst_width > options.calib_crop_src_width ||
+        options.calib_crop_dst_height > options.calib_crop_src_height) {
+      throw std::runtime_error("invalid x3_mcap calibration crop dimensions");
+    }
+    if (!options.expected_resolutions.empty()) {
+      throw std::runtime_error(
+          "x3_mcap auto calibration must not receive external resolutions");
+    }
+  } else {
+    if (options.expected_resolutions.size() != 2) {
+      throw std::runtime_error(
+          "x3_mcap requires exactly two external calibration resolutions");
+    }
+    for (size_t i = 0; i < options.expected_resolutions.size(); ++i) {
+      if (options.expected_resolutions[i].x() <= 0 ||
+          options.expected_resolutions[i].y() <= 0) {
+        throw std::runtime_error(
+            "x3_mcap external calibration resolution must be positive");
+      }
     }
   }
 }
@@ -1211,6 +1650,123 @@ ManagedImage<uint16_t>::Ptr convertX3McapFrameToBasalt(
 }
 
 }  // namespace
+
+X3McapCameraExtrinsics X3McapIO::buildMcapCameraExtrinsics(
+    const Sophus::SE3d& legacy_T_imu_back,
+    const Sophus::SE3d& legacy_T_imu_front) {
+  Eigen::Matrix3d legacy_imu_body;
+  legacy_imu_body << 0.0, 0.0, -1.0, 0.0, 1.0, 0.0, 1.0, 0.0, 0.0;
+  const Eigen::Matrix3d documented_front =
+      documentedX3BodyToCamera(legacy_T_imu_front.rotationMatrix(), "front");
+  const Eigen::Matrix3d r_imu_body =
+      legacy_imu_body * legacy_T_imu_front.rotationMatrix().transpose() *
+      documented_front;
+
+  const auto convert = [&](const Sophus::SE3d& legacy_T_imu_camera,
+                           const std::string& camera_name) {
+    const Eigen::Matrix3d r_i_c =
+        r_imu_body * documentedX3BodyToCamera(
+                         legacy_T_imu_camera.rotationMatrix(), camera_name)
+                         .transpose();
+    const Eigen::Vector3d t_i_c = -r_i_c * legacy_T_imu_camera.translation();
+    return Sophus::SE3d(Eigen::Quaterniond(r_i_c).normalized(), t_i_c);
+  };
+
+  X3McapCameraExtrinsics result;
+  result.T_imu_back = convert(legacy_T_imu_back, "back");
+  result.T_imu_front = convert(legacy_T_imu_front, "front");
+  return result;
+}
+
+namespace {
+
+Calibration<double> buildX3McapCalibrationImpl(
+    const X3V3Lens& back_lens, const X3V3Lens& front_lens,
+    const Sophus::SE3d& legacy_T_imu_back,
+    const Sophus::SE3d& legacy_T_imu_front,
+    const Sophus::SE3d* configured_T_imu_cam0,
+    const std::vector<std::string>& camera_order) {
+  if (camera_order.size() != 2 || camera_order[0] == camera_order[1] ||
+      std::find(camera_order.begin(), camera_order.end(), "back") ==
+          camera_order.end() ||
+      std::find(camera_order.begin(), camera_order.end(), "front") ==
+          camera_order.end()) {
+    throw std::runtime_error(
+        "X3 calibration camera order must contain back and front");
+  }
+  const std::map<std::string, X3V3Lens> lenses = {{"back", back_lens},
+                                                  {"front", front_lens}};
+  const X3McapCameraExtrinsics mcap_extrinsics =
+      X3McapIO::buildMcapCameraExtrinsics(legacy_T_imu_back,
+                                          legacy_T_imu_front);
+  std::map<std::string, Sophus::SE3d> mcap_T_imu_camera = {
+      {"back", mcap_extrinsics.T_imu_back},
+      {"front", mcap_extrinsics.T_imu_front}};
+
+  std::map<std::string, Sophus::SE3d> final_T_imu_camera = mcap_T_imu_camera;
+  if (configured_T_imu_cam0) {
+    // /tf_static contributes only the rigid transform between the cameras.
+    const Sophus::SE3d T_cam0_cam1 =
+        mcap_T_imu_camera.at("back").inverse() * mcap_T_imu_camera.at("front");
+    final_T_imu_camera = {{"back", *configured_T_imu_cam0},
+                          {"front", *configured_T_imu_cam0 * T_cam0_cam1}};
+    std::cout << "X3McapIO: extrinsic source=config anchor; T_imu_cam0 "
+                 "translation="
+              << configured_T_imu_cam0->translation().transpose()
+              << "; MCAP T_cam0_cam1 translation="
+              << T_cam0_cam1.translation().transpose() << std::endl;
+  } else {
+    std::cout << "X3McapIO: extrinsic source=MCAP /tf_static fallback; "
+                 "T_imu_cam0 translation="
+              << mcap_T_imu_camera.at("back").translation().transpose()
+              << "; T_imu_cam1 translation="
+              << mcap_T_imu_camera.at("front").translation().transpose()
+              << std::endl;
+  }
+
+  Calibration<double> calibration;
+  calibration.imu_update_rate = 1000.0;
+  calibration.accel_noise_std.setConstant(0.1);
+  calibration.gyro_noise_std.setConstant(0.01);
+  calibration.accel_bias_std.setConstant(0.005);
+  calibration.gyro_bias_std.setConstant(0.0002);
+  calibration.cam_time_offset_ns = 0;
+
+  for (const std::string& camera_name : camera_order) {
+    const X3V3Lens& lens = lenses.at(camera_name);
+    const Eigen::Matrix<double, 8, 1> kb4 = fitX3McapKb4(lens);
+    GenericCamera<double> camera = GenericCamera<double>::fromString("kb4");
+    camera.variant = KannalaBrandtCamera4<double>(kb4);
+    calibration.intrinsics.emplace_back(camera);
+    calibration.resolution.emplace_back(lens.width, lens.height);
+
+    calibration.T_i_c.emplace_back(final_T_imu_camera.at(camera_name));
+  }
+  return calibration;
+}
+
+}  // namespace
+
+Calibration<double> X3McapIO::buildCalibration(
+    const X3V3Lens& back_lens, const X3V3Lens& front_lens,
+    const Sophus::SE3d& legacy_T_imu_back,
+    const Sophus::SE3d& legacy_T_imu_front,
+    const Sophus::SE3d& configured_T_imu_cam0,
+    const std::vector<std::string>& camera_order) {
+  return buildX3McapCalibrationImpl(
+      back_lens, front_lens, legacy_T_imu_back, legacy_T_imu_front,
+      &configured_T_imu_cam0, camera_order);
+}
+
+Calibration<double> X3McapIO::buildCalibration(
+    const X3V3Lens& back_lens, const X3V3Lens& front_lens,
+    const Sophus::SE3d& legacy_T_imu_back,
+    const Sophus::SE3d& legacy_T_imu_front,
+    const std::vector<std::string>& camera_order) {
+  return buildX3McapCalibrationImpl(back_lens, front_lens, legacy_T_imu_back,
+                                    legacy_T_imu_front, nullptr,
+                                    camera_order);
+}
 
 struct X3McapCameraDecoder {
   cv::VideoCapture capture;
@@ -1321,8 +1877,16 @@ void X3McapIO::setOptions(const Options& options) { g_x3_mcap_options = options;
 
 X3McapIO::Options X3McapIO::getOptions() { return g_x3_mcap_options; }
 
+const Calibration<double>& X3McapIO::get_generated_calibration() const {
+  if (!has_generated_calibration_) {
+    throw std::runtime_error("X3McapIO has no generated calibration");
+  }
+  return generated_calibration_;
+}
+
 void X3McapIO::read(const std::string& path_str) {
   try {
+    has_generated_calibration_ = false;
     validateX3McapOptions(g_x3_mcap_options);
     const fs::path input_path(path_str);
     const fs::path mcap_path = resolveSingleMcapPath(input_path);
@@ -1357,6 +1921,15 @@ void X3McapIO::read(const std::string& path_str) {
       camera_topic_to_id[data->camera_topics[cam_id]] = cam_id;
     }
     const std::string imu_topic = x3McapImuTopicFor(g_x3_mcap_options.sensor_group);
+    std::set<std::string> camera_info_topics;
+    for (const std::string& camera_name : {std::string("back"),
+                                           std::string("front")}) {
+      camera_info_topics.insert("/" + g_x3_mcap_options.sensor_group +
+                                "_glove/camera_" + camera_name +
+                                "/camera_info");
+    }
+    std::map<std::string, X3McapCameraInfoMsg> camera_infos;
+    std::vector<X3McapStaticTransform> static_transforms;
 
     std::vector<size_t> raw_camera_message_counts(2, 0);
     size_t ignored_messages = 0;
@@ -1412,6 +1985,24 @@ void X3McapIO::read(const std::string& path_str) {
               timestampFromHeaderOrLogTime(msg.header, view.message.logTime));
           data->camera_timestamps[cam_id].emplace_back(t_ns);
           ++raw_camera_message_counts[cam_id];
+        } else if (g_x3_mcap_options.auto_calibration &&
+                   camera_info_topics.count(topic) > 0 &&
+                   isX3McapSchema(view, "sensor_msgs/msg/CameraInfo")) {
+          const X3McapCameraInfoMsg msg =
+              parseX3McapCameraInfoMessage(view.message);
+          const auto existing = camera_infos.find(topic);
+          if (existing == camera_infos.end()) {
+            camera_infos.emplace(topic, msg);
+          } else if (!cameraInfoEquivalent(existing->second, msg)) {
+            throw std::runtime_error("CameraInfo changed within MCAP topic " +
+                                     topic);
+          }
+        } else if (g_x3_mcap_options.auto_calibration && topic == "/tf_static" &&
+                   isX3McapSchema(view, "tf2_msgs/msg/TFMessage")) {
+          const std::vector<X3McapStaticTransform> parsed =
+              parseX3McapTfMessage(view.message);
+          static_transforms.insert(static_transforms.end(), parsed.begin(),
+                                   parsed.end());
         } else {
           ++ignored_messages;
         }
@@ -1424,6 +2015,20 @@ void X3McapIO::read(const std::string& path_str) {
     }
     reader.close();
     for (auto& stream : streams) stream.close();
+
+    if (g_x3_mcap_options.auto_calibration) {
+      generated_calibration_ = makeX3McapCalibration(
+          g_x3_mcap_options, camera_infos, static_transforms);
+      has_generated_calibration_ = true;
+      data->options.expected_resolutions = generated_calibration_.resolution;
+      std::cout << "X3McapIO: generated KB4 calibration from CameraInfo and "
+                   "/tf_static; calibration center crop="
+                << g_x3_mcap_options.calib_crop_src_width << "x"
+                << g_x3_mcap_options.calib_crop_src_height << " -> "
+                << g_x3_mcap_options.calib_crop_dst_width << "x"
+                << g_x3_mcap_options.calib_crop_dst_height
+                << std::endl;
+    }
 
     if (data->gyro_data.size() < 2 ||
         data->gyro_data.size() != data->accel_data.size()) {

@@ -377,6 +377,7 @@ target_sources(basalt
     ${CMAKE_CURRENT_SOURCE_DIR}/include/basalt/io/dataset_io_uzh.h
     ${CMAKE_CURRENT_SOURCE_DIR}/include/basalt/io/x3_offset_remap.h
     ${CMAKE_CURRENT_SOURCE_DIR}/include/basalt/io/marg_data_io.h
+    ${CMAKE_CURRENT_SOURCE_DIR}/include/basalt/io/mapper_map_io.h
     ${CMAKE_CURRENT_SOURCE_DIR}/include/basalt/linearization/block_diagonal.hpp
     ${CMAKE_CURRENT_SOURCE_DIR}/include/basalt/linearization/imu_block.hpp
     ${CMAKE_CURRENT_SOURCE_DIR}/include/basalt/linearization/landmark_block.hpp
@@ -405,6 +406,7 @@ target_sources(basalt
     ${CMAKE_CURRENT_SOURCE_DIR}/include/basalt/utils/imu_types.h
     ${CMAKE_CURRENT_SOURCE_DIR}/include/basalt/utils/keypoints.h
     ${CMAKE_CURRENT_SOURCE_DIR}/include/basalt/utils/mapper_trajectory.h
+    ${CMAKE_CURRENT_SOURCE_DIR}/include/basalt/utils/map_alignment.h
     ${CMAKE_CURRENT_SOURCE_DIR}/include/basalt/utils/nfr.h
     ${CMAKE_CURRENT_SOURCE_DIR}/include/basalt/utils/sim_utils.h
     ${CMAKE_CURRENT_SOURCE_DIR}/include/basalt/utils/system_utils.h
@@ -430,6 +432,7 @@ target_sources(basalt
     ${CMAKE_CURRENT_SOURCE_DIR}/src/io/dataset_io.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/io/dataset_io_x3.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/io/marg_data_io.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/io/mapper_map_io.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/io/x3_offset_remap.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/linearization/landmark_block.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/linearization/linearization_abs_qr.cpp
@@ -439,6 +442,7 @@ target_sources(basalt
     ${CMAKE_CURRENT_SOURCE_DIR}/src/optical_flow/optical_flow.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/utils/keypoints.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/utils/mapper_trajectory.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/utils/map_alignment.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/utils/apriltag_cache.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/utils/system_utils.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/utils/time_utils.cpp
@@ -534,6 +538,22 @@ if(BASALT_BUILD_MAPPER)
   basalt_add_gui_link_options(basalt_mapper)
   basalt_add_macos_runtime_paths(basalt_mapper)
   list(APPEND BASALT_INSTALL_TARGETS basalt_mapper)
+
+  add_executable(basalt_map_align src/map_align.cpp)
+  target_link_libraries(basalt_map_align basalt basalt::cli11 nlohmann_json::nlohmann_json)
+  basalt_add_static_link_options(basalt_map_align)
+  basalt_add_macos_runtime_paths(basalt_map_align)
+  list(APPEND BASALT_INSTALL_TARGETS basalt_map_align)
+
+  if(BASALT_BUILD_GUI)
+    add_executable(basalt_map_alignment_gui src/map_alignment_gui.cpp)
+    target_link_libraries(basalt_map_alignment_gui
+      PRIVATE basalt basalt::mcap basalt::opencv basalt::cli11
+      nlohmann_json::nlohmann_json ${BASALT_PANGO_TARGETS})
+    basalt_add_gui_link_options(basalt_map_alignment_gui)
+    basalt_add_macos_runtime_paths(basalt_map_alignment_gui)
+    list(APPEND BASALT_INSTALL_TARGETS basalt_map_alignment_gui)
+  endif()
 endif()
 
 add_executable(basalt_vio src/vio.cpp)

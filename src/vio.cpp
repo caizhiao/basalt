@@ -645,8 +645,8 @@ int main(int argc, char** argv) {
 
   app.add_option("--show-gui", show_gui, "Show GUI");
   app.add_option("--cam-calib", cam_calib_path,
-                 "Ground-truth camera calibration used for simulation.")
-      ->required();
+                 "Camera calibration. Optional for x3_mcap, which can generate "
+                 "it from CameraInfo and /tf_static.");
 
   app.add_option("--dataset-path", dataset_path, "Path to dataset.")
       ->required();
@@ -815,12 +815,28 @@ int main(int argc, char** argv) {
     }
   }
 
-  load_data(cam_calib_path);
+  const bool x3_mcap_auto_calibration =
+      dataset_type == "x3_mcap" && cam_calib_path.empty();
+  if (cam_calib_path.empty()) {
+    if (!x3_mcap_auto_calibration) {
+      std::cerr
+          << "--cam-calib is required unless --dataset-type x3_mcap is used"
+          << std::endl;
+      return 1;
+    }
+    std::cout << "No --cam-calib provided; generating X3 MCAP calibration from "
+                 "CameraInfo and /tf_static"
+              << std::endl;
+  } else {
+    load_data(cam_calib_path);
+  }
 
 #ifdef BASALT_X3_ONLY
   if (dataset_type != "x3_jpeg" && dataset_type != "x3_mcap") {
-    std::cerr << "This X3-only basalt_vio build supports only --dataset-type x3_jpeg or x3_mcap. "
-                 "Use basalt_x3_export to convert .insv inputs before running VIO, or pass an MCAP with --dataset-type x3_mcap."
+    std::cerr << "This X3-only basalt_vio build supports only --dataset-type "
+                 "x3_jpeg or x3_mcap. "
+                 "Use basalt_x3_export to convert .insv inputs before running "
+                 "VIO, or pass an MCAP with --dataset-type x3_mcap."
               << std::endl;
     return 1;
   }
@@ -888,25 +904,60 @@ int main(int argc, char** argv) {
                        return static_cast<char>(std::tolower(c));
                      });
       if (x3_remap) {
-        std::cerr << "--x3-remap is not supported for --dataset-type x3_mcap; "
-                     "provide external calibration at the resized image resolution."
-                  << std::endl;
+        std::cerr
+            << "--x3-remap is not supported for --dataset-type x3_mcap; "
+               "provide external calibration at the resized image resolution."
+            << std::endl;
         return 1;
       }
       if (x3_mcap_sensor_group.empty()) {
-        std::cerr << "--x3-mcap-sensor-group is required for --dataset-type x3_mcap "
-                     "and must be left or right."
-                  << std::endl;
+        std::cerr
+            << "--x3-mcap-sensor-group is required for --dataset-type x3_mcap "
+               "and must be left or right."
+            << std::endl;
         return 1;
       }
-      validate_two_camera_calibration_for_x3_mcap();
+      if (!x3_mcap_auto_calibration) {
+        validate_two_camera_calibration_for_x3_mcap();
+      }
       basalt::X3McapIO::Options x3_mcap_options;
       x3_mcap_options.sensor_group = x3_mcap_sensor_group;
-      x3_mcap_options.camera_order = parseX3McapCameraOrder(x3_mcap_camera_order);
+      x3_mcap_options.camera_order =
+          parseX3McapCameraOrder(x3_mcap_camera_order);
       x3_mcap_options.resize_ratio = x3_mcap_resize_ratio;
       x3_mcap_options.downsample = x3_downsample;
       x3_mcap_options.cache_dir = x3_mcap_cache_dir;
-      x3_mcap_options.expected_resolutions = calib.resolution;
+      x3_mcap_options.auto_calibration = x3_mcap_auto_calibration;
+      if (x3_mcap_auto_calibration) {
+        const basalt::X3McapImuCam0Config& extrinsic =
+            vio_config.x3_mcap_T_imu_cam0;
+        const basalt::X3McapCalibrationCropConfig& crop =
+            vio_config.x3_mcap_calib_crop;
+        if (!crop.configured) {
+          std::cerr << "Automatic X3 MCAP calibration requires "
+                       "config.x3_mcap_calib_crop in --config-path"
+                    << std::endl;
+          return 1;
+        }
+        if (extrinsic.configured) {
+          x3_mcap_options.T_imu_cam0 = Sophus::SE3d(
+              Eigen::Quaterniond(extrinsic.qw, extrinsic.qx, extrinsic.qy,
+                                 extrinsic.qz),
+              Eigen::Vector3d(extrinsic.px, extrinsic.py, extrinsic.pz));
+          x3_mcap_options.has_T_imu_cam0 = true;
+        } else {
+          std::cout << "No config.x3_mcap_T_imu_cam0 provided; using MCAP "
+                       "/tf_static IMU-camera extrinsics"
+                    << std::endl;
+        }
+        x3_mcap_options.calib_crop_src_width = crop.src_width;
+        x3_mcap_options.calib_crop_src_height = crop.src_height;
+        x3_mcap_options.calib_crop_dst_width = crop.dst_width;
+        x3_mcap_options.calib_crop_dst_height = crop.dst_height;
+        x3_mcap_options.has_calib_crop = true;
+      } else {
+        x3_mcap_options.expected_resolutions = calib.resolution;
+      }
       x3_mcap_options.start_frame_index = start_frame;
       basalt::X3McapIO::setOptions(x3_mcap_options);
     }
@@ -915,6 +966,19 @@ int main(int argc, char** argv) {
         basalt::DatasetIoFactory::getDatasetIo(dataset_type);
 
     dataset_io->read(dataset_path);
+
+    if (x3_mcap_auto_calibration) {
+      const std::shared_ptr<basalt::X3McapIO> x3_mcap_io =
+          std::dynamic_pointer_cast<basalt::X3McapIO>(dataset_io);
+      if (!x3_mcap_io || !x3_mcap_io->has_generated_calibration()) {
+        std::cerr
+            << "X3McapIO did not provide the requested generated calibration"
+            << std::endl;
+        return 1;
+      }
+      calib = x3_mcap_io->get_generated_calibration();
+      validate_two_camera_calibration_for_x3_mcap();
+    }
 
     vio_dataset = dataset_io->get_data();
 
@@ -929,9 +993,26 @@ int main(int argc, char** argv) {
                   << " Hz from dataset IMU timestamps" << std::endl;
         calib.imu_update_rate = imu_rate_hz;
       } else {
-        std::cerr << "X3IO: unable to estimate IMU update rate from dataset IMU timestamps; "
+        std::cerr << "X3IO: unable to estimate IMU update rate from dataset "
+                     "IMU timestamps; "
                      "keeping calibration imu_update_rate="
                   << calib.imu_update_rate << std::endl;
+      }
+
+      if (x3_mcap_auto_calibration) {
+        const basalt::fs::path generated_calib_path =
+            pathInRunOutputDir("calibration.json");
+        std::ofstream calibration_stream(generated_calib_path,
+                                         std::ios::binary);
+        if (!calibration_stream.is_open()) {
+          std::cerr << "Unable to write generated calibration to "
+                    << generated_calib_path << std::endl;
+          return 1;
+        }
+        cereal::JSONOutputArchive archive(calibration_stream);
+        archive(calib);
+        std::cout << "Saved generated X3 MCAP calibration to "
+                  << generated_calib_path << std::endl;
       }
     }
 

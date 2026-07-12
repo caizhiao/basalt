@@ -1,0 +1,60 @@
+#pragma once
+
+#include <cstddef>
+#include <cstdint>
+#include <vector>
+
+#include <Eigen/Core>
+#include <sophus/se3.hpp>
+
+#include <basalt/io/mapper_map_io.h>
+
+namespace basalt {
+
+struct MapAlignmentOptions {
+  size_t bow_num_bits = 16;
+  size_t candidates_per_image = 30;
+  double bow_score_threshold = 0.04;
+  int max_hamming_distance = 70;
+  double second_best_ratio = 1.2;
+  size_t min_descriptor_matches = 12;
+  size_t ransac_iterations = 2000;
+  double ransac_inlier_threshold_m = 0.15;
+  size_t min_inliers = 20;
+  size_t min_reference_keyframes = 3;
+  size_t min_target_keyframes = 3;
+  double huber_delta_m = 0.10;
+};
+
+struct MapAlignmentCorrespondence {
+  Eigen::Vector3d p_reference;
+  Eigen::Vector3d p_target;
+  TimeCamId reference_image;
+  TimeCamId target_image;
+  int64_t reference_landmark_id = kInvalidMapperLandmarkId;
+  int64_t target_landmark_id = kInvalidMapperLandmarkId;
+};
+
+struct MapAlignmentResult {
+  Sophus::SE3d T_reference_from_target;
+  std::vector<size_t> inlier_indices;
+  size_t candidate_image_pairs = 0;
+  size_t descriptor_matches = 0;
+  size_t landmark_correspondences = 0;
+  size_t reference_keyframes = 0;
+  size_t target_keyframes = 0;
+  double rmse_m = 0;
+  double sim3_scale = 1;
+  double gravity_axis_angle_rad = 0;
+};
+
+MapAlignmentResult alignMapperMaps(const MapperMap& reference,
+                                   const MapperMap& target,
+                                   const MapAlignmentOptions& options = {});
+
+Sophus::SE3d estimateRigidTransform(
+    const std::vector<MapAlignmentCorrespondence>& correspondences,
+    const std::vector<size_t>& indices,
+    const std::vector<double>* weights = nullptr);
+
+}  // namespace basalt

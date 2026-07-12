@@ -52,6 +52,27 @@ struct X3VirtualDsCameraConfig {
   double alpha = 0.0;
 };
 
+// Basalt convention: T_imu_cam0 maps points from physical cam0 (back) to IMU.
+struct X3McapImuCam0Config {
+  bool configured = false;
+  double px = 0.0;
+  double py = 0.0;
+  double pz = 0.0;
+  double qx = 0.0;
+  double qy = 0.0;
+  double qz = 0.0;
+  double qw = 1.0;
+};
+
+// Source/destination dimensions of the centered crop used by X3 video mode.
+struct X3McapCalibrationCropConfig {
+  bool configured = false;
+  double src_width = 0.0;
+  double src_height = 0.0;
+  double dst_width = 0.0;
+  double dst_height = 0.0;
+};
+
 struct VioConfig {
   VioConfig();
   void load(const std::string& filename);
@@ -182,6 +203,8 @@ struct VioConfig {
   double mapper_lm_lambda_max;
 
   std::vector<X3VirtualDsCameraConfig> x3_remap_virtual_cameras;
+  X3McapImuCam0Config x3_mcap_T_imu_cam0;
+  X3McapCalibrationCropConfig x3_mcap_calib_crop;
 };
 
 }  // namespace basalt

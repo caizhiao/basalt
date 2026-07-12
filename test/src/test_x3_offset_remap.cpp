@@ -8,6 +8,7 @@
 #include <chrono>
 #include <fstream>
 #include <string>
+#include <sys/resource.h>
 #include <vector>
 
 namespace {
@@ -234,7 +235,15 @@ TEST(X3OffsetRemap, LoadsVirtualDsCamerasFromVioConfig) {
              "cx": 358.4, "cy": 361.2, "xi": 0.0044, "alpha": 0.5888},
             {"width": 720, "height": 720, "fx": 203.1, "fy": 203.3,
              "cx": 359.0, "cy": 358.0, "xi": 0.0049, "alpha": 0.5959}
-        ])json");
+        ],
+        "config.x3_mcap_T_imu_cam0": {
+            "px": 0.0062, "py": 0.0077, "pz": 0.0276,
+            "qx": 0.5, "qy": 0.5, "qz": -0.5, "qw": 0.5
+        },
+        "config.x3_mcap_calib_crop": {
+            "src_width": 7680, "src_height": 7680,
+            "dst_width": 7424, "dst_height": 7424
+        })json");
   std::ofstream os(path);
   os << text;
   os.close();
@@ -249,6 +258,45 @@ TEST(X3OffsetRemap, LoadsVirtualDsCamerasFromVioConfig) {
   EXPECT_EQ(config.x3_remap_virtual_cameras[1].height, 720);
   EXPECT_DOUBLE_EQ(config.x3_remap_virtual_cameras[1].fy, 203.3);
   EXPECT_DOUBLE_EQ(config.x3_remap_virtual_cameras[1].xi, 0.0049);
+  EXPECT_TRUE(config.x3_mcap_T_imu_cam0.configured);
+  EXPECT_DOUBLE_EQ(config.x3_mcap_T_imu_cam0.px, 0.0062);
+  EXPECT_DOUBLE_EQ(config.x3_mcap_T_imu_cam0.qz, -0.5);
+  EXPECT_TRUE(config.x3_mcap_calib_crop.configured);
+  EXPECT_DOUBLE_EQ(config.x3_mcap_calib_crop.src_width, 7680.0);
+  EXPECT_DOUBLE_EQ(config.x3_mcap_calib_crop.dst_width, 7424.0);
+}
+
+TEST(X3OffsetRemap, RejectsInvalidMcapCalibrationCropConfig) {
+  const std::string path = "/tmp/basalt_x3_invalid_crop_config_test.json";
+  basalt::VioConfig defaults;
+  defaults.save(path);
+
+  std::ifstream is(path);
+  std::string text((std::istreambuf_iterator<char>(is)),
+                   std::istreambuf_iterator<char>());
+  const std::string marker = "\n    }\n}";
+  const size_t pos = text.rfind(marker);
+  ASSERT_NE(pos, std::string::npos);
+  text.insert(pos,
+              R"json(,
+        "config.x3_mcap_calib_crop": {
+            "src_width": 7680, "src_height": 7680,
+            "dst_width": 8000, "dst_height": 7424
+        })json");
+  std::ofstream os(path);
+  os << text;
+  os.close();
+
+  EXPECT_DEATH(
+      {
+        rlimit no_core;
+        no_core.rlim_cur = 0;
+        no_core.rlim_max = 0;
+        ASSERT_EQ(setrlimit(RLIMIT_CORE, &no_core), 0);
+        basalt::VioConfig config;
+        config.load(path);
+      },
+      "Invalid config.x3_mcap_calib_crop values");
 }
 
 
@@ -318,4 +366,155 @@ TEST(X3JpegIO, DownsamplesReferenceFramesBeforeVio) {
   EXPECT_EQ(full_rate_timestamps.back(), 5000000000);
 
   basalt::fs::remove_all(root);
+}
+
+TEST(X3McapCalibration, MatchesLeftBackFrontReference) {
+  basalt::X3V3Lens back;
+  back.xi = 1.94817;
+  constexpr double kVideo4kCropCompensation = 7680.0 / 7424.0;
+  back.fx = 558.5685483870968 * kVideo4kCropCompensation;
+  back.fy = 558.4947580645162 * kVideo4kCropCompensation;
+  back.cx = 360.0;
+  back.cy = 360.0;
+  back.k1 = 0.38186866;
+  back.k2 = 1.39073443;
+  back.k3 = -4.25254345;
+  back.p1 = -0.00075778;
+  back.p2 = -0.00115692;
+  back.width = 720;
+  back.height = 720;
+
+  basalt::X3V3Lens front;
+  front.xi = 1.94817;
+  front.fx = 558.1826612903227 * kVideo4kCropCompensation;
+  front.fy = 558.2068548387098 * kVideo4kCropCompensation;
+  front.cx = 360.0;
+  front.cy = 360.0;
+  front.k1 = 0.39105055;
+  front.k2 = 1.22361326;
+  front.k3 = -3.84896445;
+  front.p1 = -0.00155974;
+  front.p2 = -0.00013665;
+  front.width = 720;
+  front.height = 720;
+
+  const Sophus::SE3d legacy_back(
+      Eigen::Quaterniond(0.7065264553071575, 0.7076862544903736,
+                         0.0006851516504263878, 0.0002524355470899044),
+      Eigen::Vector3d::Zero());
+  const Sophus::SE3d legacy_front(
+      Eigen::Quaterniond(0.712736385629867, 0.7014319034210512,
+                         0.0001330868470485386, 0.0003342907209401884),
+      Eigen::Vector3d(-0.00124, 0.00002, -0.026504));
+  const Sophus::SE3d configured_T_imu_cam0(
+      Eigen::Quaterniond(0.5012696320044011, 0.4986502698482789,
+                         0.4991382182925183, -0.5009368258075877),
+      Eigen::Vector3d(0.006214452803840719, 0.007715905422232676,
+                      0.02761665850563181));
+
+  const basalt::Calibration<double> calibration =
+      basalt::X3McapIO::buildCalibration(back, front, legacy_back, legacy_front,
+                                         configured_T_imu_cam0,
+                                         {"back", "front"});
+  ASSERT_EQ(calibration.intrinsics.size(), 2);
+  ASSERT_EQ(calibration.T_i_c.size(), 2);
+  ASSERT_EQ(calibration.resolution.size(), 2);
+
+  const std::array<Eigen::Matrix<double, 8, 1>, 2> reference_intrinsics = {
+      (Eigen::Matrix<double, 8, 1>() << 196.05305914511052, 196.02744546471564,
+       359.81400959382313, 359.8781775936691, 0.04468721555486226,
+       0.01835012810676121, -0.012105008544041883, 0.0010201374274674982)
+          .finished(),
+      (Eigen::Matrix<double, 8, 1>() << 195.90855197067896, 195.9161513925785,
+       359.97797761676753, 359.7486342170044, 0.04606302243661146,
+       0.015519651100998117, -0.011019575528128616, 0.0009081094854998706)
+          .finished()};
+  for (size_t camera = 0; camera < 2; ++camera) {
+    EXPECT_EQ(calibration.intrinsics[camera].getName(), "kb4");
+    const Eigen::VectorXd params = calibration.intrinsics[camera].getParam();
+    ASSERT_EQ(params.size(), 8);
+    for (int i = 0; i < 4; ++i) {
+      EXPECT_NEAR(params[i], reference_intrinsics[camera][i], 0.02);
+    }
+    for (int i = 4; i < 8; ++i) {
+      EXPECT_NEAR(params[i], reference_intrinsics[camera][i], 1e-4);
+    }
+    EXPECT_EQ(calibration.resolution[camera], Eigen::Vector2i(720, 720));
+  }
+
+  const Sophus::SE3d reference_back(
+      Eigen::Quaterniond(0.5012228056935314, 0.4918746439756505,
+                         0.5077034425518943, -0.4990713857630861),
+      Eigen::Vector3d::Zero());
+  const Sophus::SE3d reference_front(
+      Eigen::Quaterniond(0.5038866248652342, -0.4957508762139483,
+                         -0.5040748380893038, -0.4962236346852775),
+      Eigen::Vector3d(-0.0004445213032229264, 0.026499932842718194,
+                      0.0012473877273754173));
+  const basalt::X3McapCameraExtrinsics named_extrinsics =
+      basalt::X3McapIO::buildMcapCameraExtrinsics(legacy_back, legacy_front);
+  EXPECT_TRUE(named_extrinsics.T_imu_back.matrix().isApprox(
+      reference_back.matrix(), 1e-12));
+  EXPECT_TRUE(named_extrinsics.T_imu_front.matrix().isApprox(
+      reference_front.matrix(), 1e-12));
+  const Sophus::SE3d test_T_world_imu(
+      Eigen::Quaterniond(Eigen::AngleAxisd(0.3, Eigen::Vector3d::UnitZ())),
+      Eigen::Vector3d(1.0, 2.0, 3.0));
+  EXPECT_TRUE(
+      (test_T_world_imu * named_extrinsics.T_imu_front)
+          .matrix()
+          .isApprox((test_T_world_imu * reference_front).matrix(), 1e-12));
+
+  const Sophus::SE3d reference_T_cam0_cam1 =
+      reference_back.inverse() * reference_front;
+  EXPECT_TRUE(calibration.T_i_c[0].matrix().isApprox(
+      configured_T_imu_cam0.matrix(), 1e-12));
+  EXPECT_TRUE((calibration.T_i_c[0].inverse() * calibration.T_i_c[1])
+                  .matrix()
+                  .isApprox(reference_T_cam0_cam1.matrix(), 1e-12));
+  EXPECT_TRUE(calibration.T_i_c[1].matrix().isApprox(
+      (configured_T_imu_cam0 * reference_T_cam0_cam1).matrix(), 1e-12));
+
+  const basalt::Calibration<double> fallback_calibration =
+      basalt::X3McapIO::buildCalibration(back, front, legacy_back,
+                                         legacy_front, {"back", "front"});
+  EXPECT_TRUE(fallback_calibration.T_i_c[0].matrix().isApprox(
+      reference_back.matrix(), 1e-12));
+  EXPECT_TRUE(fallback_calibration.T_i_c[1].matrix().isApprox(
+      reference_front.matrix(), 1e-12));
+  const basalt::Calibration<double> reversed_fallback_calibration =
+      basalt::X3McapIO::buildCalibration(back, front, legacy_back,
+                                         legacy_front, {"front", "back"});
+  EXPECT_TRUE(reversed_fallback_calibration.T_i_c[0].matrix().isApprox(
+      reference_front.matrix(), 1e-12));
+  EXPECT_TRUE(reversed_fallback_calibration.T_i_c[1].matrix().isApprox(
+      reference_back.matrix(), 1e-12));
+  EXPECT_DOUBLE_EQ(calibration.imu_update_rate, 1000.0);
+  EXPECT_TRUE(calibration.accel_noise_std.isConstant(0.1));
+  EXPECT_TRUE(calibration.gyro_noise_std.isConstant(0.01));
+  EXPECT_TRUE(calibration.accel_bias_std.isConstant(0.005));
+  EXPECT_TRUE(calibration.gyro_bias_std.isConstant(0.0002));
+  EXPECT_EQ(calibration.cam_time_offset_ns, 0);
+
+  EXPECT_THROW(basalt::X3McapIO::buildCalibration(
+                   back, front, legacy_back, legacy_front,
+                   configured_T_imu_cam0, {"back", "back"}),
+               std::runtime_error);
+  const Sophus::SE3d translated_back(legacy_back.unit_quaternion(),
+                                     Eigen::Vector3d(0.01, 0.0, 0.0));
+  const basalt::Calibration<double> translated_calibration =
+      basalt::X3McapIO::buildCalibration(
+          back, front, translated_back, legacy_front, configured_T_imu_cam0,
+          {"back", "front"});
+  EXPECT_TRUE(translated_calibration.T_i_c[0].matrix().isApprox(
+      configured_T_imu_cam0.matrix(), 1e-12));
+
+  const basalt::Calibration<double> reversed_calibration =
+      basalt::X3McapIO::buildCalibration(
+          back, front, legacy_back, legacy_front, configured_T_imu_cam0,
+          {"front", "back"});
+  EXPECT_TRUE(reversed_calibration.T_i_c[0].matrix().isApprox(
+      calibration.T_i_c[1].matrix(), 1e-12));
+  EXPECT_TRUE(reversed_calibration.T_i_c[1].matrix().isApprox(
+      calibration.T_i_c[0].matrix(), 1e-12));
 }

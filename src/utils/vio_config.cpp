@@ -175,6 +175,8 @@ VioConfig::VioConfig() {
   mapper_lm_lambda_max = 1e2;
 
   x3_remap_virtual_cameras.clear();
+  x3_mcap_T_imu_cam0 = X3McapImuCam0Config();
+  x3_mcap_calib_crop = X3McapCalibrationCropConfig();
 }
 
 void VioConfig::save(const std::string& filename) {
@@ -417,6 +419,83 @@ void VioConfig::load(const std::string& filename) {
 
           x3_remap_virtual_cameras.emplace_back(cam);
         }
+      }
+
+      const auto extrinsic_it = root->find("config.x3_mcap_T_imu_cam0");
+      if (extrinsic_it != root->end()) {
+        if (!extrinsic_it->is_object()) {
+          std::cerr << "config.x3_mcap_T_imu_cam0 must be an object"
+                    << std::endl;
+          std::abort();
+        }
+
+        X3McapImuCam0Config extrinsic;
+        try {
+          extrinsic.px = extrinsic_it->at("px").get<double>();
+          extrinsic.py = extrinsic_it->at("py").get<double>();
+          extrinsic.pz = extrinsic_it->at("pz").get<double>();
+          extrinsic.qx = extrinsic_it->at("qx").get<double>();
+          extrinsic.qy = extrinsic_it->at("qy").get<double>();
+          extrinsic.qz = extrinsic_it->at("qz").get<double>();
+          extrinsic.qw = extrinsic_it->at("qw").get<double>();
+        } catch (const std::exception& e) {
+          std::cerr << "Invalid config.x3_mcap_T_imu_cam0: " << e.what()
+                    << std::endl;
+          std::abort();
+        }
+
+        const double quaternion_norm =
+            std::sqrt(extrinsic.qx * extrinsic.qx +
+                      extrinsic.qy * extrinsic.qy +
+                      extrinsic.qz * extrinsic.qz +
+                      extrinsic.qw * extrinsic.qw);
+        if (!std::isfinite(extrinsic.px) || !std::isfinite(extrinsic.py) ||
+            !std::isfinite(extrinsic.pz) ||
+            !std::isfinite(quaternion_norm) ||
+            std::abs(quaternion_norm - 1.0) > 1e-6) {
+          std::cerr << "Invalid config.x3_mcap_T_imu_cam0 values; translation "
+                       "must be finite and quaternion must have unit norm"
+                    << std::endl;
+          std::abort();
+        }
+        extrinsic.configured = true;
+        x3_mcap_T_imu_cam0 = extrinsic;
+      }
+
+      const auto crop_it = root->find("config.x3_mcap_calib_crop");
+      if (crop_it != root->end()) {
+        if (!crop_it->is_object()) {
+          std::cerr << "config.x3_mcap_calib_crop must be an object"
+                    << std::endl;
+          std::abort();
+        }
+
+        X3McapCalibrationCropConfig crop;
+        try {
+          crop.src_width = crop_it->at("src_width").get<double>();
+          crop.src_height = crop_it->at("src_height").get<double>();
+          crop.dst_width = crop_it->at("dst_width").get<double>();
+          crop.dst_height = crop_it->at("dst_height").get<double>();
+        } catch (const std::exception& e) {
+          std::cerr << "Invalid config.x3_mcap_calib_crop: " << e.what()
+                    << std::endl;
+          std::abort();
+        }
+
+        if (!std::isfinite(crop.src_width) ||
+            !std::isfinite(crop.src_height) ||
+            !std::isfinite(crop.dst_width) ||
+            !std::isfinite(crop.dst_height) || !(crop.src_width > 0.0) ||
+            !(crop.src_height > 0.0) || !(crop.dst_width > 0.0) ||
+            !(crop.dst_height > 0.0) || crop.dst_width > crop.src_width ||
+            crop.dst_height > crop.src_height) {
+          std::cerr << "Invalid config.x3_mcap_calib_crop values; dimensions "
+                       "must be finite and satisfy 0 < dst <= src"
+                    << std::endl;
+          std::abort();
+        }
+        crop.configured = true;
+        x3_mcap_calib_crop = crop;
       }
     }
   }
