@@ -1,4 +1,5 @@
 #include <basalt/io/mapper_map_io.h>
+#include <basalt/optimization/accumulator.h>
 #include <basalt/serialization/headers_serialization.h>
 #include <basalt/utils/map_alignment.h>
 #include <basalt/utils/time_sync.h>
@@ -163,8 +164,7 @@ TEST(TimeSync, IdentityAndOffsetMapTargetToReference) {
                                 {"offset_ns", -1343249000LL},
                                 {"target_anchor_ns", 1783756002880854000LL},
                                 {"reference_anchor_ns", 1783756001537605000LL}};
-  const basalt::TimeSyncModel sync =
-      basalt::parseTimeSyncModel(model, true);
+  const basalt::TimeSyncModel sync = basalt::parseTimeSyncModel(model, true);
   EXPECT_EQ(basalt::mapTargetToReference(1783756002880854000LL, sync),
             1783756001537605000LL);
 }
@@ -193,10 +193,9 @@ TEST(TimeSync, RejectsInvalidAndOverflowingModels) {
   overflow.enabled = true;
   overflow.type = "offset";
   overflow.offset_ns = 1;
-  EXPECT_THROW(
-      basalt::mapTargetToReference(std::numeric_limits<int64_t>::max(),
-                                   overflow),
-      std::runtime_error);
+  EXPECT_THROW(basalt::mapTargetToReference(std::numeric_limits<int64_t>::max(),
+                                            overflow),
+               std::runtime_error);
 }
 
 TEST(TimeSync, ComparesEffectiveOffsetModels) {
@@ -212,6 +211,47 @@ TEST(TimeSync, ComparesEffectiveOffsetModels) {
 
   rhs.offset_ns = -41;
   EXPECT_FALSE(basalt::equivalentTimeSyncModels(lhs, rhs));
+}
+
+TEST(SparseHashAccumulator, ReusesSparseMatrixAcrossDampedSolves) {
+  basalt::SparseHashAccumulator<double> accumulator;
+  accumulator.reset(12);
+
+  Eigen::Matrix<double, 6, 6> diagonal0 =
+      4.0 * Eigen::Matrix<double, 6, 6>::Identity();
+  Eigen::Matrix<double, 6, 6> diagonal1 =
+      3.0 * Eigen::Matrix<double, 6, 6>::Identity();
+  Eigen::Matrix<double, 6, 6> off_diagonal =
+      0.25 * Eigen::Matrix<double, 6, 6>::Identity();
+  accumulator.addH<6, 6>(0, 0, diagonal0);
+  accumulator.addH<6, 6>(6, 6, diagonal1);
+  accumulator.addH<6, 6>(0, 6, off_diagonal);
+  accumulator.addH<6, 6>(6, 0, off_diagonal);
+
+  Eigen::Matrix<double, 6, 1> b0;
+  Eigen::Matrix<double, 6, 1> b1;
+  b0 << 1, 2, 3, 4, 5, 6;
+  b1 << -1, -2, -3, -4, -5, -6;
+  accumulator.addB<6>(0, b0);
+  accumulator.addB<6>(6, b1);
+  accumulator.setup_solver();
+
+  const Eigen::VectorXd damping = Eigen::VectorXd::Constant(12, 0.1);
+  const Eigen::VectorXd first = accumulator.solve(&damping);
+  const Eigen::VectorXd second = accumulator.solve(&damping);
+
+  Eigen::Matrix<double, 12, 12> dense = Eigen::Matrix<double, 12, 12>::Zero();
+  dense.block<6, 6>(0, 0) = diagonal0;
+  dense.block<6, 6>(6, 6) = diagonal1;
+  dense.block<6, 6>(0, 6) = off_diagonal;
+  dense.block<6, 6>(6, 0) = off_diagonal;
+  dense.diagonal().array() += 0.1;
+  Eigen::Matrix<double, 12, 1> b;
+  b << b0, b1;
+  const Eigen::VectorXd expected = dense.ldlt().solve(b);
+
+  EXPECT_TRUE(first.isApprox(expected, 1e-10));
+  EXPECT_TRUE(second.isApprox(expected, 1e-10));
 }
 
 }  // namespace

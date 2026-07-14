@@ -202,7 +202,17 @@ class NfrMapper : public ScBundleAdjustmentBase<double> {
 
   void detect_keypoints();
 
+  void detect_keypoints_for_image(int64_t t_ns,
+                                  const OpticalFlowInput::Ptr& input);
+
   void detect_apriltags();
+
+  void reset_apriltag_detection();
+
+  void detect_apriltags_for_image(int64_t t_ns,
+                                  const OpticalFlowInput::Ptr& input);
+
+  void finalize_apriltag_detection();
 
   double computeApriltagError(size_t* used_observations = nullptr) const;
 
@@ -227,6 +237,8 @@ class NfrMapper : public ScBundleAdjustmentBase<double> {
   Matches feature_matches;
 
   FeatureTracks feature_tracks;
+
+  bool retain_raw_matches = true;
 
   Eigen::aligned_vector<MapperApriltagObservation> apriltag_observations;
   Eigen::aligned_map<int, MapperApriltagState> apriltag_states;

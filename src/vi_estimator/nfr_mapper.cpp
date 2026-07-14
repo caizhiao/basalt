@@ -37,6 +37,7 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 #include <basalt/utils/apriltag.h>
 #include <basalt/utils/keypoints.h>
 #include <basalt/utils/nfr.h>
+#include <basalt/utils/system_utils.h>
 #include <basalt/utils/tracks.h>
 #include <basalt/vi_estimator/marg_helper.h>
 #include <basalt/vi_estimator/nfr_mapper.h>
@@ -59,6 +60,15 @@ namespace basalt {
 namespace {
 
 using ApriltagCorners3d = std::array<Eigen::Vector3d, 4>;
+
+void logMapperMemory(const char* stage) {
+  MemoryInfo info;
+  if (!get_memory_info(info)) return;
+  constexpr double kGiB = 1024.0 * 1024.0 * 1024.0;
+  std::cout << "[MEMORY] " << stage << " rss " << info.resident_memory / kGiB
+            << " GiB peak " << info.resident_memory_peak / kGiB << " GiB"
+            << std::endl;
+}
 
 ApriltagCorners3d makeApriltagCorners(double size_m) {
   return {Eigen::Vector3d(0.0, 0.0, 0.0), Eigen::Vector3d(size_m, 0.0, 0.0),
@@ -218,7 +228,8 @@ double robustApriltagError(const Eigen::Vector2d& residual, double std_dev,
 
 NfrMapper::NfrMapper(const Calibration<double>& calib, const VioConfig& config)
     : config(config),
-      lambda(config.mapper_lm_lambda_min),
+      lambda(std::clamp(1e-4, config.mapper_lm_lambda_min,
+                        config.mapper_lm_lambda_max)),
       min_lambda(config.mapper_lm_lambda_min),
       max_lambda(config.mapper_lm_lambda_max),
       lambda_vee(2) {
@@ -433,6 +444,7 @@ void NfrMapper::optimize(int num_iterations) {
     double rld_error;
     Eigen::aligned_vector<RelLinData> rld_vec;
     linearizeHelper(rld_vec, lmdb.getObservations(), rld_error);
+    logMapperMemory("after visual linearization");
 
     //      SparseHashAccumulator<double> accum;
     //      accum.reset(aom.total_size);
@@ -456,11 +468,16 @@ void NfrMapper::optimize(int num_iterations) {
     tbb::blocked_range<Eigen::aligned_vector<RelPoseFactor>::const_iterator>
         range2(rel_pose_factors.begin(), rel_pose_factors.end());
 
-    tbb::parallel_reduce(range, lopt);
+    const int linearization_threads =
+        std::min(4, tbb::this_task_arena::max_concurrency());
+    tbb::task_arena linearization_arena(linearization_threads);
+    linearization_arena.execute([&]() { tbb::parallel_reduce(range, lopt); });
 
     if (config.mapper_use_factors) {
-      tbb::parallel_reduce(range1, lopt);
-      tbb::parallel_reduce(range2, lopt);
+      linearization_arena.execute(
+          [&]() { tbb::parallel_reduce(range1, lopt); });
+      linearization_arena.execute(
+          [&]() { tbb::parallel_reduce(range2, lopt); });
     }
 
     double apriltag_error = 0.0;
@@ -665,6 +682,7 @@ void NfrMapper::optimize(int num_iterations) {
     auto elapsed =
         std::chrono::duration_cast<std::chrono::microseconds>(t2 - t1);
 
+    logMapperMemory("iteration complete");
     std::cout << "iter " << iter << " time : " << elapsed.count()
               << "(us),  num_states " << frame_states.size() << " num_poses "
               << frame_poses.size() << std::endl;
@@ -705,6 +723,102 @@ void NfrMapper::computeRollPitch(double& roll_pitch_error) {
 
     roll_pitch_error += res.transpose() * rpf.cov_inv * res;
   }
+}
+
+void NfrMapper::reset_apriltag_detection() {
+  apriltag_observations.clear();
+  apriltag_states.clear();
+}
+
+void NfrMapper::detect_apriltags_for_image(int64_t t_ns,
+                                           const OpticalFlowInput::Ptr& input) {
+  if (!config.mapper_apriltag_enabled || !input ||
+      frame_poses.count(t_ns) == 0) {
+    return;
+  }
+
+  ApriltagDetector detector(0);
+  for (size_t cam_id = 0;
+       cam_id < input->img_data.size() && cam_id < calib.intrinsics.size() &&
+       cam_id < calib.T_i_c.size();
+       ++cam_id) {
+    if (!config.mapper_apriltag_allowed_cams.empty() &&
+        std::find(config.mapper_apriltag_allowed_cams.begin(),
+                  config.mapper_apriltag_allowed_cams.end(),
+                  static_cast<int>(cam_id)) ==
+            config.mapper_apriltag_allowed_cams.end()) {
+      continue;
+    }
+    const auto& image = input->img_data[cam_id].img;
+    if (!image) continue;
+
+    std::vector<ApriltagDetection> detections;
+    detector.detectTagQuads(*image, detections);
+    for (const auto& detection : detections) {
+      MapperApriltagObservation observation;
+      observation.t_ns = t_ns;
+      observation.cam_id = cam_id;
+      observation.tag_id = detection.id;
+      observation.corners_px = detection.corners;
+      observation.observed_perimeter_px = detection.observed_perimeter;
+      if (!estimateApriltagPose(calib, cam_id, config.mapper_apriltag_size_m,
+                                observation.corners_px, observation.T_c_tag,
+                                observation.init_reproj_rmse_px) ||
+          (config.mapper_apriltag_init_max_reproj_error_px > 0.0 &&
+           observation.init_reproj_rmse_px >
+               config.mapper_apriltag_init_max_reproj_error_px)) {
+        continue;
+      }
+      apriltag_observations.emplace_back(std::move(observation));
+    }
+  }
+}
+
+void NfrMapper::finalize_apriltag_detection() {
+  apriltag_states.clear();
+  if (!config.mapper_apriltag_enabled) return;
+
+  std::sort(apriltag_observations.begin(), apriltag_observations.end(),
+            [](const auto& lhs, const auto& rhs) {
+              return std::tie(lhs.tag_id, lhs.t_ns, lhs.cam_id) <
+                     std::tie(rhs.tag_id, rhs.t_ns, rhs.cam_id);
+            });
+
+  std::map<int, std::vector<const MapperApriltagObservation*>> by_tag;
+  for (const auto& observation : apriltag_observations) {
+    by_tag[observation.tag_id].push_back(&observation);
+  }
+
+  for (const auto& [tag_id, observations] : by_tag) {
+    std::set<int64_t> frames;
+    for (const auto* observation : observations) {
+      frames.insert(observation->t_ns);
+    }
+    if (frames.size() <
+        static_cast<size_t>(config.mapper_apriltag_min_frames_per_tag)) {
+      continue;
+    }
+
+    const auto* best = *std::min_element(
+        observations.begin(), observations.end(),
+        [](const auto* lhs, const auto* rhs) {
+          if (lhs->init_reproj_rmse_px != rhs->init_reproj_rmse_px) {
+            return lhs->init_reproj_rmse_px < rhs->init_reproj_rmse_px;
+          }
+          return lhs->observed_perimeter_px > rhs->observed_perimeter_px;
+        });
+
+    MapperApriltagState state;
+    state.T_w_tag = frame_poses.at(best->t_ns).getPose() *
+                    calib.T_i_c[best->cam_id] * best->T_c_tag;
+    state.observation_count = observations.size();
+    state.frame_count = frames.size();
+    apriltag_states.emplace(tag_id, std::move(state));
+  }
+
+  std::cout << "AprilTag mapper streaming detection: accepted "
+            << apriltag_observations.size() << " active_tags "
+            << apriltag_states.size() << std::endl;
 }
 
 void NfrMapper::detect_apriltags() {
@@ -904,6 +1018,30 @@ double NfrMapper::computeApriltagError(size_t* used_observations) const {
   return error;
 }
 
+void NfrMapper::detect_keypoints_for_image(int64_t t_ns,
+                                           const OpticalFlowInput::Ptr& input) {
+  if (!input || frame_poses.count(t_ns) == 0) return;
+
+  for (size_t cam_id = 0; cam_id < input->img_data.size(); ++cam_id) {
+    if (!input->img_data[cam_id].img) continue;
+
+    const TimeCamId tcid(t_ns, cam_id);
+    KeypointsData& kd = feature_corners[tcid];
+    const Image<const uint16_t> img =
+        input->img_data[cam_id].img->Reinterpret<const uint16_t>();
+
+    detectKeypointsMapping(img, kd, config.mapper_detection_num_points);
+    computeAngles(img, kd, true);
+    computeDescriptors(img, kd);
+
+    std::vector<bool> success;
+    calib.intrinsics[cam_id].unproject(kd.corners, kd.corners_3d, success);
+    hash_bow_database->compute_bow(kd.corner_descriptors, kd.hashes,
+                                   kd.bow_vector);
+    hash_bow_database->add_to_database(tcid, kd.bow_vector);
+  }
+}
+
 void NfrMapper::detect_keypoints() {
   std::vector<int64_t> keys;
   for (const auto& kv : img_data) {
@@ -970,14 +1108,23 @@ void NfrMapper::match_stereo() {
   Eigen::Matrix4d E;
   computeEssential(T_0_1, E);
 
-  std::cout << "Matching " << img_data.size() << " stereo pairs..."
+  std::vector<int64_t> stereo_timestamps;
+  stereo_timestamps.reserve(frame_poses.size());
+  for (const auto& [t_ns, unused_pose] : frame_poses) {
+    (void)unused_pose;
+    if (feature_corners.count(TimeCamId(t_ns, 0)) != 0 &&
+        feature_corners.count(TimeCamId(t_ns, 1)) != 0) {
+      stereo_timestamps.push_back(t_ns);
+    }
+  }
+  std::cout << "Matching " << stereo_timestamps.size() << " stereo pairs..."
             << std::endl;
 
   int num_matches = 0;
   int num_inliers = 0;
 
-  for (const auto& kv : img_data) {
-    const TimeCamId tcid1(kv.first, 0), tcid2(kv.first, 1);
+  for (int64_t t_ns : stereo_timestamps) {
+    const TimeCamId tcid1(t_ns, 0), tcid2(t_ns, 1);
 
     MatchData md;
     md.T_i_j = T_0_1;
@@ -995,12 +1142,16 @@ void NfrMapper::match_stereo() {
 
     if (md.inliers.size() > 16) {
       num_inliers += md.inliers.size();
+      if (!retain_raw_matches) {
+        md.matches.clear();
+        md.matches.shrink_to_fit();
+      }
       feature_matches.insert_or_assign(std::make_pair(tcid1, tcid2),
                                        std::move(md));
     }
   }
 
-  std::cout << "Matched " << img_data.size() << " stereo pairs with "
+  std::cout << "Matched " << stereo_timestamps.size() << " stereo pairs with "
             << num_inliers << " inlier matches (" << num_matches << " total)."
             << std::endl;
 }
@@ -1063,6 +1214,7 @@ void NfrMapper::match_all() {
             << std::endl;
 
   std::atomic<int> total_matched = 0;
+  std::atomic<int64_t> total_descriptor_matches = 0;
   std::mutex feature_matches_mutex;
 
   tbb::blocked_range<size_t> range(0, ids_to_match.size());
@@ -1080,6 +1232,7 @@ void NfrMapper::match_all() {
 
       matchDescriptors(f1.corner_descriptors, f2.corner_descriptors, md.matches,
                        70, 1.2);
+      total_descriptor_matches += md.matches.size();
 
       if (int(md.matches.size()) > config.mapper_min_matches) {
         matched++;
@@ -1089,6 +1242,10 @@ void NfrMapper::match_all() {
       }
 
       if (!md.inliers.empty()) {
+        if (!retain_raw_matches) {
+          md.matches.clear();
+          md.matches.shrink_to_fit();
+        }
         std::lock_guard<std::mutex> lock(feature_matches_mutex);
         feature_matches.insert_or_assign(std::make_pair(id1, id2),
                                          std::move(md));
@@ -1108,11 +1265,10 @@ void NfrMapper::match_all() {
       std::chrono::duration_cast<std::chrono::microseconds>(t3 - t2);
 
   //
-  int num_matches = 0;
-  int num_inliers = 0;
+  const int64_t num_matches = total_descriptor_matches.load();
+  int64_t num_inliers = 0;
 
   for (const auto& kv : feature_matches) {
-    num_matches += kv.second.matches.size();
     num_inliers += kv.second.inliers.size();
   }
 

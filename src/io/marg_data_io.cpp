@@ -114,29 +114,39 @@ MargDataSaver::MargDataSaver(const std::string& path) {
   saving_img_thread.reset(new std::thread(save_image_func));
 }  // namespace basalt
 
+OpticalFlowResult::Ptr loadOpticalFlowResult(const std::string& path) {
+  OpticalFlowResult::Ptr data;
+  std::ifstream stream(path, std::ios::binary);
+  if (!stream.is_open()) return nullptr;
+  {
+    cereal::BinaryInputArchive archive(stream);
+    archive(data);
+  }
+  return data;
+}
+
 MargDataLoader::MargDataLoader() : out_marg_queue(nullptr) {}
 
-void MargDataLoader::start(const std::string& path) {
+void MargDataLoader::start(const std::string& path, bool attach_images) {
   if (!fs::exists(path))
     std::cerr << "No marg. data found in " << path << std::endl;
 
-  auto func = [&, path]() {
+  auto func = [&, path, attach_images]() {
     std::string img_path = path + "/images/";
-
-    std::unordered_set<uint64_t> saved_images;
 
     std::map<int64_t, OpticalFlowResult::Ptr> opt_flow_res;
 
-    for (const auto& entry : fs::directory_iterator(img_path)) {
-      OpticalFlowResult::Ptr data;
-      // std::cout << entry.path() << std::endl;
-      std::ifstream is(entry.path(), std::ios::binary);
-      {
-        cereal::BinaryInputArchive archive(is);
-        archive(data);
+    if (attach_images) {
+      for (const auto& entry : fs::directory_iterator(img_path)) {
+        OpticalFlowResult::Ptr data;
+        std::ifstream is(entry.path(), std::ios::binary);
+        {
+          cereal::BinaryInputArchive archive(is);
+          archive(data);
+        }
+        is.close();
+        opt_flow_res[data->t_ns] = data;
       }
-      is.close();
-      opt_flow_res[data->t_ns] = data;
     }
 
     std::map<int64_t, std::string> filenames;
@@ -165,8 +175,10 @@ void MargDataLoader::start(const std::string& path) {
       }
       is.close();
 
-      for (const auto& d : data->kfs_all) {
-        data->opt_flow_res.emplace_back(opt_flow_res.at(d));
+      if (attach_images) {
+        for (const auto& d : data->kfs_all) {
+          data->opt_flow_res.emplace_back(opt_flow_res.at(d));
+        }
       }
 
       out_marg_queue->push(data);

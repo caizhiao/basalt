@@ -79,12 +79,7 @@ class ScBundleAdjustmentBase : public BundleAdjustmentBase<Scalar_> {
   };
 
   struct RelLinData : public RelLinDataBase {
-    RelLinData(size_t num_keypoints, size_t num_rel_poses) {
-      Hll.reserve(num_keypoints);
-      Hllinv.reserve(num_keypoints);
-      bl.reserve(num_keypoints);
-      lm_to_obs.reserve(num_keypoints);
-
+    RelLinData(size_t, size_t num_rel_poses) {
       Hpppl.reserve(num_rel_poses);
       order.reserve(num_rel_poses);
 
@@ -147,12 +142,7 @@ class ScBundleAdjustmentBase : public BundleAdjustmentBase<Scalar_> {
   };
 
   struct AbsLinData {
-    AbsLinData(size_t num_keypoints, size_t num_rel_poses) {
-      Hll.reserve(num_keypoints);
-      Hllinv.reserve(num_keypoints);
-      bl.reserve(num_keypoints);
-      lm_to_obs.reserve(num_keypoints);
-
+    AbsLinData(size_t, size_t num_rel_poses) {
       Hpppl.reserve(num_rel_poses);
       order.reserve(num_rel_poses);
 

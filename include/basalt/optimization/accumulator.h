@@ -190,17 +190,21 @@ class SparseHashAccumulator {
 
     smm = SparseMatrix(b.rows(), b.rows());
     smm.setFromTriplets(triplets.begin(), triplets.end());
+
+    // The block hash and the scalar sparse matrix represent the same Hessian.
+    // Keep only the sparse representation during the solve.
+    hash_map.clear();
+    hash_map.rehash(0);
   }
 
   inline VectorX Hdiagonal() const { return smm.diagonal(); }
 
   inline VectorX& getB() { return b; }
 
-  inline VectorX solve(const VectorX* diagonal) const {
+  inline VectorX solve(const VectorX* diagonal) {
     auto t2 = std::chrono::high_resolution_clock::now();
 
-    SparseMatrix sm = smm;
-    if (diagonal) sm.diagonal() += *diagonal;
+    if (diagonal) smm.diagonal() += *diagonal;
 
     VectorX res;
 
@@ -214,12 +218,14 @@ class SparseHashAccumulator {
           cg;
 
       cg.setTolerance(tolerance);
-      cg.compute(sm);
+      cg.compute(smm);
       res = cg.solve(b);
     } else {
-      SparseLLT<SparseMatrix> chol(sm);
+      SparseLLT<SparseMatrix> chol(smm);
       res = chol.solve(b);
     }
+
+    if (diagonal) smm.diagonal() -= *diagonal;
 
     auto t3 = std::chrono::high_resolution_clock::now();
 

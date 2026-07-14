@@ -34,10 +34,15 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 */
 
 #include <algorithm>
+#include <cctype>
 #include <chrono>
+#include <cmath>
+#include <fstream>
 #include <iostream>
+#include <map>
 #include <stdexcept>
 #include <thread>
+#include <unordered_set>
 
 #include <sophus/se3.hpp>
 
@@ -54,8 +59,8 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 #include <CLI/CLI.hpp>
 
 #include <basalt/io/dataset_io.h>
-#include <basalt/io/marg_data_io.h>
 #include <basalt/io/mapper_map_io.h>
+#include <basalt/io/marg_data_io.h>
 #include <basalt/optimization/accumulator.h>
 #include <basalt/spline/se3_spline.h>
 #include <basalt/utils/filesystem.h>
@@ -86,8 +91,6 @@ std::vector<int64_t> gt_frame_t_ns, image_t_ns;
 Eigen::aligned_vector<Eigen::Vector3d> mapper_points;
 std::vector<int> mapper_point_ids;
 
-std::map<int64_t, basalt::MargData::Ptr> marg_data;
-
 Eigen::aligned_vector<Eigen::Vector3d> edges_vis;
 Eigen::aligned_vector<Eigen::Vector3d> roll_pitch_vis;
 Eigen::aligned_vector<Eigen::Vector3d> rel_edges_vis;
@@ -100,8 +103,13 @@ std::string vio_trajectory_path;
 
 void draw_image_overlay(pangolin::View& v, size_t cam_id);
 void draw_scene();
-void load_data(const std::string& calib_path,
-               const std::string& marg_data_path);
+void load_data(const std::string& calib_path, const std::string& marg_data_path,
+               bool retain_images);
+void detect_streaming_images(const std::string& cache_path);
+void runSegmentedInitialization(size_t core_keyframes,
+                                size_t overlap_keyframes);
+void runGlobalPoseGraphOptimization();
+void limitGlobalTrackObservations(size_t max_observations);
 void processMargData(basalt::MargData& m);
 void extractNonlinearFactors(basalt::MargData& m);
 void computeEdgeVis();
@@ -167,6 +175,11 @@ pangolin::OpenGlRenderState camera;
 
 std::string marg_data_path;
 std::string mapper_map_output_path;
+std::string mapper_mode = "auto";
+double mapper_memory_budget_gb = 15.0;
+int segment_core_keyframes = 800;
+int segment_overlap_keyframes = 60;
+int global_max_track_observations = 20;
 
 int main(int argc, char** argv) {
   bool show_gui = true;
@@ -190,11 +203,41 @@ int main(int argc, char** argv) {
 
   app.add_option("--map-output", mapper_map_output_path,
                  "Write the optimized compact mapper map.");
+  app.add_option("--mapper-mode", mapper_mode,
+                 "Mapper mode: auto, monolithic, or segmented.");
+  app.add_option("--memory-budget-gb", mapper_memory_budget_gb,
+                 "Target mapper peak resident memory in GiB; used to scale "
+                 "local BA segments.");
+  app.add_option("--segment-core-keyframes", segment_core_keyframes,
+                 "Maximum core keyframes per local BA segment.");
+  app.add_option("--segment-overlap-keyframes", segment_overlap_keyframes,
+                 "Overlap keyframes on each side of a segment.");
+  app.add_option("--global-max-track-observations",
+                 global_max_track_observations,
+                 "Maximum observations per landmark in global BA.");
 
   try {
     app.parse(argc, argv);
   } catch (const CLI::ParseError& e) {
     return app.exit(e);
+  }
+
+  if (mapper_mode != "auto" && mapper_mode != "monolithic" &&
+      mapper_mode != "segmented") {
+    std::cerr << "--mapper-mode must be auto, monolithic, or segmented"
+              << std::endl;
+    return 1;
+  }
+  if (!std::isfinite(mapper_memory_budget_gb) ||
+      !(mapper_memory_budget_gb > 0.0) || segment_core_keyframes < 100 ||
+      segment_overlap_keyframes < 0 ||
+      segment_overlap_keyframes >= segment_core_keyframes ||
+      global_max_track_observations < 2) {
+    std::cerr << "Invalid mapper segmentation options: memory budget must be "
+                 "finite and positive, core keyframes must be at least 100, "
+                 "and overlap must be smaller than the core"
+              << std::endl;
+    return 1;
   }
 
   if (!config_path.empty()) {
@@ -209,15 +252,12 @@ int main(int argc, char** argv) {
     if (!show_gui) return 1;
   }
 
-  load_data(cam_calib_path, marg_data_path);
-
-  for (auto& kv : marg_data) {
-    nrf_mapper->addMargData(kv.second);
-  }
+  load_data(cam_calib_path, marg_data_path, show_gui);
+  if (!show_gui) detect_streaming_images(marg_data_path);
 
   computeEdgeVis();
 
-  {
+  if (show_gui) {
     std::cout << "Loaded " << nrf_mapper->img_data.size() << " images."
               << std::endl;
 
@@ -368,21 +408,80 @@ int main(int argc, char** argv) {
   } else {
     auto time_start = std::chrono::high_resolution_clock::now();
     // optimize();
-    detect();
+    nrf_mapper->retain_raw_matches = false;
     match();
     tracks();
+
+    nrf_mapper->feature_matches.clear();
+    nrf_mapper->hash_bow_database.reset();
+    for (auto& [unused_tcid, keypoints] : nrf_mapper->feature_corners) {
+      (void)unused_tcid;
+      keypoints.corners_3d.clear();
+      keypoints.corners_3d.shrink_to_fit();
+      keypoints.hashes.clear();
+      keypoints.hashes.shrink_to_fit();
+      keypoints.bow_vector.clear();
+      keypoints.bow_vector.shrink_to_fit();
+    }
+
+    constexpr double kReferenceMemoryBudgetGiB = 15.0;
+    constexpr double kReferenceCoreKeyframes = 800.0;
+    const double budget_limited_core = std::max(
+        100.0, kReferenceCoreKeyframes * mapper_memory_budget_gb /
+                   kReferenceMemoryBudgetGiB);
+    const size_t budget_scaled_core = static_cast<size_t>(std::min(
+        static_cast<double>(segment_core_keyframes), budget_limited_core));
+    const size_t effective_overlap =
+        std::min(static_cast<size_t>(segment_overlap_keyframes),
+                 budget_scaled_core / 3);
+
+    const size_t num_keyframes = nrf_mapper->getFramePoses().size();
+    const size_t planned_segments =
+        (num_keyframes + budget_scaled_core - 1) / budget_scaled_core;
+    size_t max_expanded_segment = 0;
+    for (size_t core_begin = 0; core_begin < num_keyframes;
+         core_begin += budget_scaled_core) {
+      const size_t core_end =
+          std::min(num_keyframes, core_begin + budget_scaled_core);
+      const size_t expanded_begin =
+          core_begin > effective_overlap ? core_begin - effective_overlap : 0;
+      const size_t expanded_end =
+          std::min(num_keyframes, core_end + effective_overlap);
+      max_expanded_segment =
+          std::max(max_expanded_segment, expanded_end - expanded_begin);
+    }
+    std::cout << "Mapper segmentation settings: budget "
+              << mapper_memory_budget_gb << " GiB, configured core "
+              << segment_core_keyframes << ", effective core "
+              << budget_scaled_core << ", overlap " << effective_overlap
+              << ", planned segments " << planned_segments
+              << ", largest expanded segment " << max_expanded_segment
+              << std::endl;
+
+    const bool use_segmented =
+        mapper_mode == "segmented" ||
+        (mapper_mode == "auto" &&
+         nrf_mapper->getFramePoses().size() > budget_scaled_core);
+    if (use_segmented) {
+      runSegmentedInitialization(budget_scaled_core, effective_overlap);
+      runGlobalPoseGraphOptimization();
+    }
+    limitGlobalTrackObservations(
+        static_cast<size_t>(global_max_track_observations));
+
     optimize();
     filter();
     optimize();
 
     if (!mapper_map_output_path.empty()) {
       try {
-        const std::string session_name = trajectory_output_dir.filename().string();
+        const std::string session_name =
+            trajectory_output_dir.filename().string();
         basalt::saveMapperMap(
             mapper_map_output_path,
             basalt::createMapperMap(session_name, *nrf_mapper));
-        std::cout << "Saved compact mapper map in "
-                  << mapper_map_output_path << std::endl;
+        std::cout << "Saved compact mapper map in " << mapper_map_output_path
+                  << std::endl;
       } catch (const std::exception& e) {
         std::cerr << "Failed to save compact mapper map: " << e.what()
                   << std::endl;
@@ -678,7 +777,8 @@ void draw_scene() {
   pangolin::glDrawAxis(Sophus::SE3d().matrix(), 1.0);
 }
 
-void load_data(const std::string& calib_path, const std::string& cache_path) {
+void load_data(const std::string& calib_path, const std::string& cache_path,
+               bool retain_images) {
   {
     std::ifstream os(calib_path, std::ios::binary);
 
@@ -717,23 +817,322 @@ void load_data(const std::string& calib_path, const std::string& cache_path) {
   basalt::MargDataLoader mdl;
   tbb::concurrent_bounded_queue<basalt::MargData::Ptr> marg_queue;
   mdl.out_marg_queue = &marg_queue;
+  marg_queue.set_capacity(2);
 
-  mdl.start(cache_path);
+  mdl.start(cache_path, retain_images);
 
+  size_t num_marg_data = 0;
   while (true) {
     basalt::MargData::Ptr data;
     marg_queue.pop(data);
+    if (!data) break;
 
-    if (data.get()) {
-      int64_t t_ns = *data->kfs_to_marg.begin();
-      marg_data[t_ns] = data;
+    nrf_mapper->addMargData(data);
+    ++num_marg_data;
+    data.reset();
+  }
 
-    } else {
-      break;
+  std::cout << "Loaded " << num_marg_data << " marg data." << std::endl;
+}
+
+void detect_streaming_images(const std::string& cache_path) {
+  nrf_mapper->feature_corners.clear();
+  nrf_mapper->feature_matches.clear();
+  nrf_mapper->reset_apriltag_detection();
+
+  std::map<int64_t, basalt::fs::path> image_paths;
+  const basalt::fs::path image_dir = basalt::fs::path(cache_path) / "images";
+  for (const auto& entry : basalt::fs::directory_iterator(image_dir)) {
+    const std::string stem = entry.path().stem().string();
+    if (stem.empty() ||
+        !std::all_of(stem.begin(), stem.end(),
+                     [](unsigned char c) { return std::isdigit(c); })) {
+      continue;
+    }
+    image_paths.emplace(std::stoll(stem), entry.path());
+  }
+
+  const auto start = std::chrono::high_resolution_clock::now();
+  size_t processed = 0;
+  for (const auto& [unused_timestamp, path] : image_paths) {
+    (void)unused_timestamp;
+    basalt::OpticalFlowResult::Ptr result =
+        basalt::loadOpticalFlowResult(path.string());
+    if (!result) {
+      throw std::runtime_error("Failed to open mapper image " + path.string());
+    }
+    if (!result || !result->input_images) continue;
+
+    nrf_mapper->detect_keypoints_for_image(result->t_ns, result->input_images);
+    nrf_mapper->detect_apriltags_for_image(result->t_ns, result->input_images);
+    ++processed;
+    result.reset();
+  }
+  nrf_mapper->finalize_apriltag_detection();
+
+  const double elapsed = std::chrono::duration_cast<std::chrono::microseconds>(
+                             std::chrono::high_resolution_clock::now() - start)
+                             .count() *
+                         1e-6;
+  std::cout << "Stream-processed " << processed << " image timestamps and "
+            << nrf_mapper->feature_corners.size() << " camera frames in "
+            << elapsed << "s." << std::endl;
+}
+
+void runSegmentedInitialization(size_t core_keyframes,
+                                size_t overlap_keyframes) {
+  std::vector<int64_t> frame_ids;
+  frame_ids.reserve(nrf_mapper->getFramePoses().size());
+  for (const auto& [t_ns, unused_pose] : nrf_mapper->getFramePoses()) {
+    (void)unused_pose;
+    frame_ids.push_back(t_ns);
+  }
+  if (frame_ids.size() <= core_keyframes) return;
+
+  const auto& global_landmarks = nrf_mapper->lmdb.getLandmarks();
+  std::cout << "Segmented mapper initialization: " << frame_ids.size()
+            << " keyframes, core " << core_keyframes << ", overlap "
+            << overlap_keyframes << std::endl;
+
+  size_t segment_index = 0;
+  for (size_t core_begin = 0; core_begin < frame_ids.size();
+       core_begin += core_keyframes, ++segment_index) {
+    const size_t core_end =
+        std::min(frame_ids.size(), core_begin + core_keyframes);
+    const size_t expanded_begin =
+        core_begin > overlap_keyframes ? core_begin - overlap_keyframes : 0;
+    const size_t expanded_end =
+        std::min(frame_ids.size(), core_end + overlap_keyframes);
+
+    std::unordered_set<int64_t> active_frames;
+    active_frames.reserve(expanded_end - expanded_begin);
+    for (size_t i = expanded_begin; i < expanded_end; ++i) {
+      active_frames.insert(frame_ids[i]);
+    }
+
+    basalt::NfrMapper local_mapper(calib, vio_config);
+    for (size_t i = expanded_begin; i < expanded_end; ++i) {
+      const int64_t t_ns = frame_ids[i];
+      local_mapper.getFramePoses().emplace(
+          t_ns, nrf_mapper->getFramePoses().at(t_ns));
+    }
+    for (const auto& factor : nrf_mapper->roll_pitch_factors) {
+      if (active_frames.count(factor.t_ns) != 0) {
+        local_mapper.roll_pitch_factors.push_back(factor);
+      }
+    }
+    for (const auto& factor : nrf_mapper->rel_pose_factors) {
+      if (active_frames.count(factor.t_i_ns) != 0 &&
+          active_frames.count(factor.t_j_ns) != 0) {
+        local_mapper.rel_pose_factors.push_back(factor);
+      }
+    }
+
+    std::set<int> active_tag_ids;
+    for (const auto& observation : nrf_mapper->apriltag_observations) {
+      if (active_frames.count(observation.t_ns) == 0) continue;
+      local_mapper.apriltag_observations.push_back(observation);
+      active_tag_ids.insert(observation.tag_id);
+    }
+    for (int tag_id : active_tag_ids) {
+      const auto tag = nrf_mapper->apriltag_states.find(tag_id);
+      if (tag != nrf_mapper->apriltag_states.end()) {
+        local_mapper.apriltag_states.emplace(*tag);
+      }
+    }
+
+    size_t local_observations = 0;
+    for (const auto& [landmark_id, landmark] : global_landmarks) {
+      size_t selected_observations = 0;
+      basalt::TimeCamId selected_host;
+      for (const auto& [tcid, unused_position] : landmark.obs) {
+        (void)unused_position;
+        if (active_frames.count(tcid.frame_id) == 0) continue;
+        if (selected_observations == 0) selected_host = tcid;
+        ++selected_observations;
+      }
+      if (selected_observations < 2) continue;
+
+      basalt::Keypoint<double> local_landmark = landmark;
+      if (active_frames.count(landmark.host_kf_id.frame_id) == 0) {
+        Eigen::Vector4d p_old_host =
+            basalt::StereographicParam<double>::unproject(landmark.direction);
+        p_old_host[3] = landmark.inv_dist;
+        const Sophus::SE3d T_w_old_host =
+            nrf_mapper->getFramePoses()
+                .at(landmark.host_kf_id.frame_id)
+                .getPose() *
+            calib.T_i_c.at(landmark.host_kf_id.cam_id);
+        const Eigen::Vector4d p_w_homogeneous =
+            T_w_old_host.matrix() * p_old_host;
+        if (!p_w_homogeneous.allFinite() ||
+            std::abs(p_w_homogeneous[3]) < 1e-12) {
+          continue;
+        }
+
+        const Eigen::Vector3d p_w =
+            p_w_homogeneous.head<3>() / p_w_homogeneous[3];
+        const Sophus::SE3d T_w_new_host =
+            nrf_mapper->getFramePoses().at(selected_host.frame_id).getPose() *
+            calib.T_i_c.at(selected_host.cam_id);
+        const Eigen::Vector3d p_new_host = T_w_new_host.inverse() * p_w;
+        const double distance = p_new_host.norm();
+        if (!p_new_host.allFinite() || !(distance > 1e-6)) continue;
+
+        Eigen::Vector4d rehosted;
+        rehosted.head<3>() = p_new_host / distance;
+        rehosted[3] = 1.0 / distance;
+        local_landmark.host_kf_id = selected_host;
+        local_landmark.direction =
+            basalt::StereographicParam<double>::project(rehosted);
+        local_landmark.inv_dist = rehosted[3];
+      }
+
+      local_mapper.lmdb.addLandmark(landmark_id, local_landmark);
+      for (const auto& [tcid, position] : landmark.obs) {
+        if (active_frames.count(tcid.frame_id) == 0) continue;
+        basalt::KeypointObservation<double> observation;
+        observation.kpt_id = static_cast<int>(landmark_id);
+        observation.pos = position;
+        local_mapper.lmdb.addObservation(tcid, observation);
+        ++local_observations;
+      }
+    }
+
+    std::cout << "  local segment " << segment_index << " frames "
+              << (expanded_end - expanded_begin) << " landmarks "
+              << local_mapper.lmdb.numLandmarks() << " observations "
+              << local_observations << std::endl;
+
+    local_mapper.optimize(5);
+    local_mapper.filterOutliers(3.0, 4);
+    local_mapper.optimize(5);
+
+    std::vector<Sophus::SE3d> alignment_candidates;
+    const size_t alignment_stride =
+        std::max<size_t>(1, (expanded_end - expanded_begin) / 20);
+    for (size_t i = expanded_begin; i < expanded_end; i += alignment_stride) {
+      const int64_t t_ns = frame_ids[i];
+      alignment_candidates.push_back(
+          nrf_mapper->getFramePoses().at(t_ns).getPose() *
+          local_mapper.getFramePoses().at(t_ns).getPose().inverse());
+    }
+
+    Sophus::SE3d T_global_from_segment = alignment_candidates.front();
+    for (int iteration = 0; iteration < 5; ++iteration) {
+      Sophus::Vector6d mean_increment = Sophus::Vector6d::Zero();
+      for (const auto& candidate : alignment_candidates) {
+        mean_increment += (T_global_from_segment.inverse() * candidate).log();
+      }
+      mean_increment /= static_cast<double>(alignment_candidates.size());
+      T_global_from_segment =
+          T_global_from_segment * Sophus::SE3d::exp(mean_increment);
+      if (mean_increment.lpNorm<Eigen::Infinity>() < 1e-10) break;
+    }
+
+    for (size_t i = core_begin; i < core_end; ++i) {
+      const int64_t t_ns = frame_ids[i];
+      const Sophus::SE3d aligned_pose =
+          T_global_from_segment *
+          local_mapper.getFramePoses().at(t_ns).getPose();
+      nrf_mapper->getFramePoses().at(t_ns) =
+          basalt::PoseStateWithLin<double>(t_ns, aligned_pose);
+    }
+  }
+}
+
+void runGlobalPoseGraphOptimization() {
+  basalt::NfrMapper pose_mapper(calib, vio_config);
+  pose_mapper.getFramePoses() = nrf_mapper->getFramePoses();
+  pose_mapper.roll_pitch_factors = nrf_mapper->roll_pitch_factors;
+  pose_mapper.rel_pose_factors = nrf_mapper->rel_pose_factors;
+  pose_mapper.apriltag_observations = nrf_mapper->apriltag_observations;
+  pose_mapper.apriltag_states = nrf_mapper->apriltag_states;
+
+  std::cout << "Running global pose/AprilTag graph optimization." << std::endl;
+  pose_mapper.optimize(10);
+
+  std::vector<Sophus::SE3d> gauge_candidates;
+  const size_t stride =
+      std::max<size_t>(1, pose_mapper.getFramePoses().size() / 50);
+  size_t index = 0;
+  for (const auto& [t_ns, pose] : pose_mapper.getFramePoses()) {
+    if (index++ % stride != 0) continue;
+    gauge_candidates.push_back(nrf_mapper->getFramePoses().at(t_ns).getPose() *
+                               pose.getPose().inverse());
+  }
+  Sophus::SE3d T_global_from_optimized = gauge_candidates.front();
+  for (int iteration = 0; iteration < 5; ++iteration) {
+    Sophus::Vector6d mean_increment = Sophus::Vector6d::Zero();
+    for (const auto& candidate : gauge_candidates) {
+      mean_increment += (T_global_from_optimized.inverse() * candidate).log();
+    }
+    mean_increment /= static_cast<double>(gauge_candidates.size());
+    T_global_from_optimized =
+        T_global_from_optimized * Sophus::SE3d::exp(mean_increment);
+  }
+
+  for (const auto& [t_ns, pose] : pose_mapper.getFramePoses()) {
+    nrf_mapper->getFramePoses().at(t_ns) = basalt::PoseStateWithLin<double>(
+        t_ns, T_global_from_optimized * pose.getPose());
+  }
+  nrf_mapper->apriltag_states = pose_mapper.apriltag_states;
+  for (auto& [unused_tag_id, state] : nrf_mapper->apriltag_states) {
+    (void)unused_tag_id;
+    state.T_w_tag = T_global_from_optimized * state.T_w_tag;
+  }
+}
+
+void limitGlobalTrackObservations(size_t max_observations) {
+  struct Removal {
+    basalt::KeypointId landmark_id;
+    std::set<basalt::TimeCamId> observations;
+  };
+  std::vector<Removal> removals;
+
+  for (const auto& [landmark_id, landmark] : nrf_mapper->lmdb.getLandmarks()) {
+    if (landmark.obs.size() <= max_observations) continue;
+
+    std::vector<basalt::TimeCamId> ordered;
+    ordered.reserve(landmark.obs.size());
+    for (const auto& [tcid, unused_position] : landmark.obs) {
+      (void)unused_position;
+      ordered.push_back(tcid);
+    }
+
+    std::set<basalt::TimeCamId> keep;
+    keep.insert(landmark.host_kf_id);
+    const size_t sample_count = max_observations > 1 ? max_observations - 1 : 0;
+    for (size_t i = 0; i < sample_count && !ordered.empty(); ++i) {
+      const size_t index = sample_count == 1
+                               ? ordered.size() / 2
+                               : i * (ordered.size() - 1) / (sample_count - 1);
+      keep.insert(ordered[index]);
+    }
+    for (const auto& tcid : ordered) {
+      if (keep.size() >= max_observations) break;
+      keep.insert(tcid);
+    }
+
+    Removal removal;
+    removal.landmark_id = landmark_id;
+    for (const auto& tcid : ordered) {
+      if (keep.count(tcid) == 0) removal.observations.insert(tcid);
+    }
+    if (!removal.observations.empty()) {
+      removals.emplace_back(std::move(removal));
     }
   }
 
-  std::cout << "Loaded " << marg_data.size() << " marg data." << std::endl;
+  size_t removed_observations = 0;
+  for (const auto& removal : removals) {
+    removed_observations += removal.observations.size();
+    nrf_mapper->lmdb.removeObservations(removal.landmark_id,
+                                        removal.observations);
+  }
+  std::cout << "Global BA observation limiting removed " << removed_observations
+            << " redundant observations; " << nrf_mapper->lmdb.numObservations()
+            << " remain." << std::endl;
 }
 
 void computeEdgeVis() {

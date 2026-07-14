@@ -59,13 +59,15 @@ class MargDataSaver {
   tbb::concurrent_bounded_queue<OpticalFlowResult::Ptr> save_image_queue;
 };
 
+OpticalFlowResult::Ptr loadOpticalFlowResult(const std::string& path);
+
 class MargDataLoader {
  public:
   using Ptr = std::shared_ptr<MargDataLoader>;
 
   MargDataLoader();
 
-  void start(const std::string& path);
+  void start(const std::string& path, bool attach_images = true);
   ~MargDataLoader() {
     if (processing_thread) processing_thread->join();
   }
