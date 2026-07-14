@@ -1,9 +1,11 @@
 #pragma once
 
 #include <basalt/utils/apriltag.h>
+#include <basalt/utils/apriltag_cache_path.h>
 
 #include <cstdint>
 #include <limits>
+#include <map>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -44,6 +46,12 @@ class ApriltagDetectionCache {
   int64_t processedTimestampNs() const { return processed_t_ns; }
   void setProcessedTimestampNs(int64_t t_ns);
   bool maxDetectionTimestampNs(int64_t& t_ns) const;
+  void setMetadata(const std::map<std::string, std::string>& value) {
+    metadata_ = value;
+  }
+  const std::map<std::string, std::string>& metadata() const {
+    return metadata_;
+  }
 
   void loadCsv(const std::string& path);
   void writeCsv(const std::string& path) const;
@@ -53,6 +61,7 @@ class ApriltagDetectionCache {
   size_t observation_count = 0;
   bool has_processed_t_ns = false;
   int64_t processed_t_ns = std::numeric_limits<int64_t>::min();
+  std::map<std::string, std::string> metadata_;
 };
 
 }  // namespace basalt

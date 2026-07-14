@@ -77,6 +77,23 @@ cmake --build --preset release -j8
 * [Simulation tools to test different components of the system.](doc/Simulation.md)
 * [Batch evaluation tutorial (ICCV'21 experiments)](doc/BatchEvaluation.md)
 
+### X3 MCAP AprilTag detection cache
+
+When `config.vio_apriltag_localmap_enabled` is enabled, precompute a cache with the same MCAP image-layout arguments used by `basalt_vio`:
+
+```bash
+basalt_apriltag_cache \
+  --dataset-type x3_mcap \
+  --dataset-path /path/to/recording.mcap \
+  --config-path /path/to/vio_config.json \
+  --x3-mcap-sensor-group right \
+  --x3-mcap-camera-order back,front \
+  --x3-mcap-resize-ratio 0.375 \
+  --x3-downsample 2
+```
+
+The cache is written next to the MCAP with a parameterized filename. `basalt_vio` derives and validates the same path automatically. Use `--output-path` in the cache tool and `--apriltag-cache-path` in VIO only when an explicit override is needed.
+
 ## Device support
 * [Tutorial on Camera-IMU and Motion capture calibration with Realsense T265.](doc/Realsense.md)
 

@@ -1,5 +1,6 @@
 #include <basalt/io/dataset_io_x3.h>
 #include <basalt/io/x3_offset_remap.h>
+#include <basalt/utils/apriltag_cache_path.h>
 #include <basalt/utils/filesystem.h>
 #include <basalt/utils/vio_config.h>
 
@@ -517,4 +518,25 @@ TEST(X3McapCalibration, MatchesLeftBackFrontReference) {
       calibration.T_i_c[1].matrix(), 1e-12));
   EXPECT_TRUE(reversed_calibration.T_i_c[1].matrix().isApprox(
       calibration.T_i_c[0].matrix(), 1e-12));
+}
+
+
+TEST(X3ApriltagCache, DefaultPathAndMetadataMatchImageLayout) {
+  basalt::ApriltagCacheDatasetOptions options;
+  options.dataset_type = "x3_mcap";
+  options.dataset_path = "/data/recording.mcap";
+  options.x3_mcap_sensor_group = "right";
+  options.x3_mcap_camera_order = {"back", "front"};
+  options.x3_mcap_resize_ratio = 0.375;
+  options.x3_downsample = 2;
+
+  EXPECT_EQ(basalt::defaultApriltagCachePath(options),
+            "/data/recording.apriltag_detections.x3_mcap.right."
+            "back-front.r0p375.d2.csv");
+  const auto metadata = basalt::apriltagCacheMetadata(options);
+  EXPECT_EQ(metadata.at("dataset_type"), "x3_mcap");
+  EXPECT_EQ(metadata.at("x3_mcap_sensor_group"), "right");
+  EXPECT_EQ(metadata.at("x3_mcap_camera_order"), "back,front");
+  EXPECT_EQ(metadata.at("x3_mcap_resize_ratio"), "0p375");
+  EXPECT_EQ(metadata.at("x3_downsample"), "2");
 }

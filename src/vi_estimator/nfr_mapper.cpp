@@ -34,6 +34,7 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 */
 
 #include <basalt/optimization/accumulator.h>
+#include <basalt/utils/apriltag.h>
 #include <basalt/utils/keypoints.h>
 #include <basalt/utils/nfr.h>
 #include <basalt/utils/tracks.h>
@@ -42,9 +43,178 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 #include <basalt/hash_bow/hash_bow.h>
 
+#include <algorithm>
+#include <cmath>
+#include <limits>
 #include <mutex>
+#include <tuple>
+
+#include <opencv2/calib3d.hpp>
+
+#include <tbb/enumerable_thread_specific.h>
+#include <tbb/task_arena.h>
 
 namespace basalt {
+
+namespace {
+
+using ApriltagCorners3d = std::array<Eigen::Vector3d, 4>;
+
+ApriltagCorners3d makeApriltagCorners(double size_m) {
+  return {Eigen::Vector3d(0.0, 0.0, 0.0), Eigen::Vector3d(size_m, 0.0, 0.0),
+          Eigen::Vector3d(size_m, size_m, 0.0),
+          Eigen::Vector3d(0.0, size_m, 0.0)};
+}
+
+Eigen::Matrix3d rodriguesToEigen(const cv::Mat& rvec) {
+  cv::Mat R_cv;
+  cv::Rodrigues(rvec, R_cv);
+  Eigen::Matrix3d R;
+  for (int r = 0; r < 3; ++r) {
+    for (int c = 0; c < 3; ++c) R(r, c) = R_cv.at<double>(r, c);
+  }
+  return R;
+}
+
+bool projectApriltagCorner(
+    const Calibration<double>& calib, const Sophus::SE3d& T_w_i,
+    const Sophus::SE3d& T_w_tag, size_t cam_id, const Eigen::Vector3d& p_tag,
+    Eigen::Vector2d& projection,
+    Eigen::Matrix<double, 2, POSE_SIZE>* J_pose = nullptr,
+    Eigen::Matrix<double, 2, POSE_SIZE>* J_tag = nullptr) {
+  if (cam_id >= calib.intrinsics.size() || cam_id >= calib.T_i_c.size()) {
+    return false;
+  }
+
+  const Sophus::SE3d& T_i_c = calib.T_i_c[cam_id];
+  const Eigen::Vector3d p_tag_rotated = T_w_tag.so3() * p_tag;
+  const Eigen::Vector3d p_w = p_tag_rotated + T_w_tag.translation();
+  const Eigen::Matrix3d A =
+      T_i_c.so3().inverse().matrix() * T_w_i.so3().inverse().matrix();
+  const Eigen::Vector3d p_c =
+      T_i_c.so3().inverse() *
+      (T_w_i.so3().inverse() * (p_w - T_w_i.translation()) -
+       T_i_c.translation());
+  if (!p_c.allFinite()) return false;
+
+  Eigen::Vector4d p_c_h;
+  p_c_h << p_c, 1.0;
+  Eigen::Matrix<double, 2, 4> J_project;
+  const bool valid =
+      (J_pose || J_tag)
+          ? calib.intrinsics[cam_id].project(p_c_h, projection, &J_project)
+          : calib.intrinsics[cam_id].project(p_c_h, projection);
+  if (!valid || !projection.allFinite()) return false;
+
+  if (J_pose) {
+    Eigen::Matrix<double, 3, POSE_SIZE> J_p_c_pose;
+    J_p_c_pose.leftCols<3>() = -A;
+    J_p_c_pose.rightCols<3>() = T_i_c.so3().inverse().matrix() *
+                                T_w_i.so3().inverse().matrix() *
+                                Sophus::SO3d::hat(p_w - T_w_i.translation());
+    *J_pose = J_project.leftCols<3>() * J_p_c_pose;
+  }
+  if (J_tag) {
+    Eigen::Matrix<double, 3, POSE_SIZE> J_p_c_tag;
+    J_p_c_tag.leftCols<3>() = A;
+    J_p_c_tag.rightCols<3>() = -A * Sophus::SO3d::hat(p_tag_rotated);
+    *J_tag = J_project.leftCols<3>() * J_p_c_tag;
+  }
+  return true;
+}
+
+bool estimateApriltagPose(const Calibration<double>& calib, size_t cam_id,
+                          double size_m,
+                          const std::array<Eigen::Vector2d, 4>& corners_px,
+                          Sophus::SE3d& T_c_tag, double& reprojection_rmse_px) {
+  if (cam_id >= calib.intrinsics.size() || !(size_m > 0.0)) return false;
+
+  const ApriltagCorners3d corners_tag = makeApriltagCorners(size_m);
+  std::vector<cv::Point3d> object_points;
+  std::vector<cv::Point2d> image_points;
+  object_points.reserve(4);
+  image_points.reserve(4);
+  for (int i = 0; i < 4; ++i) {
+    object_points.emplace_back(corners_tag[i].x(), corners_tag[i].y(),
+                               corners_tag[i].z());
+    Eigen::Vector4d bearing_h;
+    if (!calib.intrinsics[cam_id].unproject(corners_px[i], bearing_h) ||
+        !bearing_h.head<3>().allFinite() || bearing_h.z() <= 1e-12) {
+      return false;
+    }
+    image_points.emplace_back(bearing_h.x() / bearing_h.z(),
+                              bearing_h.y() / bearing_h.z());
+  }
+
+  cv::Mat K = cv::Mat::eye(3, 3, CV_64F);
+  cv::Mat distortion;
+  std::vector<cv::Mat> rvecs;
+  std::vector<cv::Mat> tvecs;
+  try {
+    if (cv::solvePnPGeneric(object_points, image_points, K, distortion, rvecs,
+                            tvecs, false, cv::SOLVEPNP_IPPE) <= 0) {
+      return false;
+    }
+  } catch (const cv::Exception&) {
+    return false;
+  }
+
+  bool found = false;
+  double best_error = std::numeric_limits<double>::infinity();
+  Sophus::SE3d best_pose;
+  for (size_t candidate_idx = 0; candidate_idx < rvecs.size();
+       ++candidate_idx) {
+    const Eigen::Vector3d translation(tvecs[candidate_idx].at<double>(0),
+                                      tvecs[candidate_idx].at<double>(1),
+                                      tvecs[candidate_idx].at<double>(2));
+    const Sophus::SE3d candidate(rodriguesToEigen(rvecs[candidate_idx]),
+                                 translation);
+
+    double error2 = 0.0;
+    bool candidate_valid = true;
+    for (int i = 0; i < 4; ++i) {
+      const Eigen::Vector3d p_c = candidate * corners_tag[i];
+      if (p_c.z() <= 1e-9) {
+        candidate_valid = false;
+        break;
+      }
+      Eigen::Vector4d p_c_h;
+      p_c_h << p_c, 1.0;
+      Eigen::Vector2d projected;
+      if (!calib.intrinsics[cam_id].project(p_c_h, projected) ||
+          !projected.allFinite()) {
+        candidate_valid = false;
+        break;
+      }
+      error2 += (projected - corners_px[i]).squaredNorm();
+    }
+    if (!candidate_valid) continue;
+
+    const double rmse = std::sqrt(error2 / 4.0);
+    if (rmse < best_error) {
+      best_error = rmse;
+      best_pose = candidate;
+      found = true;
+    }
+  }
+
+  if (!found) return false;
+  T_c_tag = best_pose;
+  reprojection_rmse_px = best_error;
+  return true;
+}
+
+double robustApriltagError(const Eigen::Vector2d& residual, double std_dev,
+                           double huber_thresh, double* sqrt_weight = nullptr) {
+  const double norm = residual.norm();
+  const double huber_weight =
+      huber_thresh > 0.0 && norm > huber_thresh ? huber_thresh / norm : 1.0;
+  if (sqrt_weight) *sqrt_weight = std::sqrt(huber_weight) / std_dev;
+  return 0.5 * (2.0 - huber_weight) * huber_weight * residual.squaredNorm() /
+         (std_dev * std_dev);
+}
+
+}  // namespace
 
 NfrMapper::NfrMapper(const Calibration<double>& calib, const VioConfig& config)
     : config(config),
@@ -251,6 +421,12 @@ void NfrMapper::optimize(int num_iterations) {
     aom.total_size += POSE_SIZE;
   }
 
+  std::map<int, size_t> apriltag_order;
+  for (const auto& kv : apriltag_states) {
+    apriltag_order[kv.first] = aom.total_size;
+    aom.total_size += POSE_SIZE;
+  }
+
   for (int iter = 0; iter < num_iterations; iter++) {
     auto t1 = std::chrono::high_resolution_clock::now();
 
@@ -287,10 +463,68 @@ void NfrMapper::optimize(int num_iterations) {
       tbb::parallel_reduce(range2, lopt);
     }
 
-    double error_total = rld_error + lopt.rel_error + lopt.roll_pitch_error;
+    double apriltag_error = 0.0;
+    size_t apriltag_used = 0;
+    const auto tag_corners = makeApriltagCorners(config.mapper_apriltag_size_m);
+    if (config.mapper_apriltag_enabled) {
+      for (const auto& observation : apriltag_observations) {
+        const auto tag_it = apriltag_states.find(observation.tag_id);
+        const auto pose_it = frame_poses.find(observation.t_ns);
+        if (tag_it == apriltag_states.end() || pose_it == frame_poses.end())
+          continue;
+        const int pose_idx = aom.abs_order_map.at(observation.t_ns).first;
+        const int tag_idx =
+            static_cast<int>(apriltag_order.at(observation.tag_id));
+
+        std::array<Eigen::Vector2d, 4> residuals;
+        std::array<Eigen::Matrix<double, 2, POSE_SIZE>, 4> J_poses;
+        std::array<Eigen::Matrix<double, 2, POSE_SIZE>, 4> J_tags;
+        bool detection_valid = true;
+        for (int corner = 0; corner < 4; ++corner) {
+          Eigen::Vector2d projection;
+          if (!projectApriltagCorner(calib, pose_it->second.getPose(),
+                                     tag_it->second.T_w_tag, observation.cam_id,
+                                     tag_corners[corner], projection,
+                                     &J_poses[corner], &J_tags[corner])) {
+            detection_valid = false;
+            break;
+          }
+          residuals[corner] = projection - observation.corners_px[corner];
+        }
+        if (!detection_valid) continue;
+
+        for (int corner = 0; corner < 4; ++corner) {
+          double sqrt_weight = 1.0;
+          apriltag_error += robustApriltagError(
+              residuals[corner], config.mapper_apriltag_obs_std_dev,
+              config.mapper_apriltag_huber_thresh, &sqrt_weight);
+          const auto J_pose = sqrt_weight * J_poses[corner];
+          const auto J_tag = sqrt_weight * J_tags[corner];
+          const Eigen::Vector2d residual = sqrt_weight * residuals[corner];
+          lopt.accum.template addH<POSE_SIZE, POSE_SIZE>(
+              pose_idx, pose_idx, J_pose.transpose() * J_pose);
+          lopt.accum.template addH<POSE_SIZE, POSE_SIZE>(
+              pose_idx, tag_idx, J_pose.transpose() * J_tag);
+          lopt.accum.template addH<POSE_SIZE, POSE_SIZE>(
+              tag_idx, pose_idx, J_tag.transpose() * J_pose);
+          lopt.accum.template addH<POSE_SIZE, POSE_SIZE>(
+              tag_idx, tag_idx, J_tag.transpose() * J_tag);
+          lopt.accum.template addB<POSE_SIZE>(pose_idx,
+                                              J_pose.transpose() * residual);
+          lopt.accum.template addB<POSE_SIZE>(tag_idx,
+                                              J_tag.transpose() * residual);
+          ++apriltag_used;
+        }
+      }
+    }
+
+    double error_total =
+        rld_error + apriltag_error + lopt.rel_error + lopt.roll_pitch_error;
 
     std::cout << "[LINEARIZE] iter " << iter
               << " before_update_error: vision: " << rld_error
+              << " apriltag_error: " << apriltag_error
+              << " apriltag_corners: " << apriltag_used
               << " rel_error: " << lopt.rel_error
               << " roll_pitch_error: " << lopt.roll_pitch_error
               << " total: " << error_total << std::endl;
@@ -317,12 +551,19 @@ void NfrMapper::optimize(int num_iterations) {
         if (max_inc < 1e-5) converged = true;
 
         backup();
+        for (auto& tag_kv : apriltag_states)
+          tag_kv.second.backup_T_w_tag = tag_kv.second.T_w_tag;
 
         // apply increment to poses
         for (auto& kv : frame_poses) {
           int idx = aom.abs_order_map.at(kv.first).first;
           BASALT_ASSERT(!kv.second.isLinearized());
           kv.second.applyInc(-inc.segment<POSE_SIZE>(idx));
+        }
+        for (auto& tag_kv : apriltag_states) {
+          const int idx = static_cast<int>(apriltag_order.at(tag_kv.first));
+          PoseState<double>::incPose(-inc.segment<POSE_SIZE>(idx),
+                                     tag_kv.second.T_w_tag);
         }
 
         // Update points
@@ -336,16 +577,19 @@ void NfrMapper::optimize(int num_iterations) {
         tbb::parallel_for(keys_range, update_points_func);
 
         double after_update_vision_error = 0;
+        double after_apriltag_error = 0;
         double after_rel_error = 0;
         double after_roll_pitch_error = 0;
 
         computeError(after_update_vision_error);
+        after_apriltag_error = computeApriltagError();
         if (config.mapper_use_factors) {
           computeRelPose(after_rel_error);
           computeRollPitch(after_roll_pitch_error);
         }
 
-        double after_error_total = after_update_vision_error + after_rel_error +
+        double after_error_total = after_update_vision_error +
+                                   after_apriltag_error + after_rel_error +
                                    after_roll_pitch_error;
 
         double f_diff = (error_total - after_error_total);
@@ -354,6 +598,7 @@ void NfrMapper::optimize(int num_iterations) {
           std::cout << "\t[REJECTED] lambda:" << lambda << " f_diff: " << f_diff
                     << " max_inc: " << max_inc
                     << " vision_error: " << after_update_vision_error
+                    << " apriltag_error: " << after_apriltag_error
                     << " rel_error: " << after_rel_error
                     << " roll_pitch_error: " << after_roll_pitch_error
                     << " total: " << after_error_total << std::endl;
@@ -361,10 +606,13 @@ void NfrMapper::optimize(int num_iterations) {
           lambda_vee *= 2;
 
           restore();
+          for (auto& tag_kv : apriltag_states)
+            tag_kv.second.T_w_tag = tag_kv.second.backup_T_w_tag;
         } else {
           std::cout << "\t[ACCEPTED] lambda:" << lambda << " f_diff: " << f_diff
                     << " max_inc: " << max_inc
                     << " vision_error: " << after_update_vision_error
+                    << " apriltag_error: " << after_apriltag_error
                     << " rel_error: " << after_rel_error
                     << " roll_pitch_error: " << after_roll_pitch_error
                     << " total: " << after_error_total << std::endl;
@@ -395,6 +643,11 @@ void NfrMapper::optimize(int num_iterations) {
         int idx = aom.abs_order_map.at(kv.first).first;
         BASALT_ASSERT(!kv.second.isLinearized());
         kv.second.applyInc(-inc.segment<POSE_SIZE>(idx));
+      }
+      for (auto& tag_kv : apriltag_states) {
+        const int idx = static_cast<int>(apriltag_order.at(tag_kv.first));
+        PoseState<double>::incPose(-inc.segment<POSE_SIZE>(idx),
+                                   tag_kv.second.T_w_tag);
       }
 
       // Update points
@@ -452,6 +705,203 @@ void NfrMapper::computeRollPitch(double& roll_pitch_error) {
 
     roll_pitch_error += res.transpose() * rpf.cov_inv * res;
   }
+}
+
+void NfrMapper::detect_apriltags() {
+  apriltag_observations.clear();
+  apriltag_states.clear();
+  if (!config.mapper_apriltag_enabled) return;
+  struct Job {
+    int64_t t_ns;
+    size_t cam_id;
+  };
+  struct Result {
+    std::vector<MapperApriltagObservation> observations;
+    size_t raw = 0;
+    size_t rejected = 0;
+  };
+  std::vector<Job> jobs;
+  for (const auto& pose_kv : frame_poses) {
+    const auto image_it = img_data.find(pose_kv.first);
+    if (image_it == img_data.end() || !image_it->second) continue;
+    for (size_t cam = 0;
+         cam < image_it->second->img_data.size() &&
+         cam < calib.intrinsics.size() && cam < calib.T_i_c.size();
+         ++cam) {
+      if (!config.mapper_apriltag_allowed_cams.empty() &&
+          std::find(config.mapper_apriltag_allowed_cams.begin(),
+                    config.mapper_apriltag_allowed_cams.end(),
+                    static_cast<int>(cam)) ==
+              config.mapper_apriltag_allowed_cams.end()) {
+        continue;
+      }
+      if (image_it->second->img_data[cam].img)
+        jobs.push_back({pose_kv.first, cam});
+    }
+  }
+  std::sort(jobs.begin(), jobs.end(), [](const auto& a, const auto& b) {
+    return std::tie(a.t_ns, a.cam_id) < std::tie(b.t_ns, b.cam_id);
+  });
+  std::vector<Result> results(jobs.size());
+  const auto& image_map = img_data;
+  tbb::enumerable_thread_specific<std::unique_ptr<ApriltagDetector>> detectors(
+      []() { return std::make_unique<ApriltagDetector>(0); });
+  auto work = [&]() {
+    tbb::parallel_for(
+        tbb::blocked_range<size_t>(0, jobs.size()),
+        [&](const tbb::blocked_range<size_t>& range) {
+          ApriltagDetector& detector = *detectors.local();
+          for (size_t i = range.begin(); i != range.end(); ++i) {
+            const auto& job = jobs[i];
+            const auto& image =
+                image_map.at(job.t_ns)->img_data[job.cam_id].img;
+            if (!image) continue;
+            std::vector<ApriltagDetection> detections;
+            detector.detectTagQuads(*image, detections);
+            results[i].raw = detections.size();
+            for (const auto& detection : detections) {
+              MapperApriltagObservation obs;
+              obs.t_ns = job.t_ns;
+              obs.cam_id = job.cam_id;
+              obs.tag_id = detection.id;
+              obs.corners_px = detection.corners;
+              obs.observed_perimeter_px = detection.observed_perimeter;
+              if (!estimateApriltagPose(
+                      calib, job.cam_id, config.mapper_apriltag_size_m,
+                      obs.corners_px, obs.T_c_tag, obs.init_reproj_rmse_px) ||
+                  (config.mapper_apriltag_init_max_reproj_error_px > 0.0 &&
+                   obs.init_reproj_rmse_px >
+                       config.mapper_apriltag_init_max_reproj_error_px)) {
+                ++results[i].rejected;
+                continue;
+              }
+              results[i].observations.emplace_back(std::move(obs));
+            }
+          }
+        });
+  };
+  const auto start = std::chrono::high_resolution_clock::now();
+  if (config.mapper_apriltag_detection_threads > 0) {
+    tbb::task_arena arena(config.mapper_apriltag_detection_threads);
+    arena.execute(work);
+  } else {
+    work();
+  }
+  size_t raw = 0, rejected = 0;
+  std::vector<size_t> per_camera(calib.intrinsics.size(), 0);
+  for (auto& result : results) {
+    raw += result.raw;
+    rejected += result.rejected;
+    for (auto& obs : result.observations) {
+      ++per_camera[obs.cam_id];
+      apriltag_observations.emplace_back(std::move(obs));
+    }
+  }
+  std::sort(apriltag_observations.begin(), apriltag_observations.end(),
+            [](const auto& a, const auto& b) {
+              return std::tie(a.tag_id, a.t_ns, a.cam_id) <
+                     std::tie(b.tag_id, b.t_ns, b.cam_id);
+            });
+  std::map<int, std::vector<const MapperApriltagObservation*>> by_tag;
+  for (const auto& obs : apriltag_observations)
+    by_tag[obs.tag_id].push_back(&obs);
+  for (const auto& tag_kv : by_tag) {
+    std::set<int64_t> frames;
+    for (const auto* obs : tag_kv.second) frames.insert(obs->t_ns);
+    if (frames.size() <
+        static_cast<size_t>(config.mapper_apriltag_min_frames_per_tag))
+      continue;
+    const auto* best = *std::min_element(
+        tag_kv.second.begin(), tag_kv.second.end(),
+        [](const auto* a, const auto* b) {
+          if (a->init_reproj_rmse_px != b->init_reproj_rmse_px)
+            return a->init_reproj_rmse_px < b->init_reproj_rmse_px;
+          return a->observed_perimeter_px > b->observed_perimeter_px;
+        });
+    MapperApriltagState state;
+    state.T_w_tag = frame_poses.at(best->t_ns).getPose() *
+                    calib.T_i_c[best->cam_id] * best->T_c_tag;
+    state.observation_count = tag_kv.second.size();
+    state.frame_count = frames.size();
+
+    const auto tag_corners = makeApriltagCorners(config.mapper_apriltag_size_m);
+    for (int iteration = 0; iteration < 5; ++iteration) {
+      Sophus::Matrix6d H = Sophus::Matrix6d::Zero();
+      Sophus::Vector6d b = Sophus::Vector6d::Zero();
+      size_t used = 0;
+      for (const auto* obs : tag_kv.second) {
+        const Sophus::SE3d& T_w_i = frame_poses.at(obs->t_ns).getPose();
+        for (int corner = 0; corner < 4; ++corner) {
+          Eigen::Vector2d projection;
+          Eigen::Matrix<double, 2, POSE_SIZE> J_tag;
+          if (!projectApriltagCorner(calib, T_w_i, state.T_w_tag, obs->cam_id,
+                                     tag_corners[corner], projection, nullptr,
+                                     &J_tag))
+            continue;
+          const Eigen::Vector2d residual = projection - obs->corners_px[corner];
+          double sqrt_weight = 1.0;
+          robustApriltagError(residual, config.mapper_apriltag_obs_std_dev,
+                              config.mapper_apriltag_huber_thresh,
+                              &sqrt_weight);
+          const auto J = sqrt_weight * J_tag;
+          const Eigen::Vector2d r = sqrt_weight * residual;
+          H.noalias() += J.transpose() * J;
+          b.noalias() += J.transpose() * r;
+          ++used;
+        }
+      }
+      if (used < 4) break;
+      H.diagonal().array() += 1e-6 * H.diagonal().array().abs().max(1.0);
+      const Sophus::Vector6d increment = -H.ldlt().solve(b);
+      if (!increment.allFinite()) break;
+      PoseState<double>::incPose(increment, state.T_w_tag);
+      if (increment.lpNorm<Eigen::Infinity>() < 1e-8) break;
+    }
+    apriltag_states.emplace(tag_kv.first, std::move(state));
+  }
+  const double elapsed = std::chrono::duration_cast<std::chrono::microseconds>(
+                             std::chrono::high_resolution_clock::now() - start)
+                             .count() *
+                         1e-6;
+  std::cout << "AprilTag mapper detection: jobs " << jobs.size() << " raw "
+            << raw << " accepted " << apriltag_observations.size()
+            << " rejected " << rejected << " active_tags "
+            << apriltag_states.size() << " time " << elapsed << "s";
+  for (size_t cam = 0; cam < per_camera.size(); ++cam)
+    std::cout << " cam" << cam << "=" << per_camera[cam];
+  std::cout << std::endl;
+}
+
+double NfrMapper::computeApriltagError(size_t* used_observations) const {
+  if (used_observations) *used_observations = 0;
+  if (!config.mapper_apriltag_enabled || apriltag_states.empty()) return 0.0;
+  const auto corners_tag = makeApriltagCorners(config.mapper_apriltag_size_m);
+  double error = 0.0;
+  for (const auto& obs : apriltag_observations) {
+    const auto tag_it = apriltag_states.find(obs.tag_id);
+    const auto pose_it = frame_poses.find(obs.t_ns);
+    if (tag_it == apriltag_states.end() || pose_it == frame_poses.end())
+      continue;
+    std::array<Eigen::Vector2d, 4> residuals;
+    bool valid = true;
+    for (int corner = 0; corner < 4; ++corner) {
+      Eigen::Vector2d projection;
+      if (!projectApriltagCorner(calib, pose_it->second.getPose(),
+                                 tag_it->second.T_w_tag, obs.cam_id,
+                                 corners_tag[corner], projection)) {
+        valid = false;
+        break;
+      }
+      residuals[corner] = projection - obs.corners_px[corner];
+    }
+    if (!valid) continue;
+    for (const auto& residual : residuals) {
+      error += robustApriltagError(residual, config.mapper_apriltag_obs_std_dev,
+                                   config.mapper_apriltag_huber_thresh);
+      if (used_observations) ++*used_observations;
+    }
+  }
+  return error;
 }
 
 void NfrMapper::detect_keypoints() {

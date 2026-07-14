@@ -24,6 +24,7 @@ https://gitlab.com/VladyslavUsenko/basalt.git
 #include <basalt/io/dataset_io_x3.h>
 #include <basalt/utils/filesystem.h>
 #include <basalt/utils/mapper_trajectory.h>
+#include <basalt/utils/time_sync.h>
 #include <basalt/utils/vis_utils.h>
 
 #include <algorithm>
@@ -66,11 +67,18 @@ const std::array<std::string, kNumCameras> kTopics = {
     "/left_glove/camera_front/h264", "/left_glove/camera_back/h264",
     "/right_glove/camera_front/h264", "/right_glove/camera_back/h264"};
 
+const std::array<std::string, 2> kDualFisheyeTopics = {
+    "/left_glove/camera/dual_fisheye/h264",
+    "/right_glove/camera/dual_fisheye/h264"};
+
 const std::array<std::string, kNumCameras> kLabels = {
     "Left Front", "Left Back", "Right Front", "Right Back"};
 
 const std::array<std::string, kNumCameras> kStreamNames = {
     "left_front.h264", "left_back.h264", "right_front.h264", "right_back.h264"};
+
+const std::array<std::string, 2> kDualFisheyeStreamNames = {
+    "left_dual_fisheye.h264", "right_dual_fisheye.h264"};
 
 // Pangolin LayoutEqual fills the grid in insertion order.
 const std::array<size_t, kNumCameras> kDisplayOrder = {kLeftFront, kRightFront,
@@ -79,6 +87,7 @@ const std::array<size_t, kNumCameras> kDisplayOrder = {kLeftFront, kRightFront,
 struct Options {
   std::string alignment_dir;
   std::string mcap_path;
+  std::string sync_json_path;
   std::string cache_dir;
   double image_scale = 0.25;
   size_t frame_cache_size = 32;
@@ -91,10 +100,33 @@ struct MapPoint {
   std::array<uint8_t, 3> color{};
 };
 
+struct GuiApriltag {
+  int id = -1;
+  double size_m = 0;
+  Sophus::SE3d T_left_tag;
+  Sophus::SE3d T_left_aligned_right_tag;
+  double corner_rmse_m = 0;
+};
+
+struct GuiApriltagObservation {
+  bool left = true;
+  int tag_id = -1;
+  int64_t t_ns = 0;
+  size_t cam_id = 0;
+  std::array<Eigen::Vector2d, 4> detected;
+  std::array<Eigen::Vector2d, 4> projected;
+  std::array<bool, 4> valid{};
+  double rmse_px = 0;
+};
+
 struct AlignmentData {
   basalt::PoseTrajectory left_trajectory;
   basalt::PoseTrajectory right_trajectory;
   std::vector<MapPoint> map_points;
+  std::vector<GuiApriltag> apriltags;
+  std::vector<GuiApriltagObservation> apriltag_observations;
+  std::array<Eigen::Vector2i, kNumCameras> mapper_resolutions{};
+  basalt::TimeSyncModel report_sync;
   nlohmann::json report;
 };
 
@@ -305,7 +337,16 @@ const StaticTransform& findStaticTransform(
 Sophus::SE3d buildFrontExtrinsic(const std::vector<StaticTransform>& transforms,
                                  const std::string& sensor_group) {
   const std::string prefix = sensor_group + "_glove_";
-  const std::string imu_frame = prefix + "imu_frame";
+  const std::string legacy_imu_frame = prefix + "imu_frame";
+  const bool has_legacy_imu_frame = std::any_of(
+      transforms.begin(), transforms.end(),
+      [&](const StaticTransform& transform) {
+        return transform.header.frame_id == legacy_imu_frame &&
+               (transform.child_frame_id == prefix + "camera_back" ||
+                transform.child_frame_id == prefix + "camera_front");
+      });
+  const std::string imu_frame =
+      has_legacy_imu_frame ? legacy_imu_frame : prefix + "imu";
   const auto legacy_transform = [&](const std::string& camera_name) {
     const StaticTransform& transform = findStaticTransform(
         transforms, imu_frame, prefix + "camera_" + camera_name);
@@ -346,6 +387,10 @@ class PlaybackCache {
     for (size_t i = 0; i < kNumCameras; ++i) {
       stream_paths_[i] = dir_ / kStreamNames[i];
     }
+    for (size_t group = 0; group < 2; ++group) {
+      dual_fisheye_stream_paths_[group] =
+          dir_ / kDualFisheyeStreamNames[group];
+    }
   }
 
   ~PlaybackCache() {
@@ -371,6 +416,10 @@ class PlaybackCache {
     return timestamps_;
   }
 
+  const std::array<bool, 2>& dualFisheyeGroups() const {
+    return dual_fisheye_groups_;
+  }
+
   const Sophus::SE3d& leftTImuFront() const { return T_imu_front_[0]; }
   const Sophus::SE3d& rightTImuFront() const { return T_imu_front_[1]; }
 
@@ -381,11 +430,20 @@ class PlaybackCache {
     if (!stream.is_open()) return false;
     try {
       const nlohmann::json root = nlohmann::json::parse(stream);
-      if (root.value("format", "") != "basalt_alignment_gui_cache_v2" ||
+      if (root.value("format", "") != "basalt_alignment_gui_cache_v3" ||
           root.value("source", "") != source_.string() ||
           root.value("source_size", uintmax_t(0)) != fs::file_size(source_) ||
           root.value("source_mtime", int64_t(0)) != fileTime(source_)) {
         return false;
+      }
+      dual_fisheye_groups_ =
+          root.at("dual_fisheye_groups").get<std::array<bool, 2>>();
+      for (size_t group = 0; group < 2; ++group) {
+        if (!dual_fisheye_groups_[group]) continue;
+        const size_t front = group == 0 ? kLeftFront : kRightFront;
+        const size_t back = group == 0 ? kLeftBack : kRightBack;
+        stream_paths_[front] = dual_fisheye_stream_paths_[group];
+        stream_paths_[back] = dual_fisheye_stream_paths_[group];
       }
       for (size_t i = 0; i < kNumCameras; ++i) {
         if (!fs::exists(stream_paths_[i])) return false;
@@ -415,8 +473,23 @@ class PlaybackCache {
       }
     }
 
+    std::array<std::ofstream, 2> dual_fisheye_streams;
+    std::array<std::vector<int64_t>, 2> dual_fisheye_timestamps;
+    for (size_t group = 0; group < 2; ++group) {
+      dual_fisheye_streams[group].open(dual_fisheye_stream_paths_[group],
+                                       std::ios::binary | std::ios::trunc);
+      if (!dual_fisheye_streams[group].is_open()) {
+        throw std::runtime_error(
+            "unable to write " + dual_fisheye_stream_paths_[group].string());
+      }
+    }
+
     std::map<std::string, size_t> topic_to_camera;
     for (size_t i = 0; i < kNumCameras; ++i) topic_to_camera[kTopics[i]] = i;
+    std::map<std::string, size_t> dual_topic_to_group;
+    for (size_t group = 0; group < 2; ++group) {
+      dual_topic_to_group[kDualFisheyeTopics[group]] = group;
+    }
     std::vector<StaticTransform> static_transforms;
 
     mcap::McapReader reader;
@@ -439,6 +512,37 @@ class PlaybackCache {
             parseStaticTransforms(view.message);
         static_transforms.insert(static_transforms.end(), parsed.begin(),
                                  parsed.end());
+        continue;
+      }
+      const auto dual_topic_it =
+          dual_topic_to_group.find(view.channel->topic);
+      if (dual_topic_it != dual_topic_to_group.end()) {
+        if (!isCompressedImageSchema(view)) {
+          throw std::runtime_error("unexpected schema for " +
+                                   view.channel->topic);
+        }
+        const CompressedImage image = parseCompressedImage(view.message);
+        if (image.format != "h264") {
+          throw std::runtime_error("image format on " + view.channel->topic +
+                                   " is " + image.format + ", expected h264");
+        }
+        const size_t group = dual_topic_it->second;
+        dual_fisheye_streams[group].write(
+            reinterpret_cast<const char*>(image.data.data()),
+            static_cast<std::streamsize>(image.data.size()));
+        if (!dual_fisheye_streams[group]) {
+          throw std::runtime_error(
+              "failed while writing " +
+              dual_fisheye_stream_paths_[group].string());
+        }
+        const int64_t t_ns =
+            imageTimestamp(image.header, view.message.logTime);
+        if (!dual_fisheye_timestamps[group].empty() &&
+            t_ns <= dual_fisheye_timestamps[group].back()) {
+          throw std::runtime_error("non-increasing timestamps on " +
+                                   view.channel->topic);
+        }
+        dual_fisheye_timestamps[group].push_back(t_ns);
         continue;
       }
       const auto topic_it = topic_to_camera.find(view.channel->topic);
@@ -468,15 +572,30 @@ class PlaybackCache {
     }
     reader.close();
     for (auto& stream : streams) stream.close();
+    for (auto& stream : dual_fisheye_streams) stream.close();
+    for (size_t group = 0; group < 2; ++group) {
+      const size_t front = group == 0 ? kLeftFront : kRightFront;
+      const size_t back = group == 0 ? kLeftBack : kRightBack;
+      const bool has_legacy_streams =
+          !timestamps_[front].empty() && !timestamps_[back].empty();
+      if (!has_legacy_streams && !dual_fisheye_timestamps[group].empty()) {
+        dual_fisheye_groups_[group] = true;
+        stream_paths_[front] = dual_fisheye_stream_paths_[group];
+        stream_paths_[back] = dual_fisheye_stream_paths_[group];
+        timestamps_[front] = dual_fisheye_timestamps[group];
+        timestamps_[back] = dual_fisheye_timestamps[group];
+      }
+    }
     T_imu_front_[0] = buildFrontExtrinsic(static_transforms, "left");
     T_imu_front_[1] = buildFrontExtrinsic(static_transforms, "right");
 
     nlohmann::json manifest;
-    manifest["format"] = "basalt_alignment_gui_cache_v2";
+    manifest["format"] = "basalt_alignment_gui_cache_v3";
     manifest["source"] = source_.string();
     manifest["source_size"] = fs::file_size(source_);
     manifest["source_mtime"] = fileTime(source_);
     manifest["timestamps"] = timestamps_;
+    manifest["dual_fisheye_groups"] = dual_fisheye_groups_;
     manifest["T_imu_front"] = {{"left", se3Json(T_imu_front_[0])},
                                {"right", se3Json(T_imu_front_[1])}};
     std::ofstream manifest_stream(dir_ / "manifest.json");
@@ -509,6 +628,8 @@ class PlaybackCache {
   fs::path dir_;
   bool owns_dir_ = false;
   std::array<fs::path, kNumCameras> stream_paths_;
+  std::array<fs::path, 2> dual_fisheye_stream_paths_;
+  std::array<bool, 2> dual_fisheye_groups_{};
   std::array<std::vector<int64_t>, kNumCameras> timestamps_;
   std::array<Sophus::SE3d, 2> T_imu_front_;
 };
@@ -568,6 +689,37 @@ std::vector<MapPoint> loadPly(const fs::path& path) {
   return points;
 }
 
+Sophus::SE3d parsePoseMatrix(const nlohmann::json& value,
+                             const std::string& name) {
+  if (!value.is_array() || value.size() != 4)
+    throw std::runtime_error("invalid pose matrix " + name);
+  Eigen::Matrix4d matrix;
+  for (size_t row = 0; row < 4; ++row) {
+    if (!value[row].is_array() || value[row].size() != 4)
+      throw std::runtime_error("invalid pose matrix " + name);
+    for (size_t col = 0; col < 4; ++col)
+      matrix(row, col) = value[row][col].get<double>();
+  }
+  if (!matrix.allFinite())
+    throw std::runtime_error("non-finite pose matrix " + name);
+  return Sophus::SE3d(matrix);
+}
+
+std::array<Eigen::Vector2d, 4> parsePixelCorners(const nlohmann::json& value,
+                                                 const std::string& name) {
+  if (!value.is_array() || value.size() != 4)
+    throw std::runtime_error("invalid pixel corners " + name);
+  std::array<Eigen::Vector2d, 4> result;
+  for (size_t i = 0; i < 4; ++i) {
+    if (!value[i].is_array() || value[i].size() != 2)
+      throw std::runtime_error("invalid pixel corners " + name);
+    result[i] = {value[i][0].get<double>(), value[i][1].get<double>()};
+    if (!result[i].allFinite())
+      throw std::runtime_error("non-finite pixel corners " + name);
+  }
+  return result;
+}
+
 AlignmentData loadAlignment(const fs::path& directory) {
   AlignmentData data;
   data.left_trajectory = basalt::loadTumTrajectory(
@@ -580,10 +732,123 @@ AlignmentData loadAlignment(const fs::path& directory) {
     throw std::runtime_error("unable to open alignment.json");
   }
   data.report = nlohmann::json::parse(report_stream);
-  if (data.report.value("format", "") != "basalt_map_alignment_v1") {
+  if (data.report.contains("sync")) {
+    const auto& sync = data.report.at("sync");
+    data.report_sync = basalt::parseTimeSyncModel(
+        sync, sync.value("enabled", false));
+  }
+  const std::string format = data.report.value("format", "");
+  if (format != "basalt_map_alignment_v1" &&
+      format != "basalt_map_alignment_v2") {
     throw std::runtime_error("unsupported alignment.json format");
   }
+  if (format == "basalt_map_alignment_v2") {
+    const auto& cameras = data.report.at("cameras");
+    const auto parse_resolutions = [&](const nlohmann::json& values,
+                                       bool left) {
+      if (!values.is_array() || values.size() != 2)
+        throw std::runtime_error(
+            "alignment report must contain two "
+            "camera resolutions per side");
+      for (size_t cam = 0; cam < 2; ++cam) {
+        const Eigen::Vector2i resolution(values[cam][0].get<int>(),
+                                         values[cam][1].get<int>());
+        if (resolution.minCoeff() <= 0)
+          throw std::runtime_error("invalid mapper camera resolution");
+        const size_t display = left ? (cam == 0 ? kLeftBack : kLeftFront)
+                                    : (cam == 0 ? kRightBack : kRightFront);
+        data.mapper_resolutions[display] = resolution;
+      }
+    };
+    parse_resolutions(cameras.at("left_resolution_px"), true);
+    parse_resolutions(cameras.at("right_resolution_px"), false);
+    for (const auto& value :
+         data.report.value("apriltags", nlohmann::json::array())) {
+      GuiApriltag tag;
+      tag.id = value.at("id").get<int>();
+      tag.size_m = value.at("size_m").get<double>();
+      tag.T_left_tag =
+          parsePoseMatrix(value.at("T_world_left_tag"), "left tag");
+      tag.T_left_aligned_right_tag = parsePoseMatrix(
+          value.at("T_world_left_aligned_right_tag"), "right tag");
+      tag.corner_rmse_m = value.at("corner_rmse_m").get<double>();
+      if (tag.id < 0 || !(tag.size_m > 0) || !std::isfinite(tag.corner_rmse_m))
+        throw std::runtime_error("invalid AprilTag report entry");
+      data.apriltags.push_back(std::move(tag));
+    }
+    for (const auto& value :
+         data.report.value("apriltag_observations", nlohmann::json::array())) {
+      GuiApriltagObservation observation;
+      const std::string side = value.at("side").get<std::string>();
+      if (side != "left" && side != "right")
+        throw std::runtime_error("invalid AprilTag observation side");
+      observation.left = side == "left";
+      observation.tag_id = value.at("tag_id").get<int>();
+      observation.t_ns = value.at("t_ns").get<int64_t>();
+      observation.cam_id = value.at("cam_id").get<size_t>();
+      observation.detected =
+          parsePixelCorners(value.at("detected_px"), "detected");
+      observation.projected =
+          parsePixelCorners(value.at("projected_px"), "projected");
+      observation.valid = value.at("valid").get<std::array<bool, 4>>();
+      observation.rmse_px = value.at("rmse_px").get<double>();
+      if (observation.tag_id < 0 || observation.cam_id >= 2 ||
+          !std::isfinite(observation.rmse_px))
+        throw std::runtime_error("invalid AprilTag observation");
+      data.apriltag_observations.push_back(std::move(observation));
+    }
+  }
   return data;
+}
+
+basalt::TimeSyncModel selectTimeSyncModel(const Options& options,
+                                          AlignmentData& alignment) {
+  if (options.sync_json_path.empty()) return alignment.report_sync;
+
+  const basalt::TimeSyncModel explicit_sync =
+      basalt::loadTimeSyncModel(options.sync_json_path);
+  if (alignment.report_sync.enabled &&
+      !basalt::equivalentTimeSyncModels(explicit_sync,
+                                        alignment.report_sync)) {
+    throw std::runtime_error(
+        "explicit sync model differs from alignment.json: explicit=" +
+        basalt::timeSyncModelDescription(explicit_sync) + ", alignment=" +
+        basalt::timeSyncModelDescription(alignment.report_sync) +
+        "; regenerate the alignment with the same sync JSON");
+  }
+
+  // A legacy alignment without sync stores the right trajectory in the raw
+  // target clock. Map it once in memory when an explicit model is supplied.
+  if (!alignment.report_sync.enabled) {
+    int64_t previous = std::numeric_limits<int64_t>::min();
+    for (auto& pose : alignment.right_trajectory) {
+      pose.t_ns = basalt::mapTargetToReference(pose.t_ns, explicit_sync);
+      if (pose.t_ns <= previous) {
+        throw std::runtime_error(
+            "sync model produces non-increasing right trajectory timestamps");
+      }
+      previous = pose.t_ns;
+    }
+  }
+  return explicit_sync;
+}
+
+std::array<std::vector<int64_t>, kNumCameras> referenceTimestamps(
+    const std::array<std::vector<int64_t>, kNumCameras>& raw_timestamps,
+    const basalt::TimeSyncModel& sync) {
+  auto result = raw_timestamps;
+  for (size_t camera : {kRightFront, kRightBack}) {
+    int64_t previous = std::numeric_limits<int64_t>::min();
+    for (int64_t& timestamp : result[camera]) {
+      timestamp = basalt::mapTargetToReference(timestamp, sync);
+      if (timestamp <= previous) {
+        throw std::runtime_error(
+            "sync model produces non-increasing right camera timestamps");
+      }
+      previous = timestamp;
+    }
+  }
+  return result;
 }
 
 size_t nearestTimestamp(const std::vector<int64_t>& timestamps, int64_t t_ns) {
@@ -631,7 +896,8 @@ size_t historyEnd(const basalt::PoseTrajectory& trajectory, int64_t t_ns) {
 
 class StreamDecoder {
  public:
-  explicit StreamDecoder(fs::path path) : path_(std::move(path)) {}
+  StreamDecoder(fs::path path, int crop_half)
+      : path_(std::move(path)), crop_half_(crop_half) {}
 
   cv::Mat decode(size_t target_index, double scale,
                  const std::function<bool()>& cancelled) {
@@ -648,11 +914,22 @@ class StreamDecoder {
       }
       ++next_index_;
     }
+    cv::Mat source = frame;
+    if (crop_half_ >= 0) {
+      if (frame.cols % 2 != 0 || frame.cols != 2 * frame.rows) {
+        throw std::runtime_error(
+            "dual-fisheye frame must contain two horizontal square images, got " +
+            std::to_string(frame.cols) + "x" + std::to_string(frame.rows));
+      }
+      const int lens_width = frame.cols / 2;
+      source = frame(cv::Rect(crop_half_ * lens_width, 0, lens_width,
+                              frame.rows));
+    }
     cv::Mat resized;
     if (std::abs(scale - 1.0) > 1e-12) {
-      cv::resize(frame, resized, cv::Size(), scale, scale, cv::INTER_AREA);
+      cv::resize(source, resized, cv::Size(), scale, scale, cv::INTER_AREA);
     } else {
-      resized = frame;
+      resized = source;
     }
     cv::Mat rgb;
     if (resized.channels() == 3) {
@@ -680,6 +957,7 @@ class StreamDecoder {
   }
 
   fs::path path_;
+  int crop_half_ = -1;
   cv::VideoCapture capture_;
   size_t next_index_ = 0;
 };
@@ -689,20 +967,176 @@ struct FrameSet {
   size_t right_index = 0;
   int64_t left_t_ns = 0;
   int64_t right_t_ns = 0;
+  int64_t right_reference_t_ns = 0;
   std::array<cv::Mat, kNumCameras> images;
+  std::array<cv::Mat, kNumCameras> apriltag_images;
 };
+
+struct ApriltagFrame {
+  int64_t t_ns = 0;
+  std::vector<GuiApriltagObservation> observations;
+};
+
+size_t displayCameraForObservation(bool left, size_t mapper_cam_id);
+
+std::array<std::vector<ApriltagFrame>, kNumCameras> buildApriltagFrames(
+    const std::vector<GuiApriltagObservation>& observations) {
+  std::array<std::map<int64_t, ApriltagFrame>, kNumCameras> grouped;
+  for (const auto& observation : observations) {
+    const size_t camera =
+        displayCameraForObservation(observation.left, observation.cam_id);
+    ApriltagFrame& frame = grouped[camera][observation.t_ns];
+    frame.t_ns = observation.t_ns;
+    frame.observations.push_back(observation);
+  }
+
+  std::array<std::vector<ApriltagFrame>, kNumCameras> result;
+  for (size_t camera = 0; camera < kNumCameras; ++camera) {
+    result[camera].reserve(grouped[camera].size());
+    for (auto& entry : grouped[camera]) {
+      result[camera].push_back(std::move(entry.second));
+    }
+  }
+  return result;
+}
+
+const ApriltagFrame* latestApriltagFrame(
+    const std::vector<ApriltagFrame>& frames, int64_t t_ns) {
+  const auto upper =
+      std::upper_bound(frames.begin(), frames.end(), t_ns,
+                       [](int64_t timestamp, const ApriltagFrame& frame) {
+                         return timestamp < frame.t_ns;
+                       });
+  return upper == frames.begin() ? nullptr : &*std::prev(upper);
+}
+
+cv::Mat cropApriltagFrame(const cv::Mat& image,
+                          const ApriltagFrame& apriltag_frame,
+                          const Eigen::Vector2i& source_resolution) {
+  if (image.empty() || source_resolution.minCoeff() <= 0) return {};
+  const Eigen::Vector2d scale(double(image.cols) / source_resolution.x(),
+                              double(image.rows) / source_resolution.y());
+  Eigen::Vector2d minimum =
+      Eigen::Vector2d::Constant(std::numeric_limits<double>::infinity());
+  Eigen::Vector2d maximum =
+      Eigen::Vector2d::Constant(-std::numeric_limits<double>::infinity());
+  for (const auto& observation : apriltag_frame.observations) {
+    for (size_t corner = 0; corner < 4; ++corner) {
+      const Eigen::Vector2d detected =
+          observation.detected[corner].cwiseProduct(scale);
+      minimum = minimum.cwiseMin(detected);
+      maximum = maximum.cwiseMax(detected);
+      if (observation.valid[corner]) {
+        const Eigen::Vector2d projected =
+            observation.projected[corner].cwiseProduct(scale);
+        minimum = minimum.cwiseMin(projected);
+        maximum = maximum.cwiseMax(projected);
+      }
+    }
+  }
+  if (!minimum.allFinite() || !maximum.allFinite()) return {};
+
+  constexpr double kPaddingRatio = 0.15;
+  const Eigen::Vector2d padding =
+      (maximum - minimum).cwiseMax(Eigen::Vector2d::Ones()) * kPaddingRatio;
+  minimum -= padding;
+  maximum += padding;
+  const int x0 =
+      std::clamp(static_cast<int>(std::floor(minimum.x())), 0, image.cols - 1);
+  const int y0 =
+      std::clamp(static_cast<int>(std::floor(minimum.y())), 0, image.rows - 1);
+  const int x1 =
+      std::clamp(static_cast<int>(std::ceil(maximum.x())), x0 + 1, image.cols);
+  const int y1 =
+      std::clamp(static_cast<int>(std::ceil(maximum.y())), y0 + 1, image.rows);
+
+  constexpr int kOutputWidth = 320;
+  constexpr int kOutputHeight = 240;
+  const cv::Mat cropped = image(cv::Rect(x0, y0, x1 - x0, y1 - y0));
+  const double output_scale = std::min(double(kOutputWidth) / cropped.cols,
+                                       double(kOutputHeight) / cropped.rows);
+  const int resized_width =
+      std::max(1, static_cast<int>(std::lround(cropped.cols * output_scale)));
+  const int resized_height =
+      std::max(1, static_cast<int>(std::lround(cropped.rows * output_scale)));
+  const int offset_x = (kOutputWidth - resized_width) / 2;
+  const int offset_y = (kOutputHeight - resized_height) / 2;
+  cv::Mat output(kOutputHeight, kOutputWidth, CV_8UC3,
+                 cv::Scalar(128, 128, 128));
+  cv::resize(
+      cropped,
+      output(cv::Rect(offset_x, offset_y, resized_width, resized_height)),
+      cv::Size(resized_width, resized_height), 0.0, 0.0,
+      output_scale > 1.0 ? cv::INTER_LINEAR : cv::INTER_AREA);
+  const auto point = [&](const Eigen::Vector2d& pixel) {
+    const Eigen::Vector2d cropped_pixel =
+        pixel.cwiseProduct(scale) - Eigen::Vector2d(x0, y0);
+    return cv::Point(
+        offset_x +
+            static_cast<int>(std::lround(output_scale * cropped_pixel.x())),
+        offset_y +
+            static_cast<int>(std::lround(output_scale * cropped_pixel.y())));
+  };
+  double projection_error_sum_px = 0.0;
+  size_t projection_error_count = 0;
+  for (const auto& observation : apriltag_frame.observations) {
+    for (size_t corner = 0; corner < 4; ++corner) {
+      cv::circle(output, point(observation.detected[corner]), 3,
+                 cv::Scalar(40, 255, 40), cv::FILLED, cv::LINE_AA);
+      if (observation.valid[corner]) {
+        cv::circle(output, point(observation.projected[corner]), 3,
+                   cv::Scalar(255, 160, 30), cv::FILLED, cv::LINE_AA);
+        projection_error_sum_px +=
+            (observation.detected[corner] - observation.projected[corner])
+                .norm();
+        ++projection_error_count;
+      }
+    }
+  }
+  std::ostringstream error_label;
+  if (projection_error_count > 0) {
+    error_label << "avg proj error: " << std::fixed << std::setprecision(2)
+                << projection_error_sum_px / projection_error_count << " px";
+  } else {
+    error_label << "avg proj error: N/A";
+  }
+  cv::putText(output, error_label.str(), cv::Point(5, 20),
+              cv::FONT_HERSHEY_SIMPLEX, 0.55, cv::Scalar(0, 0, 0), 3,
+              cv::LINE_AA);
+  cv::putText(output, error_label.str(), cv::Point(5, 20),
+              cv::FONT_HERSHEY_SIMPLEX, 0.55, cv::Scalar(40, 255, 40), 1,
+              cv::LINE_AA);
+  return output;
+}
 
 class DecodeWorker {
  public:
-  DecodeWorker(const std::array<fs::path, kNumCameras>& paths,
-               const std::array<std::vector<int64_t>, kNumCameras>& timestamps,
-               std::vector<size_t> timeline, double scale, size_t cache_size)
+  DecodeWorker(
+      const std::array<fs::path, kNumCameras>& paths,
+      const std::array<std::vector<int64_t>, kNumCameras>& timestamps,
+      const std::array<std::vector<int64_t>, kNumCameras>& reference_timestamps,
+      std::vector<size_t> timeline, double scale, size_t cache_size,
+      const std::array<bool, 2>& dual_fisheye_groups,
+      const std::vector<GuiApriltagObservation>& observations = {},
+      const std::array<Eigen::Vector2i, kNumCameras>& mapper_resolutions = {})
       : timestamps_(timestamps),
+        reference_timestamps_(reference_timestamps),
         timeline_(std::move(timeline)),
         scale_(scale),
-        cache_size_(cache_size) {
+        cache_size_(cache_size),
+        apriltag_frames_(buildApriltagFrames(observations)),
+        mapper_resolutions_(mapper_resolutions) {
     for (size_t i = 0; i < kNumCameras; ++i) {
-      decoders_[i] = std::make_unique<StreamDecoder>(paths[i]);
+      const size_t group = i < 2 ? 0 : 1;
+      const bool is_back = i == kLeftBack || i == kRightBack;
+      const int crop_half =
+          dual_fisheye_groups[group] ? (is_back ? 0 : 1) : -1;
+      decoders_[i] =
+          std::make_unique<StreamDecoder>(paths[i], crop_half);
+      if (!apriltag_frames_[i].empty()) {
+        apriltag_decoders_[i] =
+            std::make_unique<StreamDecoder>(paths[i], crop_half);
+      }
     }
     thread_ = std::thread(&DecodeWorker::run, this);
   }
@@ -773,8 +1207,11 @@ class DecodeWorker {
         const size_t left_index = timeline_[request];
         frames->left_t_ns = timestamps_[kLeftFront][left_index];
         frames->right_index =
-            nearestTimestamp(timestamps_[kRightFront], frames->left_t_ns);
+            nearestTimestamp(reference_timestamps_[kRightFront],
+                             frames->left_t_ns);
         frames->right_t_ns = timestamps_[kRightFront][frames->right_index];
+        frames->right_reference_t_ns =
+            reference_timestamps_[kRightFront][frames->right_index];
         const std::array<size_t, kNumCameras> indices = {
             left_index, left_index, frames->right_index, frames->right_index};
         for (size_t i = 0; i < kNumCameras; ++i) {
@@ -783,6 +1220,27 @@ class DecodeWorker {
           if (frames->images[i].empty()) break;
         }
         if (cancelled() || frames->images.back().empty()) continue;
+
+        for (size_t i = 0; i < kNumCameras; ++i) {
+          const bool left = i == kLeftFront || i == kLeftBack;
+          const int64_t current_t_ns =
+              left ? frames->left_t_ns : frames->right_t_ns;
+          const ApriltagFrame* apriltag_frame =
+              latestApriltagFrame(apriltag_frames_[i], current_t_ns);
+          if (!apriltag_frame) continue;
+          if (last_apriltag_t_ns_[i] != apriltag_frame->t_ns) {
+            const size_t image_index =
+                nearestTimestamp(timestamps_[i], apriltag_frame->t_ns);
+            cv::Mat detection_image =
+                apriltag_decoders_[i]->decode(image_index, scale_, cancelled);
+            if (detection_image.empty()) break;
+            last_apriltag_images_[i] = cropApriltagFrame(
+                detection_image, *apriltag_frame, mapper_resolutions_[i]);
+            last_apriltag_t_ns_[i] = apriltag_frame->t_ns;
+          }
+          frames->apriltag_images[i] = last_apriltag_images_[i];
+        }
+        if (cancelled()) continue;
 
         std::lock_guard<std::mutex> lock(mutex_);
         cache_[request] = frames;
@@ -808,10 +1266,19 @@ class DecodeWorker {
   }
 
   const std::array<std::vector<int64_t>, kNumCameras>& timestamps_;
+  const std::array<std::vector<int64_t>, kNumCameras>&
+      reference_timestamps_;
   std::vector<size_t> timeline_;
   double scale_ = 0.25;
   size_t cache_size_ = 32;
   std::array<std::unique_ptr<StreamDecoder>, kNumCameras> decoders_;
+  std::array<std::unique_ptr<StreamDecoder>, kNumCameras> apriltag_decoders_;
+  std::array<std::vector<ApriltagFrame>, kNumCameras> apriltag_frames_;
+  std::array<Eigen::Vector2i, kNumCameras> mapper_resolutions_{};
+  std::array<int64_t, kNumCameras> last_apriltag_t_ns_ = {
+      std::numeric_limits<int64_t>::min(), std::numeric_limits<int64_t>::min(),
+      std::numeric_limits<int64_t>::min(), std::numeric_limits<int64_t>::min()};
+  std::array<cv::Mat, kNumCameras> last_apriltag_images_;
   mutable std::mutex mutex_;
   std::condition_variable condition_;
   bool stop_ = false;
@@ -943,6 +1410,88 @@ void drawMapPoints(const std::vector<MapPoint>& points, float point_size) {
   glEnd();
 }
 
+void drawApriltagSquare(const Sophus::SE3d& pose, double size,
+                        const std::array<uint8_t, 3>& color, float line_width) {
+  const std::array<Eigen::Vector3d, 4> corners = {
+      Eigen::Vector3d(0, 0, 0), Eigen::Vector3d(size, 0, 0),
+      Eigen::Vector3d(size, size, 0), Eigen::Vector3d(0, size, 0)};
+  glColor3ub(color[0], color[1], color[2]);
+  glLineWidth(line_width);
+  glBegin(GL_LINE_LOOP);
+  for (const auto& corner : corners) {
+    const Eigen::Vector3d p = pose * corner;
+    glVertex3d(p.x(), p.y(), p.z());
+  }
+  glEnd();
+  pangolin::glDrawAxis(pose.matrix(), std::max(0.05, size * 0.5));
+}
+
+void drawApriltags(const std::vector<GuiApriltag>& tags, float line_width) {
+  for (const auto& tag : tags) {
+    drawApriltagSquare(tag.T_left_tag, tag.size_m, {40, 220, 80}, line_width);
+    drawApriltagSquare(tag.T_left_aligned_right_tag, tag.size_m, {255, 160, 30},
+                       line_width);
+    glColor3ub(tag.corner_rmse_m < 0.03 ? 40 : 255,
+               tag.corner_rmse_m < 0.03 ? 220 : 60, 40);
+    glBegin(GL_LINES);
+    for (const auto& corner : std::array<Eigen::Vector3d, 4>{
+             Eigen::Vector3d(0, 0, 0), Eigen::Vector3d(tag.size_m, 0, 0),
+             Eigen::Vector3d(tag.size_m, tag.size_m, 0),
+             Eigen::Vector3d(0, tag.size_m, 0)}) {
+      const Eigen::Vector3d left = tag.T_left_tag * corner;
+      const Eigen::Vector3d right = tag.T_left_aligned_right_tag * corner;
+      glVertex3dv(left.data());
+      glVertex3dv(right.data());
+    }
+    glEnd();
+  }
+}
+
+size_t displayCameraForObservation(bool left, size_t mapper_cam_id) {
+  // X3 mapper calibration order is [back, front].
+  if (left) return mapper_cam_id == 0 ? kLeftBack : kLeftFront;
+  return mapper_cam_id == 0 ? kRightBack : kRightFront;
+}
+
+cv::Mat drawApriltagOverlay(
+    const cv::Mat& image, size_t display_camera, int64_t timestamp,
+    const Eigen::Vector2d& pixel_scale, uint64_t tolerance_ns,
+    const std::vector<GuiApriltagObservation>& observations) {
+  cv::Mat output = image.clone();
+  for (const auto& observation : observations) {
+    if (displayCameraForObservation(observation.left, observation.cam_id) !=
+            display_camera ||
+        timestampDistance(timestamp, observation.t_ns) > tolerance_ns)
+      continue;
+    const auto point = [&pixel_scale](const Eigen::Vector2d& p) {
+      return cv::Point(static_cast<int>(std::lround(pixel_scale.x() * p.x())),
+                       static_cast<int>(std::lround(pixel_scale.y() * p.y())));
+    };
+    for (size_t corner = 0; corner < 4; ++corner) {
+      const size_t next = (corner + 1) % 4;
+      cv::line(output, point(observation.detected[corner]),
+               point(observation.detected[next]), cv::Scalar(40, 255, 40), 2,
+               cv::LINE_AA);
+      if (observation.valid[corner] && observation.valid[next])
+        cv::line(output, point(observation.projected[corner]),
+                 point(observation.projected[next]), cv::Scalar(255, 160, 30),
+                 2, cv::LINE_AA);
+      if (observation.valid[corner])
+        cv::line(output, point(observation.detected[corner]),
+                 point(observation.projected[corner]), cv::Scalar(255, 255, 40),
+                 1, cv::LINE_AA);
+    }
+    std::ostringstream label;
+    label << "tag " << observation.tag_id << " " << std::fixed
+          << std::setprecision(1) << observation.rmse_px << " px";
+    cv::putText(output, label.str(),
+                point(observation.detected[0]) + cv::Point(4, -6),
+                cv::FONT_HERSHEY_SIMPLEX, 0.45, cv::Scalar(255, 255, 40), 1,
+                cv::LINE_AA);
+  }
+  return output;
+}
+
 void setImage(const std::shared_ptr<pangolin::ImageView>& view,
               const cv::Mat& rgb) {
   if (!view || rgb.empty()) return;
@@ -968,51 +1517,61 @@ void logFrontExtrinsic(const std::string& sensor_group,
             << " " << q.w() << std::endl;
 }
 
-std::vector<size_t> buildTimeline(const AlignmentData& alignment,
-                                  const PlaybackCache& cache) {
-  const auto& timestamps = cache.timestamps();
+std::vector<size_t> buildTimeline(
+    const AlignmentData& alignment,
+    const std::array<std::vector<int64_t>, kNumCameras>&
+        reference_timestamps) {
   const int64_t begin = std::max({alignment.left_trajectory.front().t_ns,
                                   alignment.right_trajectory.front().t_ns,
-                                  timestamps[kLeftFront].front(),
-                                  timestamps[kRightFront].front()});
-  const int64_t end =
-      std::min({alignment.left_trajectory.back().t_ns,
-                alignment.right_trajectory.back().t_ns,
-                timestamps[kLeftFront].back(), timestamps[kRightFront].back()});
+                                  reference_timestamps[kLeftFront].front(),
+                                  reference_timestamps[kRightFront].front()});
+  const int64_t end = std::min({alignment.left_trajectory.back().t_ns,
+                                alignment.right_trajectory.back().t_ns,
+                                reference_timestamps[kLeftFront].back(),
+                                reference_timestamps[kRightFront].back()});
   if (begin > end) throw std::runtime_error("inputs have no common time range");
-  const auto first = std::lower_bound(timestamps[kLeftFront].begin(),
-                                      timestamps[kLeftFront].end(), begin);
-  const auto last = std::upper_bound(timestamps[kLeftFront].begin(),
-                                     timestamps[kLeftFront].end(), end);
+  const auto first = std::lower_bound(reference_timestamps[kLeftFront].begin(),
+                                      reference_timestamps[kLeftFront].end(),
+                                      begin);
+  const auto last = std::upper_bound(reference_timestamps[kLeftFront].begin(),
+                                     reference_timestamps[kLeftFront].end(),
+                                     end);
   std::vector<size_t> timeline;
   timeline.reserve(static_cast<size_t>(last - first));
   for (auto it = first; it != last; ++it) {
-    timeline.push_back(
-        static_cast<size_t>(it - timestamps[kLeftFront].begin()));
+    timeline.push_back(static_cast<size_t>(
+        it - reference_timestamps[kLeftFront].begin()));
   }
   if (timeline.empty())
     throw std::runtime_error("common time range has no images");
   return timeline;
 }
 
-void validateDecode(const PlaybackCache& cache,
-                    const std::vector<size_t>& timeline, double scale,
-                    size_t cache_size) {
+void validateDecode(
+    const PlaybackCache& cache,
+    const std::array<std::vector<int64_t>, kNumCameras>& reference_timestamps,
+    const std::vector<size_t>& timeline, double scale, size_t cache_size,
+    double max_sync_delta_ms) {
   for (size_t i = 0; i < kNumCameras; ++i) {
     std::cout << kTopics[i] << ": " << cache.timestamps()[i].size() << " frames"
               << std::endl;
   }
 
-  DecodeWorker worker(cache.streamPaths(), cache.timestamps(), timeline, scale,
-                      cache_size);
+  DecodeWorker worker(cache.streamPaths(), cache.timestamps(),
+                      reference_timestamps, timeline, scale, cache_size,
+                      cache.dualFisheyeGroups());
   const size_t frames_to_validate = std::min<size_t>(60, timeline.size());
   std::array<cv::Mat, kNumCameras> first_images;
   std::array<bool, kNumCameras> image_changed{};
+  uint64_t max_delta_ns = 0;
   for (size_t frame_index = 0; frame_index < frames_to_validate;
        ++frame_index) {
     worker.request(frame_index);
-    const auto deadline =
-        std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    // Opening and seeking four H264 streams is substantially slower than
+    // sequential decoding, especially with a cold filesystem cache.
+    const auto deadline = std::chrono::steady_clock::now() +
+                          (frame_index == 0 ? std::chrono::seconds(60)
+                                            : std::chrono::seconds(10));
     std::shared_ptr<const FrameSet> frames;
     while (std::chrono::steady_clock::now() < deadline) {
       frames = worker.latest();
@@ -1028,6 +1587,10 @@ void validateDecode(const PlaybackCache& cache,
       throw std::runtime_error("timed out validating playback frame " +
                                std::to_string(frame_index));
     }
+    max_delta_ns =
+        std::max(max_delta_ns,
+                 timestampDistance(frames->left_t_ns,
+                                   frames->right_reference_t_ns));
     for (size_t camera = 0; camera < kNumCameras; ++camera) {
       if (frame_index == 0) {
         first_images[camera] = frames->images[camera].clone();
@@ -1044,19 +1607,32 @@ void validateDecode(const PlaybackCache& cache,
                                kTopics[camera]);
     }
   }
+  const double max_delta_ms = double(max_delta_ns) * 1e-6;
+  if (max_delta_ms > max_sync_delta_ms) {
+    throw std::runtime_error(
+        "validated frame synchronization delta exceeds threshold: " +
+        std::to_string(max_delta_ms) + " ms");
+  }
   const auto frames = worker.latest();
   std::cout << "Validated " << frames_to_validate
             << " synchronized frame sets at " << frames->images[0].cols << "x"
-            << frames->images[0].rows << std::endl;
+            << frames->images[0].rows << ", max delta " << std::fixed
+            << std::setprecision(3) << max_delta_ms << " ms" << std::endl;
 }
 
-int runGui(const Options& options, const AlignmentData& alignment,
-           PlaybackCache& cache, const std::vector<size_t>& timeline) {
+int runGui(
+    const Options& options, const AlignmentData& alignment,
+    PlaybackCache& cache,
+    const std::array<std::vector<int64_t>, kNumCameras>& reference_timestamps,
+    const std::vector<size_t>& timeline) {
   const auto& timestamps = cache.timestamps();
   const Sophus::SE3d& left_T_imu_front = cache.leftTImuFront();
   const Sophus::SE3d& right_T_imu_front = cache.rightTImuFront();
-  DecodeWorker worker(cache.streamPaths(), timestamps, timeline,
-                      options.image_scale, options.frame_cache_size);
+  DecodeWorker worker(cache.streamPaths(), timestamps, reference_timestamps,
+                      timeline, options.image_scale, options.frame_cache_size,
+                      cache.dualFisheyeGroups(),
+                      alignment.apriltag_observations,
+                      alignment.mapper_resolutions);
   worker.request(0);
 
   pangolin::CreateWindowAndBind("Basalt Map Alignment", 1920, 1080);
@@ -1075,6 +1651,8 @@ int runGui(const Options& options, const AlignmentData& alignment,
   pangolin::Var<bool> show_left("ui.show_left", true, true);
   pangolin::Var<bool> show_right("ui.show_right", true, true);
   pangolin::Var<bool> show_hands("ui.show_hands", true, true);
+  pangolin::Var<bool> show_apriltags("ui.show_apriltags", true, true);
+  pangolin::Var<bool> show_tag_overlay("ui.show_tag_overlay", true, true);
   pangolin::Var<bool> follow_left("ui.follow_left", false, true);
   pangolin::Var<bool> show_origin("ui.show_origin", true, true);
   pangolin::Var<int> history_frames(
@@ -1087,6 +1665,19 @@ int runGui(const Options& options, const AlignmentData& alignment,
   pangolin::Var<std::string> timestamp_text("ui.timestamp", "loading");
   pangolin::Var<std::string> sync_text("ui.right_delta", "loading");
   pangolin::Var<std::string> status_text("ui.status", "loading");
+  const auto& tag_quality = alignment.report.at("quality").value(
+      "apriltag_reprojection", nlohmann::json::object());
+  const auto combined_tag_quality =
+      tag_quality.value("combined", nlohmann::json::object());
+  std::ostringstream tag_summary;
+  tag_summary << alignment.apriltags.size() << " tags";
+  if (combined_tag_quality.value("available", false)) {
+    tag_summary << " RMSE " << std::fixed << std::setprecision(2)
+                << combined_tag_quality.value("rmse_px", 0.0) << " px P95 "
+                << combined_tag_quality.value("p95_px", 0.0);
+  }
+  pangolin::Var<std::string> tag_quality_text("ui.tag_quality",
+                                              tag_summary.str());
 
   using Button = pangolin::Var<std::function<void(void)>>;
   Button previous("ui.previous", [&]() {
@@ -1105,11 +1696,23 @@ int runGui(const Options& options, const AlignmentData& alignment,
       pangolin::CreateDisplay()
           .SetBounds(0.0, 1.0, pangolin::Attach::Pix(kUiWidth), 0.62)
           .SetHandler(new pangolin::Handler3D(camera));
-  pangolin::View& image_grid = pangolin::CreateDisplay()
-                                   .SetBounds(0.0, 1.0, 0.62, 1.0)
-                                   .SetLayout(pangolin::LayoutEqual);
+  const bool show_apriltag_grid = !alignment.apriltag_observations.empty();
+  pangolin::View& image_grid =
+      pangolin::CreateDisplay()
+          .SetBounds(show_apriltag_grid ? 0.5 : 0.0, 1.0, 0.62, 1.0)
+          .SetLayout(pangolin::LayoutEqual);
+  pangolin::View* apriltag_grid = nullptr;
+  if (show_apriltag_grid) {
+    apriltag_grid = &pangolin::CreateDisplay()
+                         .SetBounds(0.0, 0.5, 0.62, 1.0)
+                         .SetLayout(pangolin::LayoutEqual);
+  }
 
   std::array<std::shared_ptr<pangolin::ImageView>, kNumCameras> image_views;
+  std::array<std::shared_ptr<pangolin::ImageView>, kNumCameras>
+      apriltag_image_views;
+  const cv::Mat gray_apriltag_image(240, 320, CV_8UC3,
+                                    cv::Scalar(128, 128, 128));
   for (size_t slot = 0; slot < kNumCameras; ++slot) {
     const size_t camera_index = kDisplayOrder[slot];
     image_views[camera_index] = std::make_shared<pangolin::ImageView>();
@@ -1121,6 +1724,12 @@ int runGui(const Options& options, const AlignmentData& alignment,
               .Text("%s", kLabels[camera_index].c_str())
               .Draw(12, 24);
         };
+    if (apriltag_grid) {
+      apriltag_image_views[camera_index] =
+          std::make_shared<pangolin::ImageView>();
+      apriltag_grid->AddDisplay(*apriltag_image_views[camera_index]);
+      setImage(apriltag_image_views[camera_index], gray_apriltag_image);
+    }
   }
 
   size_t requested_index = std::numeric_limits<size_t>::max();
@@ -1145,11 +1754,31 @@ int runGui(const Options& options, const AlignmentData& alignment,
         frames->timeline_index != committed_index) {
       committed_index = frames->timeline_index;
       for (size_t i = 0; i < kNumCameras; ++i) {
-        setImage(image_views[i], frames->images[i]);
+        const bool left = i == kLeftFront || i == kLeftBack;
+        const int64_t timestamp = left ? frames->left_t_ns : frames->right_t_ns;
+        if (show_tag_overlay && !alignment.apriltag_observations.empty()) {
+          const cv::Mat overlay = drawApriltagOverlay(
+              frames->images[i], i, timestamp,
+              Eigen::Vector2d(double(frames->images[i].cols) /
+                                  alignment.mapper_resolutions[i].x(),
+                              double(frames->images[i].rows) /
+                                  alignment.mapper_resolutions[i].y()),
+              static_cast<uint64_t>(options.max_sync_delta_ms * 1e6),
+              alignment.apriltag_observations);
+          setImage(image_views[i], overlay);
+        } else {
+          setImage(image_views[i], frames->images[i]);
+        }
+        if (apriltag_image_views[i] && !frames->apriltag_images[i].empty()) {
+          setImage(apriltag_image_views[i], frames->apriltag_images[i]);
+        } else if (apriltag_image_views[i]) {
+          setImage(apriltag_image_views[i], gray_apriltag_image);
+        }
       }
       timestamp_text = secondsString(frames->left_t_ns);
       const double delta_ms =
-          double(timestampDistance(frames->left_t_ns, frames->right_t_ns)) *
+          double(timestampDistance(frames->left_t_ns,
+                                   frames->right_reference_t_ns)) *
           1e-6;
       std::ostringstream delta;
       delta << std::fixed << std::setprecision(2) << delta_ms << " ms";
@@ -1217,6 +1846,7 @@ int runGui(const Options& options, const AlignmentData& alignment,
     const Sophus::SE3d right_front_pose = right_imu_pose * right_T_imu_front;
     if (follow_left) camera.Follow(left_front_pose.matrix());
     if (show_points) drawMapPoints(alignment.map_points, float(point_size));
+    if (show_apriltags) drawApriltags(alignment.apriltags, float(line_width));
     if (show_left) {
       drawTrajectoryHistory(alignment.left_trajectory,
                             historyEnd(alignment.left_trajectory, current_t_ns),
@@ -1252,6 +1882,8 @@ int main(int argc, char** argv) {
       "Visualize aligned Basalt trajectories, map points, and four X3 cameras"};
   app.add_option("--alignment-dir", options.alignment_dir)->required();
   app.add_option("--mcap", options.mcap_path)->required();
+  app.add_option("--sync-json", options.sync_json_path,
+                 "Right/target to left/reference time synchronization JSON");
   app.add_option("--cache-dir", options.cache_dir);
   app.add_option("--image-scale", options.image_scale)
       ->check(CLI::Range(0.01, 1.0));
@@ -1268,13 +1900,21 @@ int main(int argc, char** argv) {
 
   try {
     validateHandSkeleton();
-    const AlignmentData alignment =
-        loadAlignment(fs::path(options.alignment_dir));
+    AlignmentData alignment = loadAlignment(fs::path(options.alignment_dir));
+    const basalt::TimeSyncModel sync =
+        selectTimeSyncModel(options, alignment);
+    std::cout << "Time sync source="
+              << (options.sync_json_path.empty() ? "alignment.json"
+                                                 : options.sync_json_path)
+              << ": " << basalt::timeSyncModelDescription(sync) << std::endl;
     PlaybackCache cache(options.cache_dir, fs::path(options.mcap_path));
     cache.prepare();
+    const auto reference_timestamps =
+        referenceTimestamps(cache.timestamps(), sync);
     logFrontExtrinsic("left", cache.leftTImuFront());
     logFrontExtrinsic("right", cache.rightTImuFront());
-    const std::vector<size_t> timeline = buildTimeline(alignment, cache);
+    const std::vector<size_t> timeline =
+        buildTimeline(alignment, reference_timestamps);
 
     const auto& quality = alignment.report.at("quality");
     std::cout << "Alignment: left=" << alignment.left_trajectory.size()
@@ -1284,12 +1924,13 @@ int main(int argc, char** argv) {
               << " m, inliers=" << quality.value("inliers", size_t(0))
               << ", timeline=" << timeline.size() << " frames" << std::endl;
     if (options.validate_only) {
-      validateDecode(cache, timeline, options.image_scale,
-                     options.frame_cache_size);
+      validateDecode(cache, reference_timestamps, timeline,
+                     options.image_scale, options.frame_cache_size,
+                     options.max_sync_delta_ms);
       std::cout << "Validation succeeded" << std::endl;
       return 0;
     }
-    return runGui(options, alignment, cache, timeline);
+    return runGui(options, alignment, cache, reference_timestamps, timeline);
   } catch (const std::exception& error) {
     std::cerr << "Map alignment GUI failed: " << error.what() << std::endl;
     return 1;

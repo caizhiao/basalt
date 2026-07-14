@@ -34,7 +34,10 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 */
 #pragma once
 
+#include <array>
+#include <map>
 #include <memory>
+#include <set>
 #include <thread>
 
 #include <Eigen/Dense>
@@ -54,6 +57,27 @@ namespace basalt {
 
 template <size_t N>
 class HashBow;
+
+struct MapperApriltagObservation {
+  int64_t t_ns = 0;
+  size_t cam_id = 0;
+  int tag_id = -1;
+  std::array<Eigen::Vector2d, 4> corners_px;
+  Sophus::SE3d T_c_tag;
+  double init_reproj_rmse_px = 0.0;
+  double observed_perimeter_px = 0.0;
+
+  EIGEN_MAKE_ALIGNED_OPERATOR_NEW
+};
+
+struct MapperApriltagState {
+  Sophus::SE3d T_w_tag;
+  Sophus::SE3d backup_T_w_tag;
+  size_t observation_count = 0;
+  size_t frame_count = 0;
+
+  EIGEN_MAKE_ALIGNED_OPERATOR_NEW
+};
 
 class NfrMapper : public ScBundleAdjustmentBase<double> {
  public:
@@ -178,6 +202,10 @@ class NfrMapper : public ScBundleAdjustmentBase<double> {
 
   void detect_keypoints();
 
+  void detect_apriltags();
+
+  double computeApriltagError(size_t* used_observations = nullptr) const;
+
   // Feature matching and inlier filtering for stereo pairs with known pose
   void match_stereo();
 
@@ -199,6 +227,9 @@ class NfrMapper : public ScBundleAdjustmentBase<double> {
   Matches feature_matches;
 
   FeatureTracks feature_tracks;
+
+  Eigen::aligned_vector<MapperApriltagObservation> apriltag_observations;
+  Eigen::aligned_map<int, MapperApriltagState> apriltag_states;
 
   std::shared_ptr<HashBow<256>> hash_bow_database;
 

@@ -16,6 +16,35 @@ namespace {
 
 constexpr const char* kHeader = "# basalt_apriltag_cache_v1";
 constexpr const char* kProcessedPrefix = "# processed_t_ns=";
+constexpr const char* kMetadataPrefix = "# meta.";
+
+std::string normalizedRatio(double ratio) {
+  std::ostringstream os;
+  os << std::setprecision(12) << ratio;
+  std::string value = os.str();
+  std::replace(value.begin(), value.end(), '.', 'p');
+  std::replace(value.begin(), value.end(), '-', 'm');
+  return value;
+}
+
+fs::path resolveMcapPath(const fs::path& input) {
+  if (fs::is_regular_file(input)) return input;
+  if (!fs::is_directory(input)) return input;
+  std::vector<fs::path> matches;
+  for (const auto& entry : fs::recursive_directory_iterator(input)) {
+    if (fs::is_regular_file(entry.status()) &&
+        entry.path().extension() == ".mcap") {
+      matches.emplace_back(entry.path());
+    }
+  }
+  std::sort(matches.begin(), matches.end());
+  if (matches.size() != 1) {
+    throw std::runtime_error("Expected exactly one .mcap file under " +
+                             input.string() + ", found " +
+                             std::to_string(matches.size()));
+  }
+  return matches.front();
+}
 
 std::vector<std::string> splitCsvLine(const std::string& line) {
   std::vector<std::string> fields;
@@ -26,6 +55,45 @@ std::vector<std::string> splitCsvLine(const std::string& line) {
 }
 
 }  // namespace
+
+std::string defaultApriltagCachePath(
+    const ApriltagCacheDatasetOptions& options) {
+  const fs::path input(options.dataset_path);
+  if (options.dataset_type != "x3_mcap") {
+    return (input / "apriltag_detections.csv").string();
+  }
+  if (options.x3_mcap_camera_order.size() != 2 ||
+      options.x3_mcap_sensor_group.empty() || options.x3_downsample < 1) {
+    throw std::runtime_error(
+        "Incomplete X3 MCAP options for AprilTag cache path");
+  }
+  const fs::path mcap = resolveMcapPath(input);
+  const std::string filename =
+      mcap.stem().string() + ".apriltag_detections.x3_mcap." +
+      options.x3_mcap_sensor_group + "." +
+      options.x3_mcap_camera_order[0] + "-" +
+      options.x3_mcap_camera_order[1] + ".r" +
+      normalizedRatio(options.x3_mcap_resize_ratio) + ".d" +
+      std::to_string(options.x3_downsample) + ".csv";
+  return (mcap.parent_path() / filename).string();
+}
+
+std::map<std::string, std::string> apriltagCacheMetadata(
+    const ApriltagCacheDatasetOptions& options) {
+  std::map<std::string, std::string> result;
+  result["dataset_type"] = options.dataset_type;
+  if (options.dataset_type == "x3_mcap") {
+    result["x3_mcap_sensor_group"] = options.x3_mcap_sensor_group;
+    if (options.x3_mcap_camera_order.size() == 2) {
+      result["x3_mcap_camera_order"] = options.x3_mcap_camera_order[0] + "," +
+                                       options.x3_mcap_camera_order[1];
+    }
+    result["x3_mcap_resize_ratio"] =
+        normalizedRatio(options.x3_mcap_resize_ratio);
+    result["x3_downsample"] = std::to_string(options.x3_downsample);
+  }
+  return result;
+}
 
 size_t ApriltagCacheKeyHash::operator()(const ApriltagCacheKey& key) const {
   const size_t h0 = std::hash<int64_t>{}(key.t_ns);
@@ -38,6 +106,7 @@ void ApriltagDetectionCache::clear() {
   observation_count = 0;
   has_processed_t_ns = false;
   processed_t_ns = std::numeric_limits<int64_t>::min();
+  metadata_.clear();
 }
 
 void ApriltagDetectionCache::add(int64_t t_ns, int cam_id,
@@ -93,6 +162,14 @@ void ApriltagDetectionCache::loadCsv(const std::string& path) {
       if (line.rfind(kProcessedPrefix, 0) == 0) {
         setProcessedTimestampNs(std::stoll(line.substr(std::strlen(kProcessedPrefix))));
       }
+      if (line.rfind(kMetadataPrefix, 0) == 0) {
+        const size_t equals = line.find('=', std::strlen(kMetadataPrefix));
+        if (equals != std::string::npos) {
+          metadata_[line.substr(std::strlen(kMetadataPrefix),
+                                equals - std::strlen(kMetadataPrefix))] =
+              line.substr(equals + 1);
+        }
+      }
       continue;
     }
 
@@ -142,6 +219,9 @@ void ApriltagDetectionCache::writeCsv(const std::string& path) const {
 
   os << kHeader << '\n';
   if (has_processed_t_ns) os << kProcessedPrefix << processed_t_ns << '\n';
+  for (const auto& item : metadata_) {
+    os << kMetadataPrefix << item.first << '=' << item.second << '\n';
+  }
   os << "# t_ns,cam_id,tag_id,c0_x,c0_y,c1_x,c1_y,c2_x,c2_y,c3_x,c3_y,"
         "observed_perimeter\n";
   os << std::setprecision(17);

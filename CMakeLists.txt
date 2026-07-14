@@ -411,6 +411,7 @@ target_sources(basalt
     ${CMAKE_CURRENT_SOURCE_DIR}/include/basalt/utils/sim_utils.h
     ${CMAKE_CURRENT_SOURCE_DIR}/include/basalt/utils/system_utils.h
     ${CMAKE_CURRENT_SOURCE_DIR}/include/basalt/utils/test_utils.h
+    ${CMAKE_CURRENT_SOURCE_DIR}/include/basalt/utils/time_sync.h
     ${CMAKE_CURRENT_SOURCE_DIR}/include/basalt/utils/time_utils.hpp
     ${CMAKE_CURRENT_SOURCE_DIR}/include/basalt/utils/tracks.h
     ${CMAKE_CURRENT_SOURCE_DIR}/include/basalt/utils/union_find.h
@@ -445,6 +446,7 @@ target_sources(basalt
     ${CMAKE_CURRENT_SOURCE_DIR}/src/utils/map_alignment.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/utils/apriltag_cache.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/utils/system_utils.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/utils/time_sync.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/utils/time_utils.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/utils/vio_config.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/vi_estimator/ba_base.cpp

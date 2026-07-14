@@ -208,6 +208,16 @@ struct VioConfig {
   double mapper_lm_lambda_min;
   double mapper_lm_lambda_max;
 
+  bool mapper_apriltag_enabled;
+  std::string mapper_apriltag_family;
+  double mapper_apriltag_size_m;
+  int mapper_apriltag_detection_threads;
+  int mapper_apriltag_min_frames_per_tag;
+  double mapper_apriltag_init_max_reproj_error_px;
+  double mapper_apriltag_obs_std_dev;
+  double mapper_apriltag_huber_thresh;
+  std::vector<int> mapper_apriltag_allowed_cams;
+
   std::vector<X3VirtualDsCameraConfig> x3_remap_virtual_cameras;
   X3McapImuCam0Config x3_mcap_T_imu_cam0;
   X3McapCalibrationCropConfig x3_mcap_calib_crop;

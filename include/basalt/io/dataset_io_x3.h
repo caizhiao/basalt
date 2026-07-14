@@ -12,6 +12,7 @@ https://gitlab.com/VladyslavUsenko/basalt.git
 #include <basalt/calibration/calibration.hpp>
 #include <basalt/camera/generic_camera.hpp>
 
+#include <limits>
 #include <mutex>
 #include <unordered_map>
 #include <vector>
@@ -192,6 +193,7 @@ class X3McapVioDataset : public VioDataset {
     double calib_crop_dst_height = 0.0;
     bool has_calib_crop = false;
     size_t start_frame_index = 0;
+    int64_t start_timestamp_ns = std::numeric_limits<int64_t>::min();
     int downsample = 2;
   };
 
@@ -231,6 +233,7 @@ class X3McapVioDataset : public VioDataset {
   fs::path mcap_path;
   fs::path cache_dir;
   bool owns_cache_dir = false;
+  bool dual_fisheye_stream = false;
   std::vector<std::string> camera_topics;
   std::vector<fs::path> stream_paths;
   std::vector<std::vector<int64_t>> camera_timestamps;

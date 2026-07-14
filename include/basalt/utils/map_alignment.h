@@ -1,7 +1,9 @@
 #pragma once
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
+#include <string>
 #include <vector>
 
 #include <Eigen/Core>
@@ -24,6 +26,11 @@ struct MapAlignmentOptions {
   size_t min_reference_keyframes = 3;
   size_t min_target_keyframes = 3;
   double huber_delta_m = 0.10;
+  bool use_apriltags = true;
+  double apriltag_weight = 1.0;
+  double apriltag_huber_delta_px = 3.0;
+  double apriltag_outlier_threshold_m = 0.15;
+  size_t joint_refinement_iterations = 10;
 };
 
 struct MapAlignmentCorrespondence {
@@ -46,6 +53,50 @@ struct MapAlignmentResult {
   double rmse_m = 0;
   double sim3_scale = 1;
   double gravity_axis_angle_rad = 0;
+  std::string alignment_method = "landmarks";
+
+  struct ReprojectionSummary {
+    size_t observation_count = 0;
+    size_t valid_corner_count = 0;
+    size_t invalid_corner_count = 0;
+    double rmse_px = 0;
+    double mean_px = 0;
+    double median_px = 0;
+    double p90_px = 0;
+    double p95_px = 0;
+    double max_px = 0;
+  };
+
+  struct ApriltagObservationResult {
+    bool reference_side = true;
+    int tag_id = -1;
+    TimeCamId tcid;
+    std::array<Eigen::Vector2d, 4> detected_px;
+    std::array<Eigen::Vector2d, 4> projected_px;
+    std::array<double, 4> corner_errors_px{};
+    std::array<bool, 4> valid{};
+    double rmse_px = 0;
+  };
+
+  struct ApriltagResult {
+    int id = -1;
+    double size_m = 0;
+    Sophus::SE3d T_reference_tag;
+    Sophus::SE3d T_reference_aligned_target_tag;
+    double translation_error_m = 0;
+    double rotation_error_rad = 0;
+    double corner_rmse_m = 0;
+    bool inlier = true;
+    ReprojectionSummary reference_reprojection;
+    ReprojectionSummary target_reprojection;
+    ReprojectionSummary combined_reprojection;
+  };
+
+  std::vector<ApriltagResult> apriltags;
+  Eigen::aligned_vector<ApriltagObservationResult> apriltag_observations;
+  ReprojectionSummary reference_apriltag_reprojection;
+  ReprojectionSummary target_apriltag_reprojection;
+  ReprojectionSummary combined_apriltag_reprojection;
 };
 
 MapAlignmentResult alignMapperMaps(const MapperMap& reference,

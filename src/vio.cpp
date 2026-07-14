@@ -247,6 +247,7 @@ void prepareApriltagCacheForVio(
   input_cache.loadCsv(config.vio_init_apriltag_cache_path);
 
   basalt::ApriltagDetectionCache output_cache;
+  output_cache.setMetadata(input_cache.metadata());
   if (input_cache.hasProcessedTimestampNs()) {
     output_cache.setProcessedTimestampNs(input_cache.processedTimestampNs());
   }
@@ -608,6 +609,7 @@ int main(int argc, char** argv) {
   std::string dataset_path;
   std::string dataset_type;
   std::string config_path;
+  std::string apriltag_cache_path;
   std::string output_path = ".";
   std::string result_path;
   std::string trajectory_fmt;
@@ -659,6 +661,9 @@ int main(int argc, char** argv) {
 
   app.add_option("--print-queue", print_queue, "Print queue.");
   app.add_option("--config-path", config_path, "Path to config file.");
+  app.add_option("--apriltag-cache-path", apriltag_cache_path,
+                 "Optional AprilTag detection CSV override; by default it is "
+                 "derived from the dataset path and image layout.");
   app.add_option("--output-path", output_path,
                  "Base output directory for this run. A timestamped basalt_vio-* directory will be created inside it.");
   app.add_option("--result-path", result_path,
@@ -804,14 +809,25 @@ int main(int argc, char** argv) {
     }
   }
 
-  if (vio_config.vio_init_apriltag_enabled &&
-      vio_config.vio_init_apriltag_cache_path.empty()) {
-    const basalt::fs::path apriltag_cache_path =
-        basalt::fs::path(dataset_path) / "apriltag_detections.csv";
-    if (basalt::fs::exists(apriltag_cache_path)) {
-      vio_config.vio_init_apriltag_cache_path = apriltag_cache_path.string();
-      std::cout << "Using AprilTag detection cache: "
-                << vio_config.vio_init_apriltag_cache_path << std::endl;
+  const bool apriltag_cache_path_overridden =
+      !apriltag_cache_path.empty() ||
+      !vio_config.vio_init_apriltag_cache_path.empty();
+  if (!apriltag_cache_path.empty()) {
+    vio_config.vio_init_apriltag_cache_path = apriltag_cache_path;
+  } else if (!vio_config.vio_init_apriltag_cache_path.empty()) {
+    std::cerr << "Warning: config.vio_init_apriltag_cache_path is deprecated; "
+                 "use --apriltag-cache-path or dataset-derived discovery"
+              << std::endl;
+  } else if (vio_config.vio_init_apriltag_enabled &&
+             dataset_type != "x3_mcap") {
+    basalt::ApriltagCacheDatasetOptions options;
+    options.dataset_type = dataset_type;
+    options.dataset_path = dataset_path;
+    const std::string discovered = basalt::defaultApriltagCachePath(options);
+    if (basalt::fs::exists(discovered)) {
+      vio_config.vio_init_apriltag_cache_path = discovered;
+      std::cout << "Using AprilTag detection cache: " << discovered
+                << std::endl;
     }
   }
 
@@ -928,6 +944,70 @@ int main(int argc, char** argv) {
       x3_mcap_options.downsample = x3_downsample;
       x3_mcap_options.cache_dir = x3_mcap_cache_dir;
       x3_mcap_options.auto_calibration = x3_mcap_auto_calibration;
+
+      if (vio_config.vio_init_apriltag_enabled ||
+          vio_config.vio_apriltag_localmap_enabled) {
+        basalt::ApriltagCacheDatasetOptions cache_options;
+        cache_options.dataset_type = dataset_type;
+        cache_options.dataset_path = dataset_path;
+        cache_options.x3_mcap_sensor_group = x3_mcap_sensor_group;
+        cache_options.x3_mcap_camera_order = x3_mcap_options.camera_order;
+        cache_options.x3_mcap_resize_ratio = x3_mcap_resize_ratio;
+        cache_options.x3_downsample = x3_downsample;
+        if (vio_config.vio_init_apriltag_cache_path.empty()) {
+          vio_config.vio_init_apriltag_cache_path =
+              basalt::defaultApriltagCachePath(cache_options);
+        }
+
+        const std::string& cache_path =
+            vio_config.vio_init_apriltag_cache_path;
+        if (!basalt::fs::exists(cache_path)) {
+          if (vio_config.vio_apriltag_localmap_enabled) {
+            std::cerr
+                << "AprilTag local-map is enabled, but no matching MCAP "
+                   "detection cache exists at "
+                << cache_path
+                << "\nGenerate it with:\n  basalt_apriltag_cache "
+                   "--dataset-type x3_mcap --dataset-path "
+                << dataset_path
+                << (cam_calib_path.empty() ? " --config-path "
+                                           : " --cam-calib ")
+                << (cam_calib_path.empty() ? config_path : cam_calib_path)
+                << " --x3-mcap-sensor-group " << x3_mcap_sensor_group
+                << " --x3-mcap-camera-order " << x3_mcap_camera_order
+                << " --x3-mcap-resize-ratio " << x3_mcap_resize_ratio
+                << " --x3-downsample " << x3_downsample << std::endl;
+            return 1;
+          }
+          vio_config.vio_init_apriltag_cache_path.clear();
+        } else {
+          basalt::ApriltagDetectionCache cache;
+          cache.loadCsv(cache_path);
+          const auto expected = basalt::apriltagCacheMetadata(cache_options);
+          if (!cache.metadata().empty() && cache.metadata() != expected) {
+            std::cerr << "AprilTag cache metadata does not match the active "
+                         "X3 MCAP image layout: "
+                      << cache_path << std::endl;
+            return 1;
+          }
+          if (cache.metadata().empty()) {
+            if (!apriltag_cache_path_overridden) {
+              std::cerr << "Automatically discovered MCAP AprilTag cache has "
+                           "no layout metadata: "
+                        << cache_path
+                        << ". Regenerate it with basalt_apriltag_cache."
+                        << std::endl;
+              return 1;
+            }
+            std::cerr << "Warning: loading explicitly selected legacy MCAP "
+                         "AprilTag cache without layout metadata: "
+                      << cache_path << std::endl;
+          }
+          std::cout << "Using AprilTag detection cache: " << cache_path
+                    << std::endl;
+        }
+      }
+
       if (x3_mcap_auto_calibration) {
         const basalt::X3McapImuCam0Config& extrinsic =
             vio_config.x3_mcap_T_imu_cam0;

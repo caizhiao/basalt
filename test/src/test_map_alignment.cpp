@@ -1,8 +1,15 @@
 #include <basalt/io/mapper_map_io.h>
+#include <basalt/serialization/headers_serialization.h>
 #include <basalt/utils/map_alignment.h>
+#include <basalt/utils/time_sync.h>
 
+#include <limits>
 #include <numeric>
+#include <sstream>
 #include <vector>
+
+#include <cereal/archives/binary.hpp>
+#include <nlohmann/json.hpp>
 
 #include <gtest/gtest.h>
 
@@ -56,10 +63,155 @@ TEST(MapAlignment, WeightedEstimateSuppressesBadCorrespondence) {
   expectPoseNear(actual, expected, 1e-10);
 }
 
+TEST(MapperMapIo, RoundTripsApriltagObservationsInVersion3) {
+  basalt::MapperMap input;
+  basalt::MapperMapApriltag tag;
+  tag.id = 17;
+  tag.size_m = 0.16;
+  tag.T_w_tag =
+      Sophus::SE3d(Sophus::SO3d::exp(Eigen::Vector3d(0.1, -0.2, 0.05)),
+                   Eigen::Vector3d(1.0, 2.0, 3.0));
+  tag.observation_count = 1;
+  tag.frame_count = 3;
+  input.apriltags.push_back(tag);
+  basalt::MapperMapApriltagObservation observation;
+  observation.tag_id = tag.id;
+  observation.tcid = {1234, 1};
+  observation.corners_px = {Eigen::Vector2d(10, 20), Eigen::Vector2d(30, 20),
+                            Eigen::Vector2d(30, 40), Eigen::Vector2d(10, 40)};
+  input.apriltag_observations.push_back(observation);
+
+  std::stringstream stream(std::ios::in | std::ios::out | std::ios::binary);
+  {
+    cereal::BinaryOutputArchive archive(stream);
+    archive(input);
+  }
+
+  basalt::MapperMap output;
+  {
+    cereal::BinaryInputArchive archive(stream);
+    archive(output);
+  }
+  ASSERT_EQ(output.version, basalt::kMapperMapFormatVersion);
+  ASSERT_EQ(output.apriltags.size(), 1u);
+  EXPECT_EQ(output.apriltags[0].id, tag.id);
+  EXPECT_DOUBLE_EQ(output.apriltags[0].size_m, tag.size_m);
+  expectPoseNear(output.apriltags[0].T_w_tag, tag.T_w_tag);
+  EXPECT_EQ(output.apriltags[0].observation_count, tag.observation_count);
+  EXPECT_EQ(output.apriltags[0].frame_count, tag.frame_count);
+  ASSERT_EQ(output.apriltag_observations.size(), 1u);
+  EXPECT_EQ(output.apriltag_observations[0].tag_id, observation.tag_id);
+  EXPECT_EQ(output.apriltag_observations[0].tcid, observation.tcid);
+  for (size_t i = 0; i < 4; ++i)
+    EXPECT_EQ(output.apriltag_observations[0].corners_px[i],
+              observation.corners_px[i]);
+}
+
+TEST(MapperMapIo, ReadsVersion2WithoutApriltagObservations) {
+  basalt::MapperMap input;
+  input.version = 2;
+  input.apriltags.emplace_back();
+  input.apriltag_observations.emplace_back();
+
+  std::stringstream stream(std::ios::in | std::ios::out | std::ios::binary);
+  {
+    cereal::BinaryOutputArchive archive(stream);
+    archive(input);
+  }
+  basalt::MapperMap output;
+  {
+    cereal::BinaryInputArchive archive(stream);
+    archive(output);
+  }
+  EXPECT_EQ(output.version, 2u);
+  EXPECT_EQ(output.apriltags.size(), 1u);
+  EXPECT_TRUE(output.apriltag_observations.empty());
+}
+
+TEST(MapperMapIo, ReadsVersion1WithoutApriltags) {
+  basalt::MapperMap input;
+  input.version = 1;
+  input.apriltags.emplace_back();
+
+  std::stringstream stream(std::ios::in | std::ios::out | std::ios::binary);
+  {
+    cereal::BinaryOutputArchive archive(stream);
+    archive(input);
+  }
+
+  basalt::MapperMap output;
+  {
+    cereal::BinaryInputArchive archive(stream);
+    archive(output);
+  }
+  EXPECT_EQ(output.version, 1u);
+  EXPECT_TRUE(output.apriltags.empty());
+}
+
 TEST(MapperMapIo, RejectsUnknownFormatVersion) {
   basalt::MapperMap map;
   map.version = basalt::kMapperMapFormatVersion + 1;
   EXPECT_THROW(basalt::validateMapperMap(map, "test map"), std::runtime_error);
+}
+
+TEST(TimeSync, IdentityAndOffsetMapTargetToReference) {
+  const basalt::TimeSyncModel identity;
+  EXPECT_EQ(basalt::mapTargetToReference(123456789, identity), 123456789);
+
+  const nlohmann::json model = {{"type", "offset"},
+                                {"scale", 1.0},
+                                {"offset_ns", -1343249000LL},
+                                {"target_anchor_ns", 1783756002880854000LL},
+                                {"reference_anchor_ns", 1783756001537605000LL}};
+  const basalt::TimeSyncModel sync =
+      basalt::parseTimeSyncModel(model, true);
+  EXPECT_EQ(basalt::mapTargetToReference(1783756002880854000LL, sync),
+            1783756001537605000LL);
+}
+
+TEST(TimeSync, AffineUsesAnchorsWithoutIntegerOverflow) {
+  basalt::TimeSyncModel sync;
+  sync.enabled = true;
+  sync.type = "affine";
+  sync.scale = 2.0;
+  sync.target_anchor_ns = std::numeric_limits<int64_t>::min() + 100;
+  sync.reference_anchor_ns = 1000;
+  EXPECT_EQ(basalt::mapTargetToReference(
+                std::numeric_limits<int64_t>::min() + 110, sync),
+            1020);
+}
+
+TEST(TimeSync, RejectsInvalidAndOverflowingModels) {
+  const nlohmann::json invalid = {{"type", "affine"},
+                                  {"scale", 0.0},
+                                  {"offset_ns", 0},
+                                  {"target_anchor_ns", 0},
+                                  {"reference_anchor_ns", 0}};
+  EXPECT_THROW(basalt::parseTimeSyncModel(invalid, true), std::runtime_error);
+
+  basalt::TimeSyncModel overflow;
+  overflow.enabled = true;
+  overflow.type = "offset";
+  overflow.offset_ns = 1;
+  EXPECT_THROW(
+      basalt::mapTargetToReference(std::numeric_limits<int64_t>::max(),
+                                   overflow),
+      std::runtime_error);
+}
+
+TEST(TimeSync, ComparesEffectiveOffsetModels) {
+  basalt::TimeSyncModel lhs;
+  lhs.enabled = true;
+  lhs.type = "offset";
+  lhs.offset_ns = -42;
+
+  basalt::TimeSyncModel rhs = lhs;
+  rhs.target_anchor_ns = 100;
+  rhs.reference_anchor_ns = 58;
+  EXPECT_TRUE(basalt::equivalentTimeSyncModels(lhs, rhs));
+
+  rhs.offset_ns = -41;
+  EXPECT_FALSE(basalt::equivalentTimeSyncModels(lhs, rhs));
 }
 
 }  // namespace

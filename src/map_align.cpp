@@ -13,67 +13,19 @@
 #include <basalt/utils/filesystem.h>
 #include <basalt/utils/map_alignment.h>
 #include <basalt/utils/mapper_trajectory.h>
+#include <basalt/utils/time_sync.h>
 
 namespace {
 
-struct SyncModel {
-  bool enabled = false;
-  std::string type = "none";
-  double scale = 1.0;
-  int64_t offset_ns = 0;
-  int64_t target_anchor_ns = 0;
-  int64_t reference_anchor_ns = 0;
-};
-
-SyncModel loadSyncModel(const std::string& path) {
-  SyncModel result;
-  if (path.empty()) return result;
-  std::ifstream is(path);
-  if (!is.is_open())
-    throw std::runtime_error("unable to open sync JSON: " + path);
-  const nlohmann::json root = nlohmann::json::parse(is);
-  if (root.value("format", "") != "insta360_imu_spike_sync_v1") {
-    throw std::runtime_error("unsupported sync JSON format");
-  }
-  const auto& model = root.at("model");
-  result.enabled = true;
-  result.type = model.at("type").get<std::string>();
-  result.scale = model.at("scale").get<double>();
-  result.offset_ns = model.at("offset_ns").get<int64_t>();
-  result.target_anchor_ns = model.at("target_anchor_ns").get<int64_t>();
-  result.reference_anchor_ns = model.at("reference_anchor_ns").get<int64_t>();
-  if ((result.type != "offset" && result.type != "affine") ||
-      !(result.scale > 0) || !std::isfinite(result.scale)) {
-    throw std::runtime_error("invalid sync model");
-  }
-  return result;
-}
-
-int64_t mapTimestamp(int64_t target_t_ns, const SyncModel& model) {
-  if (!model.enabled) return target_t_ns;
-  long double mapped;
-  if (model.type == "affine") {
-    mapped = static_cast<long double>(model.reference_anchor_ns) +
-             static_cast<long double>(model.scale) *
-                 static_cast<long double>(target_t_ns - model.target_anchor_ns);
-  } else {
-    mapped = static_cast<long double>(target_t_ns) + model.offset_ns;
-  }
-  if (mapped < std::numeric_limits<int64_t>::min() ||
-      mapped > std::numeric_limits<int64_t>::max()) {
-    throw std::runtime_error("synchronized timestamp is outside int64 range");
-  }
-  return static_cast<int64_t>(std::llround(mapped));
-}
-
 basalt::PoseTrajectory transformTargetTrajectory(
     const basalt::PoseTrajectory& target,
-    const Sophus::SE3d& T_reference_from_target, const SyncModel& sync) {
+    const Sophus::SE3d& T_reference_from_target,
+    const basalt::TimeSyncModel& sync) {
   basalt::PoseTrajectory result;
   result.reserve(target.size());
   for (const auto& pose : target) {
     basalt::TimedPose output;
-    output.t_ns = mapTimestamp(pose.t_ns, sync);
+    output.t_ns = basalt::mapTargetToReference(pose.t_ns, sync);
     output.T_w_i = T_reference_from_target * pose.T_w_i;
     if (!result.empty() && output.t_ns <= result.back().t_ns) {
       throw std::runtime_error(
@@ -114,6 +66,26 @@ nlohmann::json matrixJson(const Eigen::Matrix4d& matrix) {
   return rows;
 }
 
+nlohmann::json reprojectionJson(
+    const basalt::MapAlignmentResult::ReprojectionSummary& value) {
+  return {{"available", value.valid_corner_count > 0},
+          {"observations", value.observation_count},
+          {"valid_corners", value.valid_corner_count},
+          {"invalid_corners", value.invalid_corner_count},
+          {"rmse_px", value.rmse_px},
+          {"mean_px", value.mean_px},
+          {"median_px", value.median_px},
+          {"p90_px", value.p90_px},
+          {"p95_px", value.p95_px},
+          {"max_px", value.max_px}};
+}
+
+nlohmann::json pointsJson(const std::array<Eigen::Vector2d, 4>& points) {
+  nlohmann::json result = nlohmann::json::array();
+  for (const auto& point : points) result.push_back({point.x(), point.y()});
+  return result;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -142,6 +114,17 @@ int main(int argc, char** argv) {
   app.add_option("--min-inliers", options.min_inliers);
   app.add_option("--min-reference-keyframes", options.min_reference_keyframes);
   app.add_option("--min-target-keyframes", options.min_target_keyframes);
+  app.add_flag_function(
+      "--disable-apriltag", [&options](std::int64_t) {
+        options.use_apriltags = false;
+      },
+      "Disable AprilTag alignment and use landmark correspondences only");
+  app.add_option("--apriltag-weight", options.apriltag_weight)
+      ->check(CLI::PositiveNumber);
+  app.add_option("--apriltag-huber-px", options.apriltag_huber_delta_px)
+      ->check(CLI::PositiveNumber);
+  app.add_option("--apriltag-outlier-m", options.apriltag_outlier_threshold_m)
+      ->check(CLI::PositiveNumber);
   try {
     app.parse(argc, argv);
   } catch (const CLI::ParseError& error) {
@@ -156,7 +139,8 @@ int main(int argc, char** argv) {
         basalt::loadTumTrajectory(reference_trajectory_path);
     const basalt::PoseTrajectory target_trajectory =
         basalt::loadTumTrajectory(target_trajectory_path);
-    const SyncModel sync = loadSyncModel(sync_json_path);
+    const basalt::TimeSyncModel sync =
+        basalt::loadTimeSyncModel(sync_json_path);
 
     std::cout << "Aligning reference session " << reference.session_name
               << " with target session " << target.session_name << std::endl;
@@ -179,7 +163,7 @@ int main(int argc, char** argv) {
     const Eigen::Quaterniond quaternion =
         alignment.T_reference_from_target.unit_quaternion();
     nlohmann::json report;
-    report["format"] = "basalt_map_alignment_v1";
+    report["format"] = "basalt_map_alignment_v2";
     report["transform"]["name"] = "T_world_left_from_world_right";
     report["transform"]["matrix"] =
         matrixJson(alignment.T_reference_from_target.matrix());
@@ -190,6 +174,8 @@ int main(int argc, char** argv) {
     report["transform"]["quaternion_xyzw"] = {quaternion.x(), quaternion.y(),
                                               quaternion.z(), quaternion.w()};
     report["quality"] = {
+        {"alignment_method", alignment.alignment_method},
+        {"apriltag_enabled", options.use_apriltags},
         {"candidate_image_pairs", alignment.candidate_image_pairs},
         {"descriptor_matches", alignment.descriptor_matches},
         {"landmark_correspondences", alignment.landmark_correspondences},
@@ -199,12 +185,52 @@ int main(int argc, char** argv) {
         {"rmse_m", alignment.rmse_m},
         {"sim3_diagnostic_scale", alignment.sim3_scale},
         {"gravity_axis_angle_rad", alignment.gravity_axis_angle_rad}};
-    report["sync"] = {{"enabled", sync.enabled},
-                      {"type", sync.type},
-                      {"scale", sync.scale},
-                      {"offset_ns", sync.offset_ns},
-                      {"target_anchor_ns", sync.target_anchor_ns},
-                      {"reference_anchor_ns", sync.reference_anchor_ns}};
+    report["quality"]["common_apriltags"] = alignment.apriltags.size();
+    report["quality"]["apriltag_reprojection"]["left"] =
+        reprojectionJson(alignment.reference_apriltag_reprojection);
+    report["quality"]["apriltag_reprojection"]["right"] =
+        reprojectionJson(alignment.target_apriltag_reprojection);
+    report["quality"]["apriltag_reprojection"]["combined"] =
+        reprojectionJson(alignment.combined_apriltag_reprojection);
+    report["cameras"]["left_resolution_px"] = nlohmann::json::array();
+    for (const auto& resolution : reference.calibration.resolution)
+      report["cameras"]["left_resolution_px"].push_back(
+          {resolution.x(), resolution.y()});
+    report["cameras"]["right_resolution_px"] = nlohmann::json::array();
+    for (const auto& resolution : target.calibration.resolution)
+      report["cameras"]["right_resolution_px"].push_back(
+          {resolution.x(), resolution.y()});
+    report["apriltags"] = nlohmann::json::array();
+    for (const auto& tag : alignment.apriltags) {
+      report["apriltags"].push_back(
+          {{"id", tag.id},
+           {"size_m", tag.size_m},
+           {"inlier", tag.inlier},
+           {"T_world_left_tag", matrixJson(tag.T_reference_tag.matrix())},
+           {"T_world_left_aligned_right_tag",
+            matrixJson(tag.T_reference_aligned_target_tag.matrix())},
+           {"translation_error_m", tag.translation_error_m},
+           {"rotation_error_rad", tag.rotation_error_rad},
+           {"corner_rmse_m", tag.corner_rmse_m},
+           {"reprojection",
+            {{"left", reprojectionJson(tag.reference_reprojection)},
+             {"right", reprojectionJson(tag.target_reprojection)},
+             {"combined", reprojectionJson(tag.combined_reprojection)}}}});
+    }
+    report["apriltag_observations"] = nlohmann::json::array();
+    for (const auto& observation : alignment.apriltag_observations) {
+      report["apriltag_observations"].push_back(
+          {{"side", observation.reference_side ? "left" : "right"},
+           {"tag_id", observation.tag_id},
+           {"t_ns", observation.tcid.frame_id},
+           {"cam_id", observation.tcid.cam_id},
+           {"detected_px", pointsJson(observation.detected_px)},
+           {"projected_px", pointsJson(observation.projected_px)},
+           {"corner_errors_px", observation.corner_errors_px},
+           {"valid", observation.valid},
+           {"rmse_px", observation.rmse_px}});
+    }
+    report["sync"] = basalt::timeSyncModelJson(sync);
     const std::string report_path = (output_path / "alignment.json").string();
     std::ofstream report_stream(report_path);
     if (!report_stream.is_open())

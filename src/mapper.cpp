@@ -810,6 +810,7 @@ void detect() {
   nrf_mapper->feature_corners.clear();
   nrf_mapper->feature_matches.clear();
   nrf_mapper->detect_keypoints();
+  nrf_mapper->detect_apriltags();
 }
 
 void match() {

@@ -43,6 +43,7 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 #include <cereal/archives/json.hpp>
 #include <cereal/cereal.hpp>
+#include <cereal/types/vector.hpp>
 #include <magic_enum/magic_enum.hpp>
 #include <nlohmann/json.hpp>
 
@@ -179,6 +180,16 @@ VioConfig::VioConfig() {
   mapper_use_lm = false;
   mapper_lm_lambda_min = 1e-32;
   mapper_lm_lambda_max = 1e2;
+
+  mapper_apriltag_enabled = false;
+  mapper_apriltag_family = "tag36h11";
+  mapper_apriltag_size_m = 0.16;
+  mapper_apriltag_detection_threads = 0;
+  mapper_apriltag_min_frames_per_tag = 2;
+  mapper_apriltag_init_max_reproj_error_px = 3.0;
+  mapper_apriltag_obs_std_dev = 0.5;
+  mapper_apriltag_huber_thresh = 3.0;
+  mapper_apriltag_allowed_cams.clear();
 
   x3_remap_virtual_cameras.clear();
   x3_mcap_T_imu_cam0 = X3McapImuCam0Config();
@@ -358,6 +369,19 @@ void VioConfig::load(const std::string& filename) {
               vio_no_overlap_lock_selected_cam_after_init);
     read_bool("config.vio_no_overlap_reenable_secondary_after_start_frame",
               vio_no_overlap_reenable_secondary_after_start_frame);
+    read_bool("config.mapper_apriltag_enabled", mapper_apriltag_enabled);
+    read_string("config.mapper_apriltag_family", mapper_apriltag_family);
+    read_double("config.mapper_apriltag_size_m", mapper_apriltag_size_m);
+    read_int("config.mapper_apriltag_detection_threads",
+             mapper_apriltag_detection_threads);
+    read_int("config.mapper_apriltag_min_frames_per_tag",
+             mapper_apriltag_min_frames_per_tag);
+    read_double("config.mapper_apriltag_init_max_reproj_error_px",
+                mapper_apriltag_init_max_reproj_error_px);
+    read_double("config.mapper_apriltag_obs_std_dev",
+                mapper_apriltag_obs_std_dev);
+    read_double("config.mapper_apriltag_huber_thresh",
+                mapper_apriltag_huber_thresh);
 
     const nlohmann::json json = nlohmann::json::parse(text, nullptr, false);
     if (!json.is_discarded()) {
@@ -388,6 +412,32 @@ void VioConfig::load(const std::string& filename) {
             std::abort();
           }
           vio_init_apriltag_allowed_cams.emplace_back(cam_id);
+        }
+      }
+
+      const auto mapper_allowed_cams_it =
+          root->find("config.mapper_apriltag_allowed_cams");
+      if (mapper_allowed_cams_it != root->end()) {
+        if (!mapper_allowed_cams_it->is_array()) {
+          std::cerr << "config.mapper_apriltag_allowed_cams must be an array"
+                    << std::endl;
+          std::abort();
+        }
+
+        mapper_apriltag_allowed_cams.clear();
+        for (size_t i = 0; i < mapper_allowed_cams_it->size(); ++i) {
+          if (!(*mapper_allowed_cams_it)[i].is_number_integer()) {
+            std::cerr << "config.mapper_apriltag_allowed_cams[" << i
+                      << "] must be an integer" << std::endl;
+            std::abort();
+          }
+          const int cam_id = (*mapper_allowed_cams_it)[i].get<int>();
+          if (cam_id < 0) {
+            std::cerr << "config.mapper_apriltag_allowed_cams[" << i
+                      << "] must be >= 0" << std::endl;
+            std::abort();
+          }
+          mapper_apriltag_allowed_cams.emplace_back(cam_id);
         }
       }
 
@@ -592,6 +642,23 @@ void VioConfig::load(const std::string& filename) {
               << std::endl;
     std::abort();
   }
+  if (mapper_apriltag_enabled && mapper_apriltag_family != "tag36h11") {
+    std::cerr << "Unsupported config.mapper_apriltag_family "
+              << mapper_apriltag_family << std::endl;
+    std::abort();
+  }
+  if (mapper_apriltag_enabled && !(mapper_apriltag_size_m > 0.0)) {
+    std::cerr << "config.mapper_apriltag_size_m must be > 0" << std::endl;
+    std::abort();
+  }
+  if (mapper_apriltag_detection_threads < 0 ||
+      mapper_apriltag_min_frames_per_tag < 2 ||
+      mapper_apriltag_init_max_reproj_error_px < 0.0 ||
+      !(mapper_apriltag_obs_std_dev > 0.0) ||
+      mapper_apriltag_huber_thresh < 0.0) {
+    std::cerr << "Invalid mapper AprilTag configuration" << std::endl;
+    std::abort();
+  }
 }
 }  // namespace basalt
 
@@ -751,5 +818,15 @@ void serialize(Archive& ar, basalt::VioConfig& config) {
   ar(CEREAL_NVP(config.mapper_use_lm));
   ar(CEREAL_NVP(config.mapper_lm_lambda_min));
   ar(CEREAL_NVP(config.mapper_lm_lambda_max));
+
+  ar(CEREAL_NVP(config.mapper_apriltag_enabled));
+  ar(CEREAL_NVP(config.mapper_apriltag_family));
+  ar(CEREAL_NVP(config.mapper_apriltag_size_m));
+  ar(CEREAL_NVP(config.mapper_apriltag_detection_threads));
+  ar(CEREAL_NVP(config.mapper_apriltag_min_frames_per_tag));
+  ar(CEREAL_NVP(config.mapper_apriltag_init_max_reproj_error_px));
+  ar(CEREAL_NVP(config.mapper_apriltag_obs_std_dev));
+  ar(CEREAL_NVP(config.mapper_apriltag_huber_thresh));
+  ar(CEREAL_NVP(config.mapper_apriltag_allowed_cams));
 }
 }  // namespace cereal

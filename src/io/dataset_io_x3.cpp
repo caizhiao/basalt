@@ -1039,6 +1039,10 @@ std::string x3McapTopicFor(const std::string& sensor_group,
   return "/" + sensor_group + "_glove/camera_" + camera_name + "/h264";
 }
 
+std::string x3McapDualFisheyeTopicFor(const std::string& sensor_group) {
+  return "/" + sensor_group + "_glove/camera/dual_fisheye/h264";
+}
+
 std::string x3McapImuTopicFor(const std::string& sensor_group) {
   return "/" + sensor_group + "_glove/imu_data";
 }
@@ -1435,7 +1439,16 @@ Calibration<double> makeX3McapCalibration(
     const std::map<std::string, X3McapCameraInfoMsg>& camera_infos,
     const std::vector<X3McapStaticTransform>& transforms) {
   const std::string prefix = options.sensor_group + "_glove_";
-  const std::string imu_frame = prefix + "imu_frame";
+  const std::string legacy_imu_frame = prefix + "imu_frame";
+  const bool has_legacy_imu_frame = std::any_of(
+      transforms.begin(), transforms.end(),
+      [&](const X3McapStaticTransform& transform) {
+        return transform.header.frame_id == legacy_imu_frame &&
+               (transform.child_frame_id == prefix + "camera_back" ||
+                transform.child_frame_id == prefix + "camera_front");
+      });
+  const std::string imu_frame =
+      has_legacy_imu_frame ? legacy_imu_frame : prefix + "imu";
   std::map<std::string, X3V3Lens> lenses;
   std::map<std::string, Sophus::SE3d> legacy_transforms;
 
@@ -1828,6 +1841,62 @@ std::vector<ImageData> X3McapVioDataset::get_image_data(int64_t t_ns) {
     return res;
   }
 
+  if (dual_fisheye_stream) {
+    if (decoders.empty()) decoders.resize(1);
+    if (!decoders[0]) decoders[0].reset(new X3McapCameraDecoder);
+    if (!decoders[0]->capture.isOpened()) {
+      decoders[0]->capture.open(stream_paths[0].string(), cv::CAP_ANY);
+      if (!decoders[0]->capture.isOpened()) {
+        std::cerr << "X3McapIO: OpenCV cannot decode " << stream_paths[0]
+                  << ". Use an OpenCV build with FFmpeg/GStreamer H264 support."
+                  << std::endl;
+        std::abort();
+      }
+    }
+
+    const size_t target_raw_index = common_raw_frame_indices[0][common_index];
+    cv::Mat frame;
+    while (next_raw_decode_indices[0] <= target_raw_index) {
+      frame.release();
+      if (!decoders[0]->capture.read(frame) || frame.empty()) {
+        std::cerr << "X3McapIO: failed to decode dual-fisheye raw frame "
+                  << next_raw_decode_indices[0] << " from " << stream_paths[0]
+                  << std::endl;
+        std::abort();
+      }
+      if (next_raw_decode_indices[0] == target_raw_index) {
+        if (frame.cols % 2 != 0 || frame.cols != 2 * frame.rows) {
+          std::cerr << "X3McapIO: dual-fisheye frame must contain two "
+                       "horizontal square images, got "
+                    << frame.cols << "x" << frame.rows << std::endl;
+          std::abort();
+        }
+        const int lens_width = frame.cols / 2;
+        for (size_t cam_id = 0; cam_id < camera_topics.size(); ++cam_id) {
+          const std::string& camera_name = options.camera_order[cam_id];
+          const int x = camera_name == "back" ? 0 : lens_width;
+          try {
+            cached_images[cam_id] = convertX3McapFrameToBasalt(
+                frame(cv::Rect(x, 0, lens_width, frame.rows)),
+                options.resize_ratio, options.expected_resolutions[cam_id],
+                "X3McapIO " + camera_topics[cam_id] + " from dual_fisheye");
+          } catch (const std::exception& e) {
+            std::cerr << e.what() << std::endl;
+            std::abort();
+          }
+          cached_common_indices[cam_id] = common_index;
+        }
+      }
+      ++next_raw_decode_indices[0];
+    }
+
+    for (size_t cam_id = 0; cam_id < camera_topics.size(); ++cam_id) {
+      res[cam_id].img = cached_images[cam_id];
+    }
+    ++next_common_decode_index;
+    return res;
+  }
+
   if (decoders.empty()) decoders.resize(camera_topics.size());
   for (size_t cam_id = 0; cam_id < camera_topics.size(); ++cam_id) {
     if (!decoders[cam_id]) decoders[cam_id].reset(new X3McapCameraDecoder);
@@ -1916,11 +1985,21 @@ void X3McapIO::read(const std::string& path_str) {
       }
     }
 
+    const fs::path dual_fisheye_stream_path = cache_dir / "dual_fisheye.h264";
+    std::ofstream dual_fisheye_stream(dual_fisheye_stream_path,
+                                      std::ios::binary);
+    if (!dual_fisheye_stream.is_open()) {
+      throw std::runtime_error("unable to write " +
+                               dual_fisheye_stream_path.string());
+    }
+
     std::map<std::string, size_t> camera_topic_to_id;
     for (size_t cam_id = 0; cam_id < data->camera_topics.size(); ++cam_id) {
       camera_topic_to_id[data->camera_topics[cam_id]] = cam_id;
     }
     const std::string imu_topic = x3McapImuTopicFor(g_x3_mcap_options.sensor_group);
+    const std::string dual_fisheye_topic =
+        x3McapDualFisheyeTopicFor(g_x3_mcap_options.sensor_group);
     std::set<std::string> camera_info_topics;
     for (const std::string& camera_name : {std::string("back"),
                                            std::string("front")}) {
@@ -1932,6 +2011,8 @@ void X3McapIO::read(const std::string& path_str) {
     std::vector<X3McapStaticTransform> static_transforms;
 
     std::vector<size_t> raw_camera_message_counts(2, 0);
+    std::vector<int64_t> dual_fisheye_timestamps;
+    size_t dual_fisheye_message_count = 0;
     size_t ignored_messages = 0;
     size_t total_messages = 0;
 
@@ -1985,6 +2066,24 @@ void X3McapIO::read(const std::string& path_str) {
               timestampFromHeaderOrLogTime(msg.header, view.message.logTime));
           data->camera_timestamps[cam_id].emplace_back(t_ns);
           ++raw_camera_message_counts[cam_id];
+        } else if (topic == dual_fisheye_topic &&
+                   isX3McapSchema(view, "sensor_msgs/msg/CompressedImage")) {
+          const X3McapCompressedImageMsg msg =
+              parseX3McapCompressedImageMessage(view.message);
+          if (msg.format != "h264") {
+            throw std::runtime_error("compressed image format is " + msg.format +
+                                     ", expected h264");
+          }
+          dual_fisheye_stream.write(
+              reinterpret_cast<const char*>(msg.data.data()),
+              static_cast<std::streamsize>(msg.data.size()));
+          if (!dual_fisheye_stream.good()) {
+            throw std::runtime_error("failed while writing " +
+                                     dual_fisheye_stream_path.string());
+          }
+          dual_fisheye_timestamps.emplace_back(static_cast<int64_t>(
+              timestampFromHeaderOrLogTime(msg.header, view.message.logTime)));
+          ++dual_fisheye_message_count;
         } else if (g_x3_mcap_options.auto_calibration &&
                    camera_info_topics.count(topic) > 0 &&
                    isX3McapSchema(view, "sensor_msgs/msg/CameraInfo")) {
@@ -2015,6 +2114,18 @@ void X3McapIO::read(const std::string& path_str) {
     }
     reader.close();
     for (auto& stream : streams) stream.close();
+    dual_fisheye_stream.close();
+
+    const bool has_legacy_streams =
+        raw_camera_message_counts[0] > 0 && raw_camera_message_counts[1] > 0;
+    if (!has_legacy_streams && dual_fisheye_message_count > 0) {
+      data->dual_fisheye_stream = true;
+      data->stream_paths = {dual_fisheye_stream_path};
+      data->camera_timestamps[0] = dual_fisheye_timestamps;
+      data->camera_timestamps[1] = dual_fisheye_timestamps;
+      raw_camera_message_counts[0] = dual_fisheye_message_count;
+      raw_camera_message_counts[1] = dual_fisheye_message_count;
+    }
 
     if (g_x3_mcap_options.auto_calibration) {
       generated_calibration_ = makeX3McapCalibration(
@@ -2076,17 +2187,31 @@ void X3McapIO::read(const std::string& path_str) {
 
     data->next_common_decode_index = std::min(g_x3_mcap_options.start_frame_index,
                                               data->image_timestamps.size());
-    data->next_raw_decode_indices.assign(2, 0);
+    if (g_x3_mcap_options.start_timestamp_ns !=
+        std::numeric_limits<int64_t>::min()) {
+      const auto start_it = std::upper_bound(
+          data->image_timestamps.begin(), data->image_timestamps.end(),
+          g_x3_mcap_options.start_timestamp_ns);
+      data->next_common_decode_index = std::max(
+          data->next_common_decode_index,
+          static_cast<size_t>(std::distance(data->image_timestamps.begin(),
+                                            start_it)));
+    }
+    data->next_raw_decode_indices.assign(data->dual_fisheye_stream ? 1 : 2, 0);
     data->cached_common_indices.assign(2, std::numeric_limits<size_t>::max());
     data->cached_images.resize(2);
-    data->decoders.resize(2);
+    data->decoders.resize(data->dual_fisheye_stream ? 1 : 2);
 
     const double imu_dt_ns = medianDtNs(data->gyro_data);
     const double imu_rate_hz = imu_dt_ns > 0.0 ? 1e9 / imu_dt_ns : 0.0;
     std::cout << "X3McapIO: mcap=" << mcap_path << " cache=" << cache_dir
               << " sensor_group=" << g_x3_mcap_options.sensor_group
               << " camera_order=[" << g_x3_mcap_options.camera_order[0] << ", "
-              << g_x3_mcap_options.camera_order[1] << "] resize_ratio="
+              << g_x3_mcap_options.camera_order[1] << "] layout="
+              << (data->dual_fisheye_stream
+                      ? "dual_fisheye(left=back,right=front)"
+                      : "separate_front_back")
+              << " resize_ratio="
               << g_x3_mcap_options.resize_ratio << " downsample="
               << g_x3_mcap_options.downsample << " messages=" << total_messages
               << " ignored=" << ignored_messages << " common_frames="

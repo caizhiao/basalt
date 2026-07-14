@@ -2,7 +2,9 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdio>
 #include <fstream>
+#include <set>
 #include <stdexcept>
 #include <unordered_map>
 
@@ -92,6 +94,17 @@ MapperMap createMapperMap(const std::string& session_name, NfrMapper& mapper) {
     }
   }
 
+  result.apriltags.reserve(mapper.apriltag_states.size());
+  for (const auto& [tag_id, state] : mapper.apriltag_states) {
+    MapperMapApriltag tag;
+    tag.id = tag_id;
+    tag.size_m = mapper.config.mapper_apriltag_size_m;
+    tag.T_w_tag = state.T_w_tag;
+    tag.observation_count = static_cast<uint32_t>(state.observation_count);
+    tag.frame_count = static_cast<uint32_t>(state.frame_count);
+    result.apriltags.emplace_back(std::move(tag));
+  }
+
   std::sort(result.images.begin(), result.images.end(),
             [](const MapperMapImage& lhs, const MapperMapImage& rhs) {
               return lhs.tcid < rhs.tcid;
@@ -100,12 +113,32 @@ MapperMap createMapperMap(const std::string& session_name, NfrMapper& mapper) {
             [](const MapperMapLandmark& lhs, const MapperMapLandmark& rhs) {
               return lhs.id < rhs.id;
             });
+  std::sort(result.apriltags.begin(), result.apriltags.end(),
+            [](const MapperMapApriltag& lhs, const MapperMapApriltag& rhs) {
+              return lhs.id < rhs.id;
+            });
+  std::set<int> active_tag_ids;
+  for (const auto& tag : result.apriltags) active_tag_ids.insert(tag.id);
+  result.apriltag_observations.reserve(mapper.apriltag_observations.size());
+  for (const auto& observation : mapper.apriltag_observations) {
+    if (active_tag_ids.count(observation.tag_id) == 0) continue;
+    MapperMapApriltagObservation output;
+    output.tag_id = observation.tag_id;
+    output.tcid = {observation.t_ns, observation.cam_id};
+    output.corners_px = observation.corners_px;
+    result.apriltag_observations.emplace_back(std::move(output));
+  }
+  std::sort(
+      result.apriltag_observations.begin(), result.apriltag_observations.end(),
+      [](const auto& lhs, const auto& rhs) {
+        return std::tie(lhs.tag_id, lhs.tcid) < std::tie(rhs.tag_id, rhs.tcid);
+      });
   validateMapperMap(result, session_name);
   return result;
 }
 
 void validateMapperMap(const MapperMap& map, const std::string& source_name) {
-  if (map.version != kMapperMapFormatVersion) {
+  if (map.version < 1 || map.version > kMapperMapFormatVersion) {
     throw std::runtime_error(source_name + ": unsupported mapper map version " +
                              std::to_string(map.version));
   }
@@ -138,16 +171,65 @@ void validateMapperMap(const MapperMap& map, const std::string& source_name) {
       throw std::runtime_error(source_name + ": invalid landmark");
     }
   }
+  std::set<int> apriltag_ids;
+  for (const auto& tag : map.apriltags) {
+    if (tag.id < 0 || !(tag.size_m > 0.0) ||
+        !tag.T_w_tag.matrix().allFinite() ||
+        !apriltag_ids.emplace(tag.id).second) {
+      throw std::runtime_error(source_name + ": invalid AprilTag");
+    }
+  }
+  std::set<int64_t> keyframe_ids;
+  for (const auto& keyframe : map.keyframes) keyframe_ids.insert(keyframe.t_ns);
+  std::set<std::pair<int, TimeCamId>> observation_ids;
+  std::unordered_map<int, uint32_t> observation_counts;
+  for (const auto& observation : map.apriltag_observations) {
+    bool finite = true;
+    for (const auto& corner : observation.corners_px)
+      finite = finite && corner.allFinite();
+    if (apriltag_ids.count(observation.tag_id) == 0 ||
+        observation.tcid.cam_id >= map.calibration.intrinsics.size() ||
+        keyframe_ids.count(observation.tcid.frame_id) == 0 || !finite ||
+        !observation_ids.emplace(observation.tag_id, observation.tcid).second) {
+      throw std::runtime_error(source_name + ": invalid AprilTag observation");
+    }
+    ++observation_counts[observation.tag_id];
+  }
+  if (map.version >= 3) {
+    for (const auto& tag : map.apriltags) {
+      if (observation_counts[tag.id] != tag.observation_count) {
+        throw std::runtime_error(source_name +
+                                 ": inconsistent AprilTag observation count");
+      }
+    }
+  }
 }
 
 void saveMapperMap(const std::string& path, const MapperMap& map) {
   validateMapperMap(map, path);
-  std::ofstream os(path, std::ios::binary);
+  const std::string temporary_path = path + ".tmp";
+  std::ofstream os(temporary_path, std::ios::binary | std::ios::trunc);
   if (!os.is_open())
     throw std::runtime_error("unable to write mapper map: " + path);
-  cereal::BinaryOutputArchive archive(os);
-  archive(map);
-  if (!os) throw std::runtime_error("failed to write mapper map: " + path);
+  {
+    cereal::BinaryOutputArchive archive(os);
+    archive(map);
+  }
+  os.close();
+  if (!os) {
+    std::remove(temporary_path.c_str());
+    throw std::runtime_error("failed to write mapper map: " + path);
+  }
+  try {
+    (void)loadMapperMap(temporary_path);
+  } catch (...) {
+    std::remove(temporary_path.c_str());
+    throw;
+  }
+  if (std::rename(temporary_path.c_str(), path.c_str()) != 0) {
+    std::remove(temporary_path.c_str());
+    throw std::runtime_error("unable to replace mapper map: " + path);
+  }
 }
 
 MapperMap loadMapperMap(const std::string& path) {

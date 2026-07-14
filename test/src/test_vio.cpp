@@ -20,6 +20,12 @@ TEST(VioTestSuite, InitPerformanceConfigDefaultsPreserveLegacyBehavior) {
   EXPECT_EQ(config.vio_init_debug_csv_mode, "all");
   EXPECT_FALSE(config.vio_init_parallel_pair_estimation);
   EXPECT_EQ(config.vio_init_inertial_jacobian_mode, "numeric");
+  EXPECT_FALSE(config.mapper_apriltag_enabled);
+  EXPECT_EQ(config.mapper_apriltag_family, "tag36h11");
+  EXPECT_DOUBLE_EQ(config.mapper_apriltag_size_m, 0.16);
+  EXPECT_EQ(config.mapper_apriltag_detection_threads, 0);
+  EXPECT_EQ(config.mapper_apriltag_min_frames_per_tag, 2);
+  EXPECT_TRUE(config.mapper_apriltag_allowed_cams.empty());
 }
 
 static const double accel_std_dev = 0.23;
