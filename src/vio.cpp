@@ -37,6 +37,7 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 #include <array>
 #include <chrono>
 #include <cctype>
+#include <cstdint>
 #include <cmath>
 #include <condition_variable>
 #include <ctime>
@@ -46,6 +47,7 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 #include <iostream>
 #include <memory>
 #include <map>
+#include <optional>
 #include <sstream>
 #include <stdexcept>
 #include <thread>
@@ -71,6 +73,8 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 #include <pangolin/pangolin.h>
 
 #include <CLI/CLI.hpp>
+
+#include <opencv2/imgcodecs.hpp>
 
 #include <basalt/io/dataset_io.h>
 #include <basalt/io/dataset_io_x3.h>
@@ -111,6 +115,9 @@ basalt::VioVisualizationData::Ptr make_lightweight_vis_data(
 void store_vis_data_snapshot(const basalt::VioVisualizationData::Ptr& data);
 void select_single_camera_calibration(size_t cam_id);
 std::vector<std::string> parseX3McapCameraOrder(const std::string& value);
+bool configureX3McapFeatureMasks(
+    const std::string& config_path, const std::string& sensor_group,
+    const std::vector<std::string>& camera_order);
 void validate_two_camera_calibration_for_x3_mcap();
 std::vector<basalt::X3DoubleSphere> getCalibrationDsCameras();
 std::vector<int> detectX3JpegPhysicalCams(const std::string& dataset_path);
@@ -480,6 +487,15 @@ basalt::VioDatasetPtr vio_dataset;
 basalt::VioConfig vio_config;
 basalt::OpticalFlowBase::Ptr opt_flow_ptr;
 basalt::VioEstimatorBase::Ptr vio;
+
+struct FeatureMaskOverlayRun {
+  float x0;
+  float x1;
+  float y0;
+  float y1;
+};
+
+std::vector<std::vector<FeatureMaskOverlayRun>> feature_mask_overlay_runs;
 
 double estimateImuUpdateRateHz(const basalt::VioDatasetPtr& dataset) {
   const auto& gyro_data = dataset->get_gyro_data();
@@ -940,6 +956,10 @@ int main(int argc, char** argv) {
       x3_mcap_options.sensor_group = x3_mcap_sensor_group;
       x3_mcap_options.camera_order =
           parseX3McapCameraOrder(x3_mcap_camera_order);
+      if (!configureX3McapFeatureMasks(config_path, x3_mcap_sensor_group,
+                                       x3_mcap_options.camera_order)) {
+        return 1;
+      }
       x3_mcap_options.resize_ratio = x3_mcap_resize_ratio;
       x3_mcap_options.downsample = x3_downsample;
       x3_mcap_options.cache_dir = x3_mcap_cache_dir;
@@ -1077,6 +1097,24 @@ int main(int argc, char** argv) {
                      "IMU timestamps; "
                      "keeping calibration imu_update_rate="
                   << calib.imu_update_rate << std::endl;
+      }
+
+      if (dataset_type == "x3_mcap" &&
+          vio_config.x3_mcap_imu_noise.configured) {
+        const basalt::X3McapImuNoiseConfig& noise =
+            vio_config.x3_mcap_imu_noise;
+        for (int i = 0; i < 3; ++i) {
+          calib.accel_noise_std[i] = noise.accel_noise_std[i];
+          calib.gyro_noise_std[i] = noise.gyro_noise_std[i];
+          calib.accel_bias_std[i] = noise.accel_bias_std[i];
+          calib.gyro_bias_std[i] = noise.gyro_bias_std[i];
+        }
+        std::cout << "X3McapIO: IMU noise source=config.x3_mcap_imu_noise"
+                  << " accel_noise_std=" << calib.accel_noise_std.transpose()
+                  << " gyro_noise_std=" << calib.gyro_noise_std.transpose()
+                  << " accel_bias_std=" << calib.accel_bias_std.transpose()
+                  << " gyro_bias_std=" << calib.gyro_bias_std.transpose()
+                  << std::endl;
       }
 
       if (x3_mcap_auto_calibration) {
@@ -1586,6 +1624,24 @@ void draw_image_overlay(pangolin::View& v, size_t cam_id) {
   auto vis_data =
       get_vis_data_snapshot(vio_dataset->get_image_timestamps()[frame_id]);
 
+  if (cam_id < feature_mask_overlay_runs.size() &&
+      cam_id < calib.resolution.size()) {
+    const float width = static_cast<float>(calib.resolution[cam_id].x());
+    const float height = static_cast<float>(calib.resolution[cam_id].y());
+    glEnable(GL_BLEND);
+    glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+    glColor4f(1.0f, 0.35f, 0.05f, 0.15f);
+    glBegin(GL_QUADS);
+    for (const FeatureMaskOverlayRun& run :
+         feature_mask_overlay_runs[cam_id]) {
+      glVertex2f(run.x0 * width, run.y0 * height);
+      glVertex2f(run.x1 * width, run.y0 * height);
+      glVertex2f(run.x1 * width, run.y1 * height);
+      glVertex2f(run.x0 * width, run.y1 * height);
+    }
+    glEnd();
+  }
+
   if (show_obs) {
     glLineWidth(1.0);
     glColor3f(1.0, 0.0, 0.0);
@@ -1856,6 +1912,74 @@ std::vector<std::string> parseX3McapCameraOrder(const std::string& value) {
     std::abort();
   }
   return result;
+}
+
+bool configureX3McapFeatureMasks(
+    const std::string& config_path, const std::string& sensor_group,
+    const std::vector<std::string>& camera_order) {
+  if (config_path.empty()) {
+    std::cout << "X3IO: no config path available for feature mask discovery; "
+                 "using feature masks from the VIO config"
+              << std::endl;
+    return true;
+  }
+
+  std::optional<basalt::FeatureMaskPaths> discovered_paths;
+  try {
+    discovered_paths = basalt::discoverX3FeatureMaskPaths(
+        config_path, sensor_group, camera_order);
+  } catch (const std::exception& e) {
+    std::cerr << "X3IO: " << e.what() << std::endl;
+    return false;
+  }
+  if (!discovered_paths) {
+    std::cout << "X3IO: no feature masks found next to config for sensor group "
+              << sensor_group << "; using feature masks from the VIO config"
+              << std::endl;
+    return true;
+  }
+
+  basalt::FeatureMaskPaths paths = std::move(*discovered_paths);
+  feature_mask_overlay_runs.clear();
+  feature_mask_overlay_runs.resize(paths.size());
+  for (size_t cam_id = 0; cam_id < paths.size(); ++cam_id) {
+    const cv::Mat mask = cv::imread(paths[cam_id], cv::IMREAD_GRAYSCALE);
+    if (mask.empty()) {
+      std::cerr << "X3IO: unable to read feature mask " << paths[cam_id]
+                << std::endl;
+      return false;
+    }
+
+    size_t excluded_pixels = 0;
+    auto& runs = feature_mask_overlay_runs[cam_id];
+    for (int y = 0; y < mask.rows; ++y) {
+      const uint8_t* row = mask.ptr<uint8_t>(y);
+      int x = 0;
+      while (x < mask.cols) {
+        while (x < mask.cols && row[x] == 0) ++x;
+        const int start = x;
+        while (x < mask.cols && row[x] != 0) ++x;
+        if (start == x) continue;
+        excluded_pixels += static_cast<size_t>(x - start);
+        runs.push_back({static_cast<float>(start) / mask.cols,
+                        static_cast<float>(x) / mask.cols,
+                        static_cast<float>(y) / mask.rows,
+                        static_cast<float>(y + 1) / mask.rows});
+      }
+    }
+
+    const double excluded_fraction =
+        static_cast<double>(excluded_pixels) /
+        static_cast<double>(mask.rows * mask.cols);
+    std::cout << "X3IO: feature mask cam" << cam_id << " ("
+              << camera_order[cam_id] << "): " << paths[cam_id] << " "
+              << mask.cols << "x" << mask.rows << ", excluded "
+              << fmt::format("{:.1f}%", 100.0 * excluded_fraction)
+              << std::endl;
+  }
+
+  vio_config.feature_exclusion_mask_paths = std::move(paths);
+  return true;
 }
 
 void validate_two_camera_calibration_for_x3_mcap() {

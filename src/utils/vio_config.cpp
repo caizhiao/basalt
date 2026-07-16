@@ -37,6 +37,7 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 #include <basalt/utils/vio_config.h>
 
 #include <cmath>
+#include <filesystem>
 #include <fstream>
 #include <iostream>
 #include <sstream>
@@ -60,6 +61,9 @@ VioConfig::VioConfig() {
   optical_flow_levels = 3;
   optical_flow_epipolar_error = 0.005;
   optical_flow_skip_frames = 1;
+  feature_exclusion_polygons_normalized.clear();
+  feature_exclusion_mask_paths.clear();
+  feature_exclusion_margin_px = 8.0;
 
   vio_linearization_type = LinearizationType::ABS_QR;
   vio_sqrt_marg = true;
@@ -73,6 +77,7 @@ VioConfig::VioConfig() {
   vio_extended_logging = false;
   vio_obs_std_dev = 0.5;
   vio_obs_huber_thresh = 1.0;
+  vio_reprojection_outlier_threshold_px = 0.0;
   vio_min_triangulation_dist = 0.05;
   vio_init_imu_avg_window_s = 0.0;
   vio_init_algorithm = "legacy_buffered";
@@ -194,6 +199,7 @@ VioConfig::VioConfig() {
   x3_remap_virtual_cameras.clear();
   x3_mcap_T_imu_cam0 = X3McapImuCam0Config();
   x3_mcap_calib_crop = X3McapCalibrationCropConfig();
+  x3_mcap_imu_noise = X3McapImuNoiseConfig();
 }
 
 void VioConfig::save(const std::string& filename) {
@@ -258,6 +264,10 @@ void VioConfig::load(const std::string& filename) {
     };
 
     read_string("config.optical_flow_rig_mode", optical_flow_rig_mode);
+    read_double("config.feature_exclusion_margin_px",
+                feature_exclusion_margin_px);
+    read_double("config.vio_reprojection_outlier_threshold_px",
+                vio_reprojection_outlier_threshold_px);
     read_double("config.vio_init_imu_avg_window_s", vio_init_imu_avg_window_s);
     read_string("config.vio_init_algorithm", vio_init_algorithm);
     read_string("config.vio_init_mode", vio_init_mode);
@@ -388,6 +398,63 @@ void VioConfig::load(const std::string& filename) {
       const nlohmann::json* root = &json;
       if (json.contains("value0") && json["value0"].is_object()) {
         root = &json["value0"];
+      }
+
+      const auto image_masks_it =
+          root->find("config.feature_exclusion_mask_paths");
+      if (image_masks_it != root->end()) {
+        if (!image_masks_it->is_array()) {
+          std::cerr << "config.feature_exclusion_mask_paths must be an array "
+                       "indexed by camera"
+                    << std::endl;
+          std::abort();
+        }
+        feature_exclusion_mask_paths.clear();
+        const std::filesystem::path config_dir =
+            std::filesystem::absolute(filename).parent_path();
+        for (size_t cam = 0; cam < image_masks_it->size(); ++cam) {
+          if (!(*image_masks_it)[cam].is_string()) {
+            std::cerr << "config.feature_exclusion_mask_paths[" << cam
+                      << "] must be a string" << std::endl;
+            std::abort();
+          }
+          std::filesystem::path mask_path =
+              (*image_masks_it)[cam].get<std::string>();
+          if (mask_path.empty()) {
+            feature_exclusion_mask_paths.emplace_back();
+            continue;
+          }
+          if (mask_path.is_relative()) mask_path = config_dir / mask_path;
+          mask_path = mask_path.lexically_normal();
+          if (!std::filesystem::is_regular_file(mask_path)) {
+            std::cerr << "Feature exclusion mask does not exist: " << mask_path
+                      << std::endl;
+            std::abort();
+          }
+          feature_exclusion_mask_paths.emplace_back(mask_path.string());
+        }
+      }
+
+      const auto mask_it =
+          root->find("config.feature_exclusion_polygons_normalized");
+      if (mask_it != root->end()) {
+        if (!mask_it->is_array()) {
+          std::cerr << "config.feature_exclusion_polygons_normalized must be "
+                       "an array indexed by camera"
+                    << std::endl;
+          std::abort();
+        }
+        FeatureMaskPolygons parsed_masks;
+        try {
+          parsed_masks = mask_it->get<FeatureMaskPolygons>();
+          FeatureMask::validate(parsed_masks, feature_exclusion_margin_px,
+                                "config.feature_exclusion_polygons_normalized");
+        } catch (const std::exception& e) {
+          std::cerr << "Invalid feature exclusion mask: " << e.what()
+                    << std::endl;
+          std::abort();
+        }
+        feature_exclusion_polygons_normalized = std::move(parsed_masks);
       }
 
       const auto allowed_cams_it = root->find("config.vio_init_apriltag_allowed_cams");
@@ -564,6 +631,48 @@ void VioConfig::load(const std::string& filename) {
         crop.configured = true;
         x3_mcap_calib_crop = crop;
       }
+
+      const auto imu_noise_it = root->find("config.x3_mcap_imu_noise");
+      if (imu_noise_it != root->end()) {
+        if (!imu_noise_it->is_object()) {
+          std::cerr << "config.x3_mcap_imu_noise must be an object"
+                    << std::endl;
+          std::abort();
+        }
+
+        auto read_noise_vector = [&](const char* field,
+                                     std::array<double, 3>& values) {
+          const auto field_it = imu_noise_it->find(field);
+          if (field_it == imu_noise_it->end() || !field_it->is_array() ||
+              field_it->size() != values.size()) {
+            std::cerr << "config.x3_mcap_imu_noise." << field
+                      << " must be an array of three positive numbers"
+                      << std::endl;
+            std::abort();
+          }
+          for (size_t i = 0; i < values.size(); ++i) {
+            if (!(*field_it)[i].is_number()) {
+              std::cerr << "config.x3_mcap_imu_noise." << field << "[" << i
+                        << "] must be a positive number" << std::endl;
+              std::abort();
+            }
+            values[i] = (*field_it)[i].get<double>();
+            if (!std::isfinite(values[i]) || !(values[i] > 0.0)) {
+              std::cerr << "config.x3_mcap_imu_noise." << field << "[" << i
+                        << "] must be finite and > 0" << std::endl;
+              std::abort();
+            }
+          }
+        };
+
+        X3McapImuNoiseConfig imu_noise;
+        read_noise_vector("accel_noise_std", imu_noise.accel_noise_std);
+        read_noise_vector("gyro_noise_std", imu_noise.gyro_noise_std);
+        read_noise_vector("accel_bias_std", imu_noise.accel_bias_std);
+        read_noise_vector("gyro_bias_std", imu_noise.gyro_bias_std);
+        imu_noise.configured = true;
+        x3_mcap_imu_noise = imu_noise;
+      }
     }
   }
 
@@ -571,6 +680,23 @@ void VioConfig::load(const std::string& filename) {
       optical_flow_rig_mode != "no_overlap_multicam") {
     std::cerr << "Unsupported config.optical_flow_rig_mode "
               << optical_flow_rig_mode << std::endl;
+    std::abort();
+  }
+
+  try {
+    FeatureMask::validate(feature_exclusion_polygons_normalized,
+                          feature_exclusion_margin_px,
+                          "config.feature_exclusion_polygons_normalized");
+  } catch (const std::exception& e) {
+    std::cerr << "Invalid feature exclusion mask: " << e.what() << std::endl;
+    std::abort();
+  }
+
+  if (!std::isfinite(vio_reprojection_outlier_threshold_px) ||
+      vio_reprojection_outlier_threshold_px < 0.0) {
+    std::cerr << "config.vio_reprojection_outlier_threshold_px must be finite "
+                 "and >= 0"
+              << std::endl;
     std::abort();
   }
 

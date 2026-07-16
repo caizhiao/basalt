@@ -413,6 +413,7 @@ target_sources(basalt
     ${CMAKE_CURRENT_SOURCE_DIR}/include/basalt/utils/test_utils.h
     ${CMAKE_CURRENT_SOURCE_DIR}/include/basalt/utils/time_sync.h
     ${CMAKE_CURRENT_SOURCE_DIR}/include/basalt/utils/time_utils.hpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/include/basalt/utils/trajectory_smoothness.h
     ${CMAKE_CURRENT_SOURCE_DIR}/include/basalt/utils/tracks.h
     ${CMAKE_CURRENT_SOURCE_DIR}/include/basalt/utils/union_find.h
     ${CMAKE_CURRENT_SOURCE_DIR}/include/basalt/utils/vio_config.h
@@ -442,12 +443,14 @@ target_sources(basalt
     ${CMAKE_CURRENT_SOURCE_DIR}/src/linearization/linearization_rel_sc.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/optical_flow/optical_flow.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/utils/keypoints.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/utils/feature_mask.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/utils/mapper_trajectory.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/utils/map_alignment.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/utils/apriltag_cache.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/utils/system_utils.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/utils/time_sync.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/utils/time_utils.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/utils/trajectory_smoothness.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/utils/vio_config.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/vi_estimator/ba_base.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/vi_estimator/landmark_database.cpp
@@ -551,11 +554,23 @@ if(BASALT_BUILD_MAPPER)
     add_executable(basalt_map_alignment_gui src/map_alignment_gui.cpp)
     target_link_libraries(basalt_map_alignment_gui
       PRIVATE basalt basalt::mcap basalt::opencv basalt::cli11
-      nlohmann_json::nlohmann_json ${BASALT_PANGO_TARGETS})
+      nlohmann_json::nlohmann_json fmt::fmt ${BASALT_PANGO_TARGETS})
     basalt_add_gui_link_options(basalt_map_alignment_gui)
     basalt_add_macos_runtime_paths(basalt_map_alignment_gui)
     list(APPEND BASALT_INSTALL_TARGETS basalt_map_alignment_gui)
   endif()
+endif()
+
+if(BASALT_BUILD_GUI)
+  add_executable(basalt_vio_trajectory_gui src/map_alignment_gui.cpp)
+  target_compile_definitions(basalt_vio_trajectory_gui
+    PRIVATE BASALT_VIO_TRAJECTORY_GUI_ONLY=1)
+  target_link_libraries(basalt_vio_trajectory_gui
+    PRIVATE basalt basalt::mcap basalt::opencv basalt::cli11
+    nlohmann_json::nlohmann_json fmt::fmt ${BASALT_PANGO_TARGETS})
+  basalt_add_gui_link_options(basalt_vio_trajectory_gui)
+  basalt_add_macos_runtime_paths(basalt_vio_trajectory_gui)
+  list(APPEND BASALT_INSTALL_TARGETS basalt_vio_trajectory_gui)
 endif()
 
 add_executable(basalt_vio src/vio.cpp)
@@ -573,6 +588,13 @@ target_link_libraries(basalt_mcap_x3_extract
   PRIVATE ${STD_CXX_FS} basalt::mcap basalt::opencv basalt::cli11)
 basalt_add_static_link_options(basalt_mcap_x3_extract)
 basalt_add_macos_runtime_paths(basalt_mcap_x3_extract)
+
+add_executable(basalt_feature_mask src/feature_mask_pangolin.cpp)
+target_link_libraries(basalt_feature_mask
+  PRIVATE ${STD_CXX_FS} basalt ${BASALT_PANGO_TARGETS} basalt::cli11)
+basalt_add_static_link_options(basalt_feature_mask)
+basalt_add_macos_runtime_paths(basalt_feature_mask)
+list(APPEND BASALT_INSTALL_TARGETS basalt_feature_mask)
 
 add_executable(basalt_apriltag_cache src/apriltag_cache.cpp)
 target_link_libraries(basalt_apriltag_cache basalt apriltag basalt::cli11)

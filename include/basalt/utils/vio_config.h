@@ -34,8 +34,11 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 */
 #pragma once
 
+#include <array>
 #include <string>
 #include <vector>
+
+#include <basalt/utils/feature_mask.h>
 
 namespace basalt {
 
@@ -73,6 +76,15 @@ struct X3McapCalibrationCropConfig {
   double dst_height = 0.0;
 };
 
+// Continuous-time IMU noise parameters, following the Kalibr convention.
+struct X3McapImuNoiseConfig {
+  bool configured = false;
+  std::array<double, 3> accel_noise_std{};
+  std::array<double, 3> gyro_noise_std{};
+  std::array<double, 3> accel_bias_std{};
+  std::array<double, 3> gyro_bias_std{};
+};
+
 struct VioConfig {
   VioConfig();
   void load(const std::string& filename);
@@ -87,6 +99,9 @@ struct VioConfig {
   int optical_flow_levels;
   float optical_flow_epipolar_error;
   int optical_flow_skip_frames;
+  FeatureMaskPolygons feature_exclusion_polygons_normalized;
+  FeatureMaskPaths feature_exclusion_mask_paths;
+  double feature_exclusion_margin_px;
 
   LinearizationType vio_linearization_type;
   bool vio_sqrt_marg;
@@ -104,6 +119,7 @@ struct VioConfig {
 
   double vio_obs_std_dev;
   double vio_obs_huber_thresh;
+  double vio_reprojection_outlier_threshold_px;
   double vio_min_triangulation_dist;
   double vio_init_imu_avg_window_s;
   std::string vio_init_algorithm;
@@ -221,6 +237,7 @@ struct VioConfig {
   std::vector<X3VirtualDsCameraConfig> x3_remap_virtual_cameras;
   X3McapImuCam0Config x3_mcap_T_imu_cam0;
   X3McapCalibrationCropConfig x3_mcap_calib_crop;
+  X3McapImuNoiseConfig x3_mcap_imu_noise;
 };
 
 }  // namespace basalt

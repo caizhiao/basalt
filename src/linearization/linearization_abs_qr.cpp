@@ -116,9 +116,13 @@ LinearizationAbsQR<Scalar, POSE_SIZE>::LinearizationAbsQR(
   landmark_ids.clear();
   for (const auto& [k, v] : lmdb_.getLandmarks()) {
     if (used_frames || lost_landmarks) {
-      if (used_frames && used_frames->count(v.host_kf_id.frame_id)) {
+      const bool host_is_active =
+          aom.abs_order_map.count(v.host_kf_id.frame_id) > 0;
+      if (host_is_active && used_frames &&
+          used_frames->count(v.host_kf_id.frame_id)) {
         landmark_ids.emplace_back(k);
-      } else if (lost_landmarks && lost_landmarks->count(k)) {
+      } else if (host_is_active && lost_landmarks &&
+                 lost_landmarks->count(k)) {
         landmark_ids.emplace_back(k);
       }
     } else {

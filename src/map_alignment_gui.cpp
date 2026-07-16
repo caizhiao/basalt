@@ -11,6 +11,7 @@ https://gitlab.com/VladyslavUsenko/basalt.git
 #include <mcap/reader.hpp>
 
 #include <CLI/CLI.hpp>
+#include <fmt/format.h>
 #include <nlohmann/json.hpp>
 
 #include <opencv2/imgproc.hpp>
@@ -25,6 +26,7 @@ https://gitlab.com/VladyslavUsenko/basalt.git
 #include <basalt/utils/filesystem.h>
 #include <basalt/utils/mapper_trajectory.h>
 #include <basalt/utils/time_sync.h>
+#include <basalt/utils/trajectory_smoothness.h>
 #include <basalt/utils/vis_utils.h>
 
 #include <algorithm>
@@ -86,12 +88,17 @@ const std::array<size_t, kNumCameras> kDisplayOrder = {kLeftFront, kRightFront,
 
 struct Options {
   std::string alignment_dir;
+  std::string trajectory_path;
   std::string mcap_path;
+  std::string sensor_group;
   std::string sync_json_path;
   std::string cache_dir;
   double image_scale = 0.25;
   size_t frame_cache_size = 32;
   double max_sync_delta_ms = 50.0;
+  double translation_jump_threshold_m = 0.03;
+  double rotation_jump_threshold_deg = 3.0;
+  double max_dt_factor = 1.5;
   bool validate_only = false;
 };
 
@@ -1292,6 +1299,152 @@ class DecodeWorker {
   std::thread thread_;
 };
 
+
+struct VioFrameSet {
+  size_t timeline_index = 0;
+  size_t image_index = 0;
+  int64_t t_ns = 0;
+  std::array<cv::Mat, 2> images;
+};
+
+class VioDecodeWorker {
+ public:
+  VioDecodeWorker(
+      const std::array<fs::path, kNumCameras>& paths,
+      const std::array<std::vector<int64_t>, kNumCameras>& timestamps,
+      const std::array<size_t, 2>& cameras, std::vector<size_t> timeline,
+      double scale, size_t cache_size,
+      const std::array<bool, 2>& dual_fisheye_groups)
+      : timestamps_(timestamps),
+        cameras_(cameras),
+        timeline_(std::move(timeline)),
+        scale_(scale),
+        cache_size_(cache_size) {
+    const size_t group = cameras_[0] < 2 ? 0 : 1;
+    for (size_t slot = 0; slot < cameras_.size(); ++slot) {
+      const size_t camera = cameras_[slot];
+      const bool is_back = camera == kLeftBack || camera == kRightBack;
+      const int crop_half =
+          dual_fisheye_groups[group] ? (is_back ? 0 : 1) : -1;
+      decoders_[slot] =
+          std::make_unique<StreamDecoder>(paths[camera], crop_half);
+    }
+    thread_ = std::thread(&VioDecodeWorker::run, this);
+  }
+
+  ~VioDecodeWorker() {
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      stop_ = true;
+      ++generation_;
+    }
+    condition_.notify_one();
+    if (thread_.joinable()) thread_.join();
+  }
+
+  void request(size_t timeline_index) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    requested_index_ = std::min(timeline_index, timeline_.size() - 1);
+    ++generation_;
+    loading_ = true;
+    condition_.notify_one();
+  }
+
+  std::shared_ptr<const VioFrameSet> latest() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return latest_;
+  }
+
+  bool loading() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return loading_;
+  }
+
+  std::string error() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return error_;
+  }
+
+ private:
+  void run() {
+    uint64_t handled_generation = 0;
+    while (true) {
+      size_t request = 0;
+      uint64_t generation = 0;
+      {
+        std::unique_lock<std::mutex> lock(mutex_);
+        condition_.wait(
+            lock, [&]() { return stop_ || generation_ != handled_generation; });
+        if (stop_) return;
+        request = requested_index_;
+        generation = generation_;
+        handled_generation = generation;
+        const auto cached = cache_.find(request);
+        if (cached != cache_.end()) {
+          latest_ = cached->second;
+          loading_ = false;
+          continue;
+        }
+      }
+
+      auto cancelled = [&]() {
+        std::lock_guard<std::mutex> lock(mutex_);
+        return stop_ || generation_ != generation;
+      };
+      try {
+        auto frames = std::make_shared<VioFrameSet>();
+        frames->timeline_index = request;
+        frames->image_index = timeline_[request];
+        frames->t_ns = timestamps_[cameras_[0]][frames->image_index];
+        for (size_t slot = 0; slot < cameras_.size(); ++slot) {
+          frames->images[slot] = decoders_[slot]->decode(
+              frames->image_index, scale_, cancelled);
+          if (frames->images[slot].empty()) break;
+        }
+        if (cancelled() || frames->images.back().empty()) continue;
+
+        std::lock_guard<std::mutex> lock(mutex_);
+        cache_[request] = frames;
+        cache_order_.push_back(request);
+        while (cache_order_.size() > cache_size_) {
+          const size_t oldest = cache_order_.front();
+          cache_order_.pop_front();
+          if (oldest != request) cache_.erase(oldest);
+        }
+        if (generation_ == generation) {
+          latest_ = frames;
+          loading_ = false;
+          error_.clear();
+        }
+      } catch (const std::exception& error) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (generation_ == generation) {
+          error_ = error.what();
+          loading_ = false;
+        }
+      }
+    }
+  }
+
+  const std::array<std::vector<int64_t>, kNumCameras>& timestamps_;
+  std::array<size_t, 2> cameras_;
+  std::vector<size_t> timeline_;
+  double scale_ = 0.25;
+  size_t cache_size_ = 32;
+  std::array<std::unique_ptr<StreamDecoder>, 2> decoders_;
+  mutable std::mutex mutex_;
+  std::condition_variable condition_;
+  bool stop_ = false;
+  bool loading_ = false;
+  size_t requested_index_ = 0;
+  uint64_t generation_ = 0;
+  std::unordered_map<size_t, std::shared_ptr<VioFrameSet>> cache_;
+  std::deque<size_t> cache_order_;
+  std::shared_ptr<VioFrameSet> latest_;
+  std::string error_;
+  std::thread thread_;
+};
+
 void drawTrajectoryHistory(const basalt::PoseTrajectory& trajectory, size_t end,
                            size_t history_length,
                            const std::array<uint8_t, 3>& color, float width) {
@@ -1620,6 +1773,504 @@ void validateDecode(
             << std::setprecision(3) << max_delta_ms << " ms" << std::endl;
 }
 
+
+std::array<size_t, 2> vioGroupCameras(const std::string& sensor_group) {
+  if (sensor_group == "left") return {kLeftFront, kLeftBack};
+  if (sensor_group == "right") return {kRightFront, kRightBack};
+  throw std::runtime_error("--sensor-group must be left or right");
+}
+
+std::vector<size_t> buildVioTimeline(
+    const basalt::PoseTrajectory& trajectory,
+    const std::vector<int64_t>& image_timestamps) {
+  if (image_timestamps.empty()) {
+    throw std::runtime_error("selected camera group has no image timestamps");
+  }
+  std::vector<size_t> timeline;
+  timeline.reserve(trajectory.size());
+  for (const basalt::TimedPose& pose : trajectory) {
+    if (pose.t_ns < image_timestamps.front() ||
+        pose.t_ns > image_timestamps.back()) {
+      continue;
+    }
+    const size_t image_index = nearestTimestamp(image_timestamps, pose.t_ns);
+    if (timeline.empty() || timeline.back() != image_index) {
+      timeline.push_back(image_index);
+    }
+  }
+  if (timeline.empty()) {
+    throw std::runtime_error(
+        "trajectory and selected camera group have no common time range");
+  }
+  return timeline;
+}
+
+size_t nearestPoseIndex(const basalt::PoseTrajectory& trajectory,
+                        int64_t t_ns) {
+  const auto upper =
+      std::lower_bound(trajectory.begin(), trajectory.end(), t_ns,
+                       [](const basalt::TimedPose& pose, int64_t timestamp) {
+                         return pose.t_ns < timestamp;
+                       });
+  if (upper == trajectory.begin()) return 0;
+  if (upper == trajectory.end()) return trajectory.size() - 1;
+  const size_t next =
+      static_cast<size_t>(upper - trajectory.begin());
+  return timestampDistance(trajectory[next - 1].t_ns, t_ns) <=
+                 timestampDistance(trajectory[next].t_ns, t_ns)
+             ? next - 1
+             : next;
+}
+
+std::vector<size_t> smoothnessJumpIndices(
+    const basalt::TrajectorySmoothnessSeries& smoothness,
+    double translation_threshold_m, double rotation_threshold_deg) {
+  std::vector<size_t> result;
+  for (size_t i = 0; i < smoothness.valid.size(); ++i) {
+    if (!smoothness.valid[i]) continue;
+    if (smoothness.translation_residual_m[i] > translation_threshold_m ||
+        smoothness.rotation_residual_deg[i] > rotation_threshold_deg) {
+      result.push_back(i);
+    }
+  }
+  return result;
+}
+
+size_t nearestVioTimelineIndex(const std::vector<int64_t>& image_timestamps,
+                               const std::vector<size_t>& timeline,
+                               int64_t t_ns) {
+  auto upper = std::lower_bound(
+      timeline.begin(), timeline.end(), t_ns,
+      [&](size_t image_index, int64_t timestamp) {
+        return image_timestamps[image_index] < timestamp;
+      });
+  if (upper == timeline.begin()) return 0;
+  if (upper == timeline.end()) return timeline.size() - 1;
+  const size_t next = static_cast<size_t>(upper - timeline.begin());
+  return timestampDistance(image_timestamps[timeline[next - 1]], t_ns) <=
+                 timestampDistance(image_timestamps[timeline[next]], t_ns)
+             ? next - 1
+             : next;
+}
+
+void drawVioTrajectory(
+    const basalt::PoseTrajectory& trajectory,
+    const basalt::TrajectorySmoothnessSeries& smoothness, size_t current_pose,
+    size_t history_length, double translation_threshold_m,
+    double rotation_threshold_deg, float line_width) {
+  glLineWidth(std::max(1.0f, line_width * 0.5f));
+  glColor4f(0.35f, 0.45f, 0.60f, 0.55f);
+  glBegin(GL_LINE_STRIP);
+  for (const auto& pose : trajectory) {
+    const Eigen::Vector3d& p = pose.T_w_i.translation();
+    glVertex3d(p.x(), p.y(), p.z());
+  }
+  glEnd();
+
+  const size_t history_end = std::min(current_pose + 1, trajectory.size());
+  const size_t history_begin =
+      history_end > history_length ? history_end - history_length : 0;
+  glLineWidth(line_width);
+  glColor3ub(40, 160, 255);
+  glBegin(GL_LINE_STRIP);
+  for (size_t i = history_begin; i < history_end; ++i) {
+    const Eigen::Vector3d& p = trajectory[i].T_w_i.translation();
+    glVertex3d(p.x(), p.y(), p.z());
+  }
+  glEnd();
+
+  glLineWidth(std::max(2.0f, line_width));
+  glPointSize(std::max(7.0f, line_width + 5.0f));
+  for (size_t i = 1; i + 1 < trajectory.size(); ++i) {
+    if (!smoothness.valid[i]) continue;
+    const bool translation_jump =
+        smoothness.translation_residual_m[i] > translation_threshold_m;
+    const bool rotation_jump =
+        smoothness.rotation_residual_deg[i] > rotation_threshold_deg;
+    if (!translation_jump && !rotation_jump) continue;
+    if (translation_jump && rotation_jump) {
+      glColor3ub(255, 220, 30);
+    } else if (translation_jump) {
+      glColor3ub(255, 50, 40);
+    } else {
+      glColor3ub(220, 60, 255);
+    }
+    glBegin(GL_LINES);
+    for (const size_t neighbor : {i - 1, i}) {
+      const Eigen::Vector3d& a = trajectory[neighbor].T_w_i.translation();
+      const Eigen::Vector3d& b = trajectory[neighbor + 1].T_w_i.translation();
+      glVertex3d(a.x(), a.y(), a.z());
+      glVertex3d(b.x(), b.y(), b.z());
+    }
+    glEnd();
+    const Eigen::Vector3d& p = trajectory[i].T_w_i.translation();
+    glBegin(GL_POINTS);
+    glVertex3d(p.x(), p.y(), p.z());
+    glEnd();
+  }
+
+  const Sophus::SE3d& current = trajectory[current_pose].T_w_i;
+  pangolin::glDrawAxis(current.matrix(), 0.12);
+  const std::array<uint8_t, 3> current_color{40, 255, 120};
+  render_camera(current.matrix(), 2.0f, current_color.data(), 0.08f);
+}
+
+void validateVioDecode(
+    PlaybackCache& cache, const basalt::PoseTrajectory& trajectory,
+    const std::array<size_t, 2>& cameras,
+    const std::vector<size_t>& timeline, double scale, size_t cache_size,
+    double max_image_delta_ms) {
+  VioDecodeWorker worker(cache.streamPaths(), cache.timestamps(), cameras,
+                         timeline, scale, cache_size,
+                         cache.dualFisheyeGroups());
+  const size_t count = std::min<size_t>(60, timeline.size());
+  std::array<cv::Mat, 2> first_images;
+  std::array<bool, 2> changed{};
+  uint64_t max_delta_ns = 0;
+  for (size_t i = 0; i < count; ++i) {
+    worker.request(i);
+    const auto deadline = std::chrono::steady_clock::now() +
+                          (i == 0 ? std::chrono::seconds(60)
+                                  : std::chrono::seconds(10));
+    std::shared_ptr<const VioFrameSet> frames;
+    while (std::chrono::steady_clock::now() < deadline) {
+      frames = worker.latest();
+      if (frames && frames->timeline_index == i && !worker.loading()) break;
+      const std::string error = worker.error();
+      if (!error.empty()) throw std::runtime_error(error);
+      std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    }
+    if (!frames || frames->timeline_index != i || worker.loading()) {
+      throw std::runtime_error("timed out validating VIO playback frame " +
+                               std::to_string(i));
+    }
+    const size_t pose_index = nearestPoseIndex(trajectory, frames->t_ns);
+    max_delta_ns = std::max(
+        max_delta_ns,
+        timestampDistance(trajectory[pose_index].t_ns, frames->t_ns));
+    for (size_t slot = 0; slot < 2; ++slot) {
+      if (i == 0) {
+        first_images[slot] = frames->images[slot].clone();
+      } else if (!changed[slot] &&
+                 cv::norm(first_images[slot], frames->images[slot],
+                          cv::NORM_L1) > 0.0) {
+        changed[slot] = true;
+      }
+    }
+  }
+  for (size_t slot = 0; slot < 2; ++slot) {
+    if (!changed[slot]) {
+      throw std::runtime_error("decoded VIO camera image did not change");
+    }
+  }
+  const double max_delta_ms = static_cast<double>(max_delta_ns) * 1e-6;
+  if (max_delta_ms > max_image_delta_ms) {
+    throw std::runtime_error(
+        "trajectory/image synchronization exceeds threshold: " +
+        std::to_string(max_delta_ms) + " ms");
+  }
+  std::cout << "Validated " << count << " VIO frame sets, max trajectory/image "
+            << std::fixed << std::setprecision(3) << max_delta_ms << " ms"
+            << std::endl;
+}
+
+int runVioTrajectoryGui(
+    const Options& options, const basalt::PoseTrajectory& trajectory,
+    const basalt::TrajectorySmoothnessSeries& smoothness,
+    PlaybackCache& cache, const std::array<size_t, 2>& cameras,
+    const std::vector<size_t>& timeline) {
+  const auto& image_timestamps = cache.timestamps()[cameras[0]];
+  VioDecodeWorker worker(cache.streamPaths(), cache.timestamps(), cameras,
+                         timeline, options.image_scale,
+                         options.frame_cache_size, cache.dualFisheyeGroups());
+  worker.request(0);
+
+  pangolin::DataLog translation_log;
+  pangolin::DataLog rotation_log;
+  for (size_t i = 0; i < trajectory.size(); ++i) {
+    const float translation_cm =
+        smoothness.valid[i]
+            ? static_cast<float>(100.0 * smoothness.translation_residual_m[i])
+            : std::numeric_limits<float>::quiet_NaN();
+    const float rotation_deg =
+        smoothness.valid[i]
+            ? static_cast<float>(smoothness.rotation_residual_deg[i])
+            : std::numeric_limits<float>::quiet_NaN();
+    translation_log.Log(
+        std::vector<float>{static_cast<float>(smoothness.elapsed_s[i]),
+                           translation_cm});
+    rotation_log.Log(
+        std::vector<float>{static_cast<float>(smoothness.elapsed_s[i]),
+                           rotation_deg});
+  }
+
+  const auto translation_stats = basalt::trajectoryMetricStatistics(
+      smoothness.translation_residual_m, smoothness.valid);
+  const auto rotation_stats = basalt::trajectoryMetricStatistics(
+      smoothness.rotation_residual_deg, smoothness.valid);
+
+  pangolin::CreateWindowAndBind("Basalt VIO Trajectory Smoothness", 1920, 1080);
+  glEnable(GL_DEPTH_TEST);
+  glEnable(GL_BLEND);
+  glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+
+  constexpr int kUiWidth = 270;
+  pangolin::CreatePanel("ui").SetBounds(
+      0.0, 1.0, 0.0, pangolin::Attach::Pix(kUiWidth));
+  pangolin::Var<bool> play("ui.play", false, true);
+  pangolin::Var<int> frame("ui.frame", 0, 0,
+                           static_cast<int>(timeline.size() - 1));
+  pangolin::Var<double> speed("ui.speed", 1.0, 0.25, 4.0);
+  pangolin::Var<double> translation_threshold(
+      "ui.translation_jump_m", options.translation_jump_threshold_m, 0.001,
+      0.20);
+  pangolin::Var<double> rotation_threshold(
+      "ui.rotation_jump_deg", options.rotation_jump_threshold_deg, 0.1, 15.0);
+  pangolin::Var<int> history_frames(
+      "ui.history_frames", 180, 2,
+      static_cast<int>(trajectory.size()));
+  pangolin::Var<double> line_width("ui.line_width", 3.0, 1.0, 8.0);
+  pangolin::Var<bool> follow_pose("ui.follow_pose", false, true);
+  pangolin::Var<bool> show_origin("ui.show_origin", true, true);
+  pangolin::Var<std::string> timestamp_text("ui.timestamp", "loading");
+  pangolin::Var<std::string> residual_text("ui.residual", "loading");
+  pangolin::Var<std::string> jump_text("ui.jump", "loading");
+  pangolin::Var<std::string> stats_text(
+      "ui.statistics",
+      fmt::format("P95 {:.2f}cm/{:.2f}deg P99 {:.2f}cm/{:.2f}deg",
+                  100.0 * translation_stats.p95, rotation_stats.p95,
+                  100.0 * translation_stats.p99, rotation_stats.p99));
+  pangolin::Var<std::string> sync_text("ui.image_delta", "loading");
+  pangolin::Var<std::string> status_text("ui.status", "loading");
+
+  auto jumpTimeline = [&](bool forward) {
+    const std::vector<size_t> jumps = smoothnessJumpIndices(
+        smoothness, double(translation_threshold), double(rotation_threshold));
+    if (jumps.empty()) return static_cast<size_t>(int(frame));
+    const int64_t current_t = image_timestamps[timeline[int(frame)]];
+    size_t pose_index = jumps.front();
+    if (forward) {
+      const auto next = std::upper_bound(
+          jumps.begin(), jumps.end(), current_t,
+          [&](int64_t timestamp, size_t index) {
+            return timestamp < trajectory[index].t_ns;
+          });
+      pose_index = next == jumps.end() ? jumps.front() : *next;
+    } else {
+      const auto next = std::lower_bound(
+          jumps.begin(), jumps.end(), current_t,
+          [&](size_t index, int64_t timestamp) {
+            return trajectory[index].t_ns < timestamp;
+          });
+      pose_index =
+          next == jumps.begin() ? jumps.back() : *std::prev(next);
+    }
+    return nearestVioTimelineIndex(image_timestamps, timeline,
+                                   trajectory[pose_index].t_ns);
+  };
+
+  using Button = pangolin::Var<std::function<void(void)>>;
+  Button previous("ui.previous", [&]() {
+    play = false;
+    frame = std::max(0, int(frame) - 1);
+  });
+  Button next("ui.next", [&]() {
+    play = false;
+    frame = std::min(static_cast<int>(timeline.size() - 1), int(frame) + 1);
+  });
+  Button previous_jump("ui.previous_jump", [&]() {
+    play = false;
+    frame = static_cast<int>(jumpTimeline(false));
+  });
+  Button next_jump("ui.next_jump", [&]() {
+    play = false;
+    frame = static_cast<int>(jumpTimeline(true));
+  });
+
+  pangolin::OpenGlRenderState camera(
+      pangolin::ProjectionMatrix(900, 800, 600, 600, 450, 400, 0.01, 10000),
+      pangolin::ModelViewLookAt(-4, -7, -5, 0, 0, 0, pangolin::AxisZ));
+  pangolin::View& display3d =
+      pangolin::CreateDisplay()
+          .SetBounds(0.0, 1.0, pangolin::Attach::Pix(kUiWidth), 0.62)
+          .SetHandler(new pangolin::Handler3D(camera));
+  pangolin::View& image_grid =
+      pangolin::CreateDisplay()
+          .SetBounds(0.55, 1.0, 0.62, 1.0)
+          .SetLayout(pangolin::LayoutEqual);
+  pangolin::View& translation_plot_display =
+      pangolin::CreateDisplay().SetBounds(0.275, 0.55, 0.62, 1.0);
+  pangolin::View& rotation_plot_display =
+      pangolin::CreateDisplay().SetBounds(0.0, 0.275, 0.62, 1.0);
+
+  const double duration_s = smoothness.elapsed_s.back();
+  auto translation_plotter = std::make_unique<pangolin::Plotter>(
+      &translation_log, 0.0, duration_s, 0.0,
+      std::max(5.0, 110.0 * translation_stats.max), 1.0, 1.0);
+  auto rotation_plotter = std::make_unique<pangolin::Plotter>(
+      &rotation_log, 0.0, duration_s, 0.0,
+      std::max(5.0, 1.1 * rotation_stats.max), 1.0, 1.0);
+  translation_plotter->AddSeries("$0", "$1", pangolin::DrawingModeLine,
+                                 pangolin::Colour::Red(),
+                                 "translation residual cm");
+  rotation_plotter->AddSeries("$0", "$1", pangolin::DrawingModeLine,
+                              pangolin::Colour::Green(),
+                              "rotation residual deg");
+  translation_plot_display.AddDisplay(*translation_plotter);
+  rotation_plot_display.AddDisplay(*rotation_plotter);
+
+  std::array<std::shared_ptr<pangolin::ImageView>, 2> image_views;
+  const std::array<std::string, 2> labels = {
+      options.sensor_group + " Front", options.sensor_group + " Back"};
+  for (size_t slot = 0; slot < 2; ++slot) {
+    image_views[slot] = std::make_shared<pangolin::ImageView>();
+    image_grid.AddDisplay(*image_views[slot]);
+    image_views[slot]->extern_draw_function =
+        [&, slot](pangolin::View&) {
+          glColor3f(1.0f, 1.0f, 0.0f);
+          pangolin::default_font()
+              .Text("%s", labels[slot].c_str())
+              .Draw(12, 24);
+        };
+  }
+
+  size_t requested_index = std::numeric_limits<size_t>::max();
+  size_t committed_index = std::numeric_limits<size_t>::max();
+  bool playback_timing_valid = false;
+  double last_speed = double(speed);
+  std::chrono::steady_clock::time_point next_frame_due;
+
+  while (!pangolin::ShouldQuit()) {
+    const auto now = std::chrono::steady_clock::now();
+    const size_t selected = static_cast<size_t>(int(frame));
+    if (selected != requested_index) {
+      requested_index = selected;
+      playback_timing_valid = false;
+      worker.request(selected);
+    }
+
+    const std::shared_ptr<const VioFrameSet> frames = worker.latest();
+    if (frames && frames->timeline_index == requested_index &&
+        frames->timeline_index != committed_index) {
+      committed_index = frames->timeline_index;
+      for (size_t slot = 0; slot < 2; ++slot) {
+        setImage(image_views[slot], frames->images[slot]);
+      }
+      timestamp_text = secondsString(frames->t_ns);
+    }
+
+    const double current_speed = double(speed);
+    if (play.GuiChanged() || current_speed != last_speed) {
+      playback_timing_valid = false;
+      last_speed = current_speed;
+    }
+    if (!play) playback_timing_valid = false;
+    if (play && committed_index != std::numeric_limits<size_t>::max() &&
+        committed_index == requested_index && !worker.loading()) {
+      if (committed_index + 1 >= timeline.size()) {
+        play = false;
+      } else {
+        const auto frame_duration = [&](size_t from) {
+          const int64_t t0 = image_timestamps[timeline[from]];
+          const int64_t t1 = image_timestamps[timeline[from + 1]];
+          return std::chrono::duration_cast<
+              std::chrono::steady_clock::duration>(
+              std::chrono::duration<double>(
+                  static_cast<double>(t1 - t0) * 1e-9 / current_speed));
+        };
+        if (!playback_timing_valid) {
+          next_frame_due = now + frame_duration(committed_index);
+          playback_timing_valid = true;
+        }
+        if (now >= next_frame_due) {
+          frame = static_cast<int>(committed_index + 1);
+          playback_timing_valid = false;
+        }
+      }
+    }
+
+    const size_t display_index =
+        committed_index == std::numeric_limits<size_t>::max() ? 0
+                                                              : committed_index;
+    const int64_t current_t_ns = image_timestamps[timeline[display_index]];
+    const size_t pose_index = nearestPoseIndex(trajectory, current_t_ns);
+    const uint64_t image_delta_ns =
+        timestampDistance(trajectory[pose_index].t_ns, current_t_ns);
+    const bool translation_jump =
+        smoothness.valid[pose_index] &&
+        smoothness.translation_residual_m[pose_index] >
+            double(translation_threshold);
+    const bool rotation_jump =
+        smoothness.valid[pose_index] &&
+        smoothness.rotation_residual_deg[pose_index] >
+            double(rotation_threshold);
+    const std::vector<size_t> jumps = smoothnessJumpIndices(
+        smoothness, double(translation_threshold), double(rotation_threshold));
+    const auto jump_it =
+        std::lower_bound(jumps.begin(), jumps.end(), pose_index);
+    const size_t jump_number =
+        jump_it != jumps.end() && *jump_it == pose_index
+            ? static_cast<size_t>(jump_it - jumps.begin()) + 1
+            : 0;
+
+    if (smoothness.valid[pose_index]) {
+      residual_text = fmt::format(
+          "{:.2f} cm / {:.2f} deg",
+          100.0 * smoothness.translation_residual_m[pose_index],
+          smoothness.rotation_residual_deg[pose_index]);
+    } else {
+      residual_text = "invalid/gap";
+    }
+    if (translation_jump && rotation_jump) {
+      jump_text = fmt::format("BOTH {}/{}", jump_number, jumps.size());
+    } else if (translation_jump) {
+      jump_text = fmt::format("TRANSLATION {}/{}", jump_number, jumps.size());
+    } else if (rotation_jump) {
+      jump_text = fmt::format("ROTATION {}/{}", jump_number, jumps.size());
+    } else {
+      jump_text = fmt::format("normal ({} jumps)", jumps.size());
+    }
+    const double image_delta_ms = static_cast<double>(image_delta_ns) * 1e-6;
+    sync_text = fmt::format(
+        "{:.2f} ms{}", image_delta_ms,
+        image_delta_ms > options.max_sync_delta_ms ? " UNSYNC" : "");
+
+    const std::string decode_error = worker.error();
+    status_text = decode_error.empty()
+                      ? (worker.loading() ? "seeking" : "ready")
+                      : decode_error;
+
+    translation_plotter->ClearMarkers();
+    rotation_plotter->ClearMarkers();
+    const double elapsed_s = smoothness.elapsed_s[pose_index];
+    translation_plotter->AddMarker(
+        pangolin::Marker::Vertical, elapsed_s, pangolin::Marker::Equal,
+        pangolin::Colour::White());
+    translation_plotter->AddMarker(
+        pangolin::Marker::Horizontal, 100.0 * double(translation_threshold),
+        pangolin::Marker::Equal, pangolin::Colour::Red());
+    rotation_plotter->AddMarker(
+        pangolin::Marker::Vertical, elapsed_s, pangolin::Marker::Equal,
+        pangolin::Colour::White());
+    rotation_plotter->AddMarker(
+        pangolin::Marker::Horizontal, double(rotation_threshold),
+        pangolin::Marker::Equal, pangolin::Colour::Red());
+
+    glClearColor(0.08f, 0.08f, 0.10f, 1.0f);
+    glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+    display3d.Activate(camera);
+    if (follow_pose) camera.Follow(trajectory[pose_index].T_w_i.matrix());
+    drawVioTrajectory(
+        trajectory, smoothness, pose_index,
+        static_cast<size_t>(int(history_frames)),
+        double(translation_threshold), double(rotation_threshold),
+        static_cast<float>(double(line_width)));
+    if (show_origin) pangolin::glDrawAxis(Sophus::SE3d().matrix(), 0.5);
+    pangolin::FinishFrame();
+  }
+  return 0;
+}
+
 int runGui(
     const Options& options, const AlignmentData& alignment,
     PlaybackCache& cache,
@@ -1876,7 +2527,7 @@ int runGui(
 
 }  // namespace
 
-int main(int argc, char** argv) {
+int alignmentMain(int argc, char** argv) {
   Options options;
   CLI::App app{
       "Visualize aligned Basalt trajectories, map points, and four X3 cameras"};
@@ -1935,4 +2586,108 @@ int main(int argc, char** argv) {
     std::cerr << "Map alignment GUI failed: " << error.what() << std::endl;
     return 1;
   }
+}
+
+
+int vioTrajectoryMain(int argc, char** argv) {
+  Options options;
+  CLI::App app{
+      "Visualize one Basalt VIO trajectory with synchronized X3 images and "
+      "smoothness diagnostics"};
+  app.add_option("--trajectory", options.trajectory_path,
+                 "TUM VIO trajectory file")
+      ->required();
+  app.add_option("--mcap", options.mcap_path)->required();
+  app.add_option("--sensor-group", options.sensor_group,
+                 "X3 image sensor group: left or right")
+      ->required();
+  app.add_option("--cache-dir", options.cache_dir);
+  app.add_option("--image-scale", options.image_scale)
+      ->check(CLI::Range(0.01, 1.0));
+  app.add_option("--frame-cache-size", options.frame_cache_size)
+      ->check(CLI::Range(size_t(1), size_t(512)));
+  app.add_option("--max-image-delta-ms", options.max_sync_delta_ms)
+      ->check(CLI::PositiveNumber);
+  app.add_option("--translation-jump-threshold-m",
+                 options.translation_jump_threshold_m)
+      ->check(CLI::PositiveNumber);
+  app.add_option("--rotation-jump-threshold-deg",
+                 options.rotation_jump_threshold_deg)
+      ->check(CLI::PositiveNumber);
+  app.add_option("--max-dt-factor", options.max_dt_factor)
+      ->check(CLI::Range(1.000001, 100.0));
+  app.add_flag("--validate-only", options.validate_only);
+  try {
+    app.parse(argc, argv);
+  } catch (const CLI::ParseError& error) {
+    return app.exit(error);
+  }
+
+  try {
+    std::transform(options.sensor_group.begin(), options.sensor_group.end(),
+                   options.sensor_group.begin(), [](unsigned char c) {
+                     return static_cast<char>(std::tolower(c));
+                   });
+    const std::array<size_t, 2> cameras =
+        vioGroupCameras(options.sensor_group);
+    const basalt::PoseTrajectory trajectory =
+        basalt::loadTumTrajectory(options.trajectory_path);
+    const basalt::TrajectorySmoothnessSeries smoothness =
+        basalt::analyzeTrajectorySmoothness(trajectory, options.max_dt_factor);
+    const auto translation_stats = basalt::trajectoryMetricStatistics(
+        smoothness.translation_residual_m, smoothness.valid);
+    const auto rotation_stats = basalt::trajectoryMetricStatistics(
+        smoothness.rotation_residual_deg, smoothness.valid);
+    const std::vector<size_t> jumps = smoothnessJumpIndices(
+        smoothness, options.translation_jump_threshold_m,
+        options.rotation_jump_threshold_deg);
+
+    std::cout << "Trajectory: " << trajectory.size() << " poses, "
+              << smoothness.elapsed_s.back() << " s, nominal dt "
+              << smoothness.nominal_dt_s << " s, valid samples "
+              << translation_stats.count << std::endl;
+    std::cout << "Translation residual: P95=" << translation_stats.p95
+              << " m P99=" << translation_stats.p99
+              << " m max=" << translation_stats.max << " m" << std::endl;
+    std::cout << "Rotation residual: P95=" << rotation_stats.p95
+              << " deg P99=" << rotation_stats.p99
+              << " deg max=" << rotation_stats.max << " deg" << std::endl;
+    std::cout << "Jump samples: " << jumps.size() << " at thresholds "
+              << options.translation_jump_threshold_m << " m / "
+              << options.rotation_jump_threshold_deg << " deg" << std::endl;
+
+    PlaybackCache cache(options.cache_dir, fs::path(options.mcap_path));
+    cache.prepare();
+    if (cache.timestamps()[cameras[0]] !=
+        cache.timestamps()[cameras[1]]) {
+      throw std::runtime_error(options.sensor_group +
+                               " front/back timestamps are not identical");
+    }
+    const std::vector<size_t> timeline =
+        buildVioTimeline(trajectory, cache.timestamps()[cameras[0]]);
+    std::cout << "Selected " << options.sensor_group << " image group: "
+              << timeline.size() << " frames in trajectory time range"
+              << std::endl;
+
+    if (options.validate_only) {
+      validateVioDecode(cache, trajectory, cameras, timeline,
+                        options.image_scale, options.frame_cache_size,
+                        options.max_sync_delta_ms);
+      std::cout << "VIO trajectory GUI validation succeeded" << std::endl;
+      return 0;
+    }
+    return runVioTrajectoryGui(options, trajectory, smoothness, cache, cameras,
+                               timeline);
+  } catch (const std::exception& error) {
+    std::cerr << "VIO trajectory GUI failed: " << error.what() << std::endl;
+    return 1;
+  }
+}
+
+int main(int argc, char** argv) {
+#ifdef BASALT_VIO_TRAJECTORY_GUI_ONLY
+  return vioTrajectoryMain(argc, argv);
+#else
+  return alignmentMain(argc, argv);
+#endif
 }

@@ -97,6 +97,49 @@ class TrajectorySmoothnessTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "not synchronized"):
             smoothness.analyze_trajectories(vio, mapper)
 
+    def test_allows_only_constant_timestamp_offset_when_requested(self):
+        vio = make_trajectory(np.arange(10) * 0.1)
+        mapper = make_trajectory(np.arange(10) * 0.1)
+        mapper.t_ns += 5_000_000
+
+        summary, _, _, _ = smoothness.analyze_trajectories(
+            vio, mapper, allow_constant_timestamp_offset=True
+        )
+        self.assertEqual(
+            summary["data_quality"]["constant_timestamp_offset_ns"], 5_000_000
+        )
+
+        mapper.t_ns[5] += 2000
+        with self.assertRaisesRegex(ValueError, "not synchronized"):
+            smoothness.analyze_trajectories(
+                vio, mapper, allow_constant_timestamp_offset=True
+            )
+
+    def test_jump_statistics_count_samples_and_clusters(self):
+        stats = smoothness.jump_statistics(
+            np.array([0.0, 0.04, 0.05, 0.0, 0.04]),
+            np.array([0.0, 0.0, 4.0, 0.0, 0.0]),
+            np.ones(5, dtype=bool),
+            0.03,
+            3.0,
+        )
+
+        self.assertEqual(stats["translation"]["sample_count"], 3)
+        self.assertEqual(stats["translation"]["cluster_count"], 2)
+        self.assertEqual(stats["union"]["max_cluster_length"], 2)
+
+    def test_partial_overlap_aligns_extra_initial_samples(self):
+        vio = make_trajectory(np.arange(2, 12) * 0.1)
+        mapper = make_trajectory(np.arange(12) * 0.1)
+
+        summary, _, _, _ = smoothness.analyze_trajectories(
+            vio, mapper, allow_partial_overlap=True
+        )
+
+        self.assertEqual(summary["data_quality"]["input_vio_sample_count"], 10)
+        self.assertEqual(summary["data_quality"]["input_mapper_sample_count"], 12)
+        self.assertEqual(summary["data_quality"]["overlap_sample_count"], 10)
+
     def test_tum_loader_validates_timestamp_and_quaternion(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "bad.txt"

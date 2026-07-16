@@ -134,7 +134,8 @@ const static signed char pattern_31_y_b[256] = {
     -11};
 
 void detectKeypointsMapping(const basalt::Image<const uint16_t>& img_raw,
-                            KeypointsData& kd, int num_features) {
+                            KeypointsData& kd, int num_features,
+                            const FeatureMask* mask, size_t cam_id) {
   cv::Mat image(img_raw.h, img_raw.w, CV_8U);
 
   uint8_t* dst = image.ptr();
@@ -152,7 +153,9 @@ void detectKeypointsMapping(const basalt::Image<const uint16_t>& img_raw,
   kd.corner_descriptors.clear();
 
   for (size_t i = 0; i < points.size(); i++) {
-    if (img_raw.InBounds(points[i].x, points[i].y, EDGE_THRESHOLD)) {
+    if (img_raw.InBounds(points[i].x, points[i].y, EDGE_THRESHOLD) &&
+        (!mask || !mask->excludes(cam_id, points[i].x, points[i].y, img_raw.w,
+                                  img_raw.h))) {
       kd.corners.emplace_back(points[i].x, points[i].y);
     }
   }
@@ -161,7 +164,8 @@ void detectKeypointsMapping(const basalt::Image<const uint16_t>& img_raw,
 void detectKeypoints(
     const basalt::Image<const uint16_t>& img_raw, KeypointsData& kd,
     int PATCH_SIZE, int num_points_cell,
-    const Eigen::aligned_vector<Eigen::Vector2d>& current_points) {
+    const Eigen::aligned_vector<Eigen::Vector2d>& current_points,
+    const FeatureMask* mask, size_t cam_id) {
   kd.corners.clear();
   kd.corner_angles.clear();
   kd.corner_descriptors.clear();
@@ -179,6 +183,9 @@ void detectKeypoints(
   cells.setZero(img_raw.h / PATCH_SIZE + 1, img_raw.w / PATCH_SIZE + 1);
 
   for (const Eigen::Vector2d& p : current_points) {
+    if (mask && mask->excludes(cam_id, p[0], p[1], img_raw.w, img_raw.h)) {
+      continue;
+    }
     if (p[0] >= x_start && p[1] >= y_start && p[0] < x_stop + PATCH_SIZE &&
         p[1] < y_stop + PATCH_SIZE) {
       int x = (p[0] - x_start) / PATCH_SIZE;
@@ -224,7 +231,10 @@ void detectKeypoints(
         for (size_t i = 0; i < points.size() && points_added < num_points_cell;
              i++)
           if (img_raw.InBounds(x + points[i].pt.x, y + points[i].pt.y,
-                               EDGE_THRESHOLD)) {
+                               EDGE_THRESHOLD) &&
+              (!mask ||
+               !mask->excludes(cam_id, x + points[i].pt.x, y + points[i].pt.y,
+                               img_raw.w, img_raw.h))) {
             kd.corners.emplace_back(x + points[i].pt.x, y + points[i].pt.y);
             points_added++;
           }

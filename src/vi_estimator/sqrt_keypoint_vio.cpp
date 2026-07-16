@@ -40,11 +40,12 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 #include <basalt/utils/apriltag.h>
 #include <basalt/utils/apriltag_cache.h>
 #include <basalt/utils/assert.h>
+#include <basalt/utils/ba_utils.h>
+#include <basalt/utils/keypoints.h>
 #include <basalt/utils/system_utils.h>
 #include <basalt/vi_estimator/sc_ba_base.h>
 #include <basalt/utils/cast_utils.hpp>
 #include <basalt/utils/format.hpp>
-#include <basalt/utils/keypoints.h>
 #include <basalt/utils/time_utils.hpp>
 
 #include <basalt/linearization/linearization_base.hpp>
@@ -4690,6 +4691,12 @@ bool SqrtKeypointVioEstimator<Scalar_>::measure(
   std::vector<int> backend_active_by_cam(opt_flow_meas->observations.size(), 0);
   std::vector<int> connected_by_cam(opt_flow_meas->observations.size(), 0);
   std::vector<int> unconnected_by_cam(opt_flow_meas->observations.size(), 0);
+  std::vector<int> reprojection_checked_by_cam(
+      opt_flow_meas->observations.size(), 0);
+  std::vector<int> reprojection_rejected_by_cam(
+      opt_flow_meas->observations.size(), 0);
+  std::vector<std::vector<double>> predicted_reprojection_errors_by_cam(
+      opt_flow_meas->observations.size());
 
   const size_t secondary_reenable_frame =
       config.vio_no_overlap_secondary_start_frame > 0
@@ -4728,6 +4735,7 @@ bool SqrtKeypointVioEstimator<Scalar_>::measure(
     active_by_cam[i] =
         static_cast<int>(active_opt_flow_meas->observations[i].size());
 
+    std::vector<KeypointId> rejected_observations;
     for (const auto& kv_obs : active_opt_flow_meas->observations[i]) {
       int kpt_id = kv_obs.first;
 
@@ -4737,6 +4745,39 @@ bool SqrtKeypointVioEstimator<Scalar_>::measure(
         KeypointObservation<Scalar> kobs;
         kobs.kpt_id = kpt_id;
         kobs.pos = kv_obs.second.translation().cast<Scalar>();
+
+        if (config.vio_reprojection_outlier_threshold_px > 0.0 &&
+            tcid_host != tcid_target) {
+          const Keypoint<Scalar>& landmark = lmdb.getLandmark(kpt_id);
+          const PoseStateWithLin host_state =
+              getPoseStateWithLin(tcid_host.frame_id);
+          const PoseStateWithLin target_state =
+              getPoseStateWithLin(tcid_target.frame_id);
+          const SE3 T_t_h = computeRelPose<Scalar>(
+              host_state.getPose(), calib.T_i_c[tcid_host.cam_id],
+              target_state.getPose(), calib.T_i_c[tcid_target.cam_id]);
+          Vec2 residual;
+          bool projection_valid = false;
+          std::visit(
+              [&](const auto& camera) {
+                projection_valid = linearizePoint(
+                    kobs.pos, landmark, T_t_h.matrix(), camera, residual);
+              },
+              calib.intrinsics[tcid_target.cam_id].variant);
+          ++reprojection_checked_by_cam[i];
+          const double error_px = projection_valid
+                                      ? static_cast<double>(residual.norm())
+                                      : std::numeric_limits<double>::infinity();
+          if (projection_valid) {
+            predicted_reprojection_errors_by_cam[i].emplace_back(error_px);
+          }
+          if (!projection_valid ||
+              error_px > config.vio_reprojection_outlier_threshold_px) {
+            ++reprojection_rejected_by_cam[i];
+            rejected_observations.emplace_back(kpt_id);
+            continue;
+          }
+        }
 
         lmdb.addObservation(tcid_target, kobs);
         // obs[tcid_host][tcid_target].push_back(kobs);
@@ -4755,6 +4796,14 @@ bool SqrtKeypointVioEstimator<Scalar_>::measure(
         }
       }
     }
+    for (const KeypointId kpt_id : rejected_observations) {
+      active_opt_flow_meas->observations[i].erase(kpt_id);
+      if (i < active_opt_flow_meas->pyramid_levels.size()) {
+        active_opt_flow_meas->pyramid_levels[i].erase(kpt_id);
+      }
+    }
+    active_by_cam[i] =
+        static_cast<int>(active_opt_flow_meas->observations[i].size());
   }
 
   int raw_total = 0;
@@ -4783,6 +4832,20 @@ bool SqrtKeypointVioEstimator<Scalar_>::measure(
         .add(fmt::format("unconnected_keypoints_cam{}", i),
              unconnected_by_cam[i])
         .format("count");
+    stats_sums_
+        .add(fmt::format("vio_reprojection_checked_cam{}", i),
+             reprojection_checked_by_cam[i])
+        .format("count");
+    stats_sums_
+        .add(fmt::format("vio_reprojection_rejected_cam{}", i),
+             reprojection_rejected_by_cam[i])
+        .format("count");
+    if (!predicted_reprojection_errors_by_cam[i].empty()) {
+      stats_sums_
+          .add(fmt::format("vio_predicted_reprojection_p95_px_cam{}", i),
+               percentileCopy(predicted_reprojection_errors_by_cam[i], 0.95))
+          .format("px");
+    }
   }
   stats_sums_.add("raw_keypoints", raw_total).format("count");
   stats_sums_.add("active_keypoints", active_total).format("count");

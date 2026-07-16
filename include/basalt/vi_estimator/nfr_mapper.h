@@ -246,6 +246,7 @@ class NfrMapper : public ScBundleAdjustmentBase<double> {
   std::shared_ptr<HashBow<256>> hash_bow_database;
 
   VioConfig config;
+  FeatureMask feature_mask;
 
   double lambda, min_lambda, max_lambda, lambda_vee;
 };

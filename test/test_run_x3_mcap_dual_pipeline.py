@@ -1,0 +1,233 @@
+import json
+import stat
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
+import run_x3_mcap_dual_pipeline as pipeline  # noqa: E402
+
+
+class X3McapDualPipelineTest(unittest.TestCase):
+    def make_options(self, root: Path) -> pipeline.PipelineOptions:
+        dataset = root / "recording.mcap"
+        config = root / "config.json"
+        binary_dir = root / "bin"
+        dataset.touch()
+        config.write_text("{}\n", encoding="utf-8")
+        binary_dir.mkdir()
+        for name in (
+            "basalt_apriltag_cache",
+            "basalt_vio",
+            "basalt_mapper",
+            "basalt_map_align",
+        ):
+            binary = binary_dir / name
+            binary.touch()
+            binary.chmod(binary.stat().st_mode | stat.S_IXUSR)
+        return pipeline.PipelineOptions(
+            dataset_path=dataset.resolve(),
+            config_path=config.resolve(),
+            binary_dir=binary_dir.resolve(),
+            output_root=(root / "result").resolve(),
+            repo_root=root.resolve(),
+            camera_order="back,front",
+            resize_ratio=0.375,
+            downsample=2,
+            start_frame=100,
+        )
+
+    def test_create_run_directory_adds_collision_suffix(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            first = pipeline.create_run_directory(root, "20260716-123456")
+            second = pipeline.create_run_directory(root, "20260716-123456")
+
+            self.assertEqual(first.name, "20260716-123456")
+            self.assertEqual(second.name, "20260716-123456-01")
+
+    def test_commands_keep_sensor_groups_and_cache_paths_separate(self):
+        with tempfile.TemporaryDirectory() as directory:
+            options = self.make_options(Path(directory))
+            left_cache = pipeline.default_apriltag_cache_path(options, "left")
+            right_cache = pipeline.default_apriltag_cache_path(options, "right")
+
+            self.assertEqual(
+                left_cache.name,
+                "recording.apriltag_detections.x3_mcap.left."
+                "back-front.r0p375.d2.csv",
+            )
+            self.assertEqual(
+                right_cache.name,
+                "recording.apriltag_detections.x3_mcap.right."
+                "back-front.r0p375.d2.csv",
+            )
+            self.assertEqual(left_cache.parent, options.dataset_path.parent)
+            self.assertEqual(right_cache.parent, options.dataset_path.parent)
+
+            apriltag = pipeline.build_apriltag_command(
+                options, "left", left_cache
+            )
+            self.assertNotIn("--overwrite", apriltag)
+            output_arg = apriltag.index("--output-path")
+            self.assertEqual(apriltag[output_arg + 1], str(left_cache))
+
+            left = pipeline.build_vio_command(
+                options, "left", left_cache, options.output_root / "left" / "vio"
+            )
+            right = pipeline.build_vio_command(
+                options,
+                "right",
+                right_cache,
+                options.output_root / "right" / "vio",
+            )
+
+            left_group = left.index("--x3-mcap-sensor-group")
+            right_group = right.index("--x3-mcap-sensor-group")
+            left_cache_arg = left.index("--apriltag-cache-path")
+            right_cache_arg = right.index("--apriltag-cache-path")
+            self.assertEqual(left[left_group + 1], "left")
+            self.assertEqual(right[right_group + 1], "right")
+            self.assertEqual(left[left_cache_arg + 1], str(left_cache))
+            self.assertEqual(right[right_cache_arg + 1], str(right_cache))
+            self.assertIn("100", left)
+
+            left_mapper = pipeline.build_mapper_command(
+                options, "left", options.output_root / "left" / "vio"
+            )
+            right_mapper = pipeline.build_mapper_command(
+                options, "right", options.output_root / "right" / "vio"
+            )
+            left_mapper_group = left_mapper.index("--x3-mcap-sensor-group")
+            right_mapper_group = right_mapper.index("--x3-mcap-sensor-group")
+            left_mapper_order = left_mapper.index("--x3-mcap-camera-order")
+            self.assertEqual(left_mapper[left_mapper_group + 1], "left")
+            self.assertEqual(right_mapper[right_mapper_group + 1], "right")
+            self.assertEqual(
+                left_mapper[left_mapper_order + 1], options.camera_order
+            )
+
+    def test_alignment_uses_left_as_reference(self):
+        with tempfile.TemporaryDirectory() as directory:
+            options = self.make_options(Path(directory))
+            left = Path(directory) / "left_run"
+            right = Path(directory) / "right_run"
+            command = pipeline.build_alignment_command(
+                options, left, right, Path(directory) / "alignment"
+            )
+
+            reference_map = command.index("--reference-map")
+            target_map = command.index("--target-map")
+            self.assertEqual(
+                command[reference_map + 1], str(left / "mapper_map.cereal")
+            )
+            self.assertEqual(
+                command[target_map + 1], str(right / "mapper_map.cereal")
+            )
+
+    def test_validation_rejects_a_missing_dataset(self):
+        with tempfile.TemporaryDirectory() as directory:
+            options = self.make_options(Path(directory))
+            options.dataset_path.unlink()
+
+            with self.assertRaisesRegex(pipeline.PipelineError, "MCAP dataset"):
+                pipeline.validate_options(options)
+
+    def test_missing_stage_artifact_marks_stage_failed(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            options = self.make_options(root)
+            run_dir = pipeline.create_run_directory(
+                options.output_root, "20260716-123456"
+            )
+            recorder = pipeline.PipelineRecorder(run_dir, options)
+            missing_output = run_dir / "missing.csv"
+
+            with self.assertRaisesRegex(pipeline.PipelineError, "missing output"):
+                pipeline.run_stage(
+                    recorder,
+                    "artifact_check",
+                    [sys.executable, "-c", "pass"],
+                    run_dir / "artifact_check.log",
+                    root,
+                    postcheck=lambda: pipeline.require_file(
+                        missing_output, "output"
+                    ),
+                )
+
+            summary = json.loads(
+                (run_dir / "pipeline_summary.json").read_text(encoding="utf-8")
+            )
+            self.assertEqual(summary["stages"][0]["status"], "failed")
+
+    def test_pipeline_runs_stages_in_strict_order(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            options = self.make_options(root)
+            stage_names = []
+
+            def fake_runner(recorder, name, command, log_path, cwd, postcheck=None):
+                del recorder, command, log_path, cwd, postcheck
+                stage_names.append(name)
+                if name.startswith("vio_"):
+                    return root / f"{name}_run"
+                return None
+
+            run_dir = pipeline.run_pipeline(
+                options, timestamp="20260716-123456", stage_runner=fake_runner
+            )
+
+            self.assertEqual(
+                stage_names,
+                [
+                    "apriltag_left",
+                    "apriltag_right",
+                    "vio_left",
+                    "vio_right",
+                    "mapper_left",
+                    "mapper_right",
+                    "map_alignment",
+                ],
+            )
+            summary = json.loads(
+                (run_dir / "pipeline_summary.json").read_text(encoding="utf-8")
+            )
+            self.assertEqual(summary["status"], "succeeded")
+
+    def test_pipeline_stops_at_first_failure(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            options = self.make_options(root)
+            stage_names = []
+
+            def fake_runner(recorder, name, command, log_path, cwd, postcheck=None):
+                del recorder, command, log_path, cwd, postcheck
+                stage_names.append(name)
+                if name == "vio_left":
+                    raise pipeline.PipelineError("simulated failure")
+                return None
+
+            with self.assertRaisesRegex(pipeline.PipelineError, "simulated failure"):
+                pipeline.run_pipeline(
+                    options,
+                    timestamp="20260716-123456",
+                    stage_runner=fake_runner,
+                )
+
+            self.assertEqual(
+                stage_names, ["apriltag_left", "apriltag_right", "vio_left"]
+            )
+            summary = json.loads(
+                (
+                    options.output_root
+                    / "20260716-123456"
+                    / "pipeline_summary.json"
+                ).read_text(encoding="utf-8")
+            )
+            self.assertEqual(summary["status"], "failed")
+
+
+if __name__ == "__main__":
+    unittest.main()

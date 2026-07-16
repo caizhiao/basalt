@@ -94,6 +94,122 @@ basalt_apriltag_cache \
 
 The cache is written next to the MCAP with a parameterized filename. `basalt_vio` derives and validates the same path automatically. Use `--output-path` in the cache tool and `--apriltag-cache-path` in VIO only when an explicit override is needed.
 
+### X3 MCAP dual-sensor mapping pipeline
+
+Run AprilTag detection, VIO, mapper, and final left/right map alignment as one
+fail-fast serial pipeline:
+
+```bash
+python3 scripts/run_x3_mcap_dual_pipeline.py \
+  --dataset-path /path/to/recording.mcap
+```
+
+The defaults match the dual no-overlap setup: configuration
+`data/x3_dual_no_overlap_vio_config.json`, camera order `back,front`, resize
+ratio `0.375`, downsample `2`, and VIO start frame `100`. The executables are
+loaded from `build/system-relwithdebinfo`; use `--binary-dir` to select another
+build directory.
+
+The parameterized left/right AprilTag caches are stored next to the MCAP and
+reused across pipeline invocations. The cache tool validates an existing
+cache and resumes an incomplete one; the pipeline does not pass `--overwrite`.
+
+For `x3_mcap`, the VIO config can override the continuous-time IMU noise
+parameters from either an external or automatically generated calibration:
+
+```json
+"config.x3_mcap_imu_noise": {
+  "accel_noise_std": [0.1, 0.1, 0.1],
+  "gyro_noise_std": [0.01, 0.01, 0.01],
+  "accel_bias_std": [0.005, 0.005, 0.005],
+  "gyro_bias_std": [0.0002, 0.0002, 0.0002]
+}
+```
+
+All four three-axis arrays are required when the object is present and every
+value must be finite and positive. The values follow the Kalibr continuous-time
+noise convention. The IMU update rate is still estimated from the MCAP
+timestamps at runtime. If the object is omitted, the calibration values are
+used unchanged.
+
+Each invocation creates `<MCAP directory>/result/YYYYMMDD-HHMMSS/` for the two
+native `basalt_vio-*` run directories, mapper maps and full-rate trajectories,
+the final `map_alignment` outputs, per-stage logs, and
+`pipeline_summary.json`. The summary records the external cache paths. Use
+`--output-root` to change the parent directory while retaining the timestamped
+run directory.
+
+### Dynamic foreground feature masks
+
+For wrist-mounted X3 recordings, annotate gripper, arm, and operator regions on the remapped images before rerunning VIO and Mapper:
+
+```bash
+basalt_feature_mask \
+  --marg-data /path/to/basalt_vio-run/marg-data \
+  --base-config data/x3_dual_no_overlap_vio_config.json \
+  --output-config /path/to/vio_masked.json \
+  --camera-order back,front
+```
+
+Left click adds vertices; right click closes a polygon. Use `n`/`p` for sampled frames, `c` for camera, `u` to undo a vertex, `x` to delete the latest polygon, and `s` to save. Saving writes `feature_mask_back.png` and `feature_mask_front.png` next to the output config. White pixels are excluded and black pixels are retained; the configured margin is baked into the PNG files. The output config stores only the two relative mask image paths, which apply to both optical-flow tracks and Mapper features. `config.vio_reprojection_outlier_threshold_px` optionally adds a pre-optimization IMU-predicted reprojection gate; `0` disables it, and `5` then `3` pixels are the recommended A/B candidates. AprilTag observations are not masked.
+
+For `x3_mcap`, `basalt_vio` discovers masks next to the file passed with `--config-path` using the names `feature_mask_left_back.png`, `feature_mask_left_front.png`, `feature_mask_right_back.png`, and `feature_mask_right_front.png`. It selects the sensor group and orders the two paths according to `--x3-mcap-sensor-group` and `--x3-mcap-camera-order`. When both selected files exist they override mask paths from the config; when neither exists the config is unchanged, while a partial pair is treated as an error. Loaded masks are shown in the VIO image views as a subtle translucent orange overlay. Pass the same sensor group and camera order to `basalt_mapper`; the dual-sensor pipeline does this automatically. `basalt_map_align` needs no mask input because it consumes the already-filtered mapper maps and does not detect new image features.
+
+
+### VIO trajectory smoothness GUI
+
+Inspect one VIO trajectory together with the synchronized front/back images from one X3 sensor group:
+
+```bash
+basalt_vio_trajectory_gui \
+  --trajectory /path/to/trajectory.txt \
+  --mcap /path/to/recording.mcap \
+  --sensor-group left
+```
+
+The GUI colors translation jumps red, rotation jumps magenta, and simultaneous jumps yellow. It also shows translation and rotation prediction-residual plots and provides previous/next jump navigation. The default thresholds are 0.03 m and 3 degrees; change them with `--translation-jump-threshold-m`, `--rotation-jump-threshold-deg`, or the live GUI controls. Use `--cache-dir` to reuse the indexed H264 streams and `--validate-only` to check trajectory/image synchronization without opening a window.
+
+### VIO smoothness parameter sweep
+
+Use the masked trajectory as the baseline and run single-variable VIO experiments:
+
+```bash
+python3 scripts/run_vio_smoothness_sweep.py \
+  --dataset /path/to/recording.mcap \
+  --baseline-run /path/to/basalt_vio-baseline \
+  --base-config data/x3_dual_no_overlap_vio_config.json \
+  --output-root /path/to/vio_smoothness_sweep \
+  --sensor-group left \
+  --camera-order back,front
+```
+
+The default sweep tests AprilTag local-map removal and robust weighting, a five-state
+window, 8/5/3 pixel predicted-reprojection gates, visual observation standard
+deviation 0.7, and camera timestamp offsets of -10/-5/+5/+10 ms. The dataset start frame is inherited from the baseline run.
+Every generated config and complete VIO command is saved with the run. Results are checkpointed after every experiment. A failed experiment is recorded with its exit code and log path, then the sweep continues; failed experiments are excluded from candidate selection. Reusing the same output root resumes completed experiments and reruns incomplete ones. Candidate selection requires
+a 20% reduction in translation P99 or 3 cm/3 degree jump clusters while limiting
+rotation P99 degradation to 5%, connected-keypoint loss to 20%, runtime to 2x, and
+reprojection-gate rejection rate to 10%.
+
+After the coarse timestamp sweep, rerun only the offsets within 2 ms of the best
+coarse result at 1 ms spacing. Existing completed experiment directories are reused:
+
+```bash
+python3 scripts/run_vio_smoothness_sweep.py \
+  --dataset /path/to/recording.mcap \
+  --baseline-run /path/to/basalt_vio-baseline \
+  --output-root /path/to/vio_time_offset_fine \
+  --variants '' \
+  --time-offsets-ms=-7,-6,-5,-4,-3
+```
+
+The output `sweep_summary.json` contains every acceptance check, while
+`sweep_summary.csv` contains the main smoothness, tracking-quality, rejection-rate,
+and runtime ratios. The legacy JSON keys `config.vio_outlier_threshold` and
+`config.vio_filter_iteration` are intentionally not used by this VIO backend;
+use `config.vio_reprojection_outlier_threshold_px` for the active pre-optimization
+gate.
+
 ## Device support
 * [Tutorial on Camera-IMU and Motion capture calibration with Realsense T265.](doc/Realsense.md)
 

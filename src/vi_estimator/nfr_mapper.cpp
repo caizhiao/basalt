@@ -228,6 +228,9 @@ double robustApriltagError(const Eigen::Vector2d& residual, double std_dev,
 
 NfrMapper::NfrMapper(const Calibration<double>& calib, const VioConfig& config)
     : config(config),
+      feature_mask(config.feature_exclusion_polygons_normalized,
+                   config.feature_exclusion_margin_px,
+                   config.feature_exclusion_mask_paths),
       lambda(std::clamp(1e-4, config.mapper_lm_lambda_min,
                         config.mapper_lm_lambda_max)),
       min_lambda(config.mapper_lm_lambda_min),
@@ -1030,7 +1033,8 @@ void NfrMapper::detect_keypoints_for_image(int64_t t_ns,
     const Image<const uint16_t> img =
         input->img_data[cam_id].img->Reinterpret<const uint16_t>();
 
-    detectKeypointsMapping(img, kd, config.mapper_detection_num_points);
+    detectKeypointsMapping(img, kd, config.mapper_detection_num_points,
+                           &feature_mask, cam_id);
     computeAngles(img, kd, true);
     computeDescriptors(img, kd);
 
@@ -1068,7 +1072,8 @@ void NfrMapper::detect_keypoints() {
                   kv->second->img_data[i].img->Reinterpret<const uint16_t>();
 
               detectKeypointsMapping(img, kd,
-                                     config.mapper_detection_num_points);
+                                     config.mapper_detection_num_points,
+                                     &feature_mask, tcid.cam_id);
               computeAngles(img, kd, true);
               computeDescriptors(img, kd);
 

@@ -244,6 +244,12 @@ TEST(X3OffsetRemap, LoadsVirtualDsCamerasFromVioConfig) {
         "config.x3_mcap_calib_crop": {
             "src_width": 7680, "src_height": 7680,
             "dst_width": 7424, "dst_height": 7424
+        },
+        "config.x3_mcap_imu_noise": {
+            "accel_noise_std": [0.1, 0.11, 0.12],
+            "gyro_noise_std": [0.01, 0.011, 0.012],
+            "accel_bias_std": [0.005, 0.006, 0.007],
+            "gyro_bias_std": [0.0002, 0.0003, 0.0004]
         })json");
   std::ofstream os(path);
   os << text;
@@ -265,6 +271,85 @@ TEST(X3OffsetRemap, LoadsVirtualDsCamerasFromVioConfig) {
   EXPECT_TRUE(config.x3_mcap_calib_crop.configured);
   EXPECT_DOUBLE_EQ(config.x3_mcap_calib_crop.src_width, 7680.0);
   EXPECT_DOUBLE_EQ(config.x3_mcap_calib_crop.dst_width, 7424.0);
+  EXPECT_TRUE(config.x3_mcap_imu_noise.configured);
+  EXPECT_DOUBLE_EQ(config.x3_mcap_imu_noise.accel_noise_std[1], 0.11);
+  EXPECT_DOUBLE_EQ(config.x3_mcap_imu_noise.gyro_noise_std[2], 0.012);
+  EXPECT_DOUBLE_EQ(config.x3_mcap_imu_noise.accel_bias_std[0], 0.005);
+  EXPECT_DOUBLE_EQ(config.x3_mcap_imu_noise.gyro_bias_std[2], 0.0004);
+}
+
+TEST(X3OffsetRemap, McapImuNoiseConfigIsOptional) {
+  basalt::VioConfig config;
+  EXPECT_FALSE(config.x3_mcap_imu_noise.configured);
+}
+
+TEST(X3OffsetRemap, RejectsIncompleteMcapImuNoiseConfig) {
+  const std::string path = "/tmp/basalt_x3_incomplete_imu_noise_test.json";
+  basalt::VioConfig defaults;
+  defaults.save(path);
+
+  std::ifstream is(path);
+  std::string text((std::istreambuf_iterator<char>(is)),
+                   std::istreambuf_iterator<char>());
+  const std::string marker = "\n    }\n}";
+  const size_t pos = text.rfind(marker);
+  ASSERT_NE(pos, std::string::npos);
+  text.insert(pos,
+              R"json(,
+        "config.x3_mcap_imu_noise": {
+            "accel_noise_std": [0.1, 0.1, 0.1],
+            "gyro_noise_std": [0.01, 0.01, 0.01],
+            "accel_bias_std": [0.005, 0.005, 0.005]
+        })json");
+  std::ofstream os(path);
+  os << text;
+  os.close();
+
+  EXPECT_DEATH(
+      {
+        rlimit no_core;
+        no_core.rlim_cur = 0;
+        no_core.rlim_max = 0;
+        ASSERT_EQ(setrlimit(RLIMIT_CORE, &no_core), 0);
+        basalt::VioConfig config;
+        config.load(path);
+      },
+      "config.x3_mcap_imu_noise.gyro_bias_std must be an array");
+}
+
+TEST(X3OffsetRemap, RejectsInvalidMcapImuNoiseConfigValue) {
+  const std::string path = "/tmp/basalt_x3_invalid_imu_noise_test.json";
+  basalt::VioConfig defaults;
+  defaults.save(path);
+
+  std::ifstream is(path);
+  std::string text((std::istreambuf_iterator<char>(is)),
+                   std::istreambuf_iterator<char>());
+  const std::string marker = "\n    }\n}";
+  const size_t pos = text.rfind(marker);
+  ASSERT_NE(pos, std::string::npos);
+  text.insert(pos,
+              R"json(,
+        "config.x3_mcap_imu_noise": {
+            "accel_noise_std": [0.1, 0.0, 0.1],
+            "gyro_noise_std": [0.01, 0.01, 0.01],
+            "accel_bias_std": [0.005, 0.005, 0.005],
+            "gyro_bias_std": [0.0002, 0.0002, 0.0002]
+        })json");
+  std::ofstream os(path);
+  os << text;
+  os.close();
+
+  EXPECT_DEATH(
+      {
+        rlimit no_core;
+        no_core.rlim_cur = 0;
+        no_core.rlim_max = 0;
+        ASSERT_EQ(setrlimit(RLIMIT_CORE, &no_core), 0);
+        basalt::VioConfig config;
+        config.load(path);
+      },
+      "config.x3_mcap_imu_noise.accel_noise_std\\[1\\] must be finite and > 0");
 }
 
 TEST(X3OffsetRemap, RejectsInvalidMcapCalibrationCropConfig) {

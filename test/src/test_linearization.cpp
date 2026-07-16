@@ -416,3 +416,43 @@ TEST(LinearizationTestSuite, VoMargSqrtLinearizationTest) {
   EXPECT_LE(b_diff5, 1e-5);
 }
 #endif
+
+
+#ifdef BASALT_INSTANTIATIONS_DOUBLE
+TEST(LinearizationTestSuite, AbsQrSkipsLostLandmarkWithInactiveHost) {
+  using Scalar = double;
+  static constexpr int POSE_SIZE = 6;
+
+  basalt::BundleAdjustmentBase<Scalar> estimator;
+  basalt::AbsOrderMap aom;
+  get_vo_estimator<Scalar>(3, estimator, aom);
+
+  // Simulate VIO marginalization where the newest keyframe is outside the
+  // partial order being linearized. Lost landmarks hosted by that frame must
+  // not be allocated against this AOM.
+  aom.abs_order_map.erase(2);
+  aom.total_size -= POSE_SIZE;
+
+  typename basalt::LinearizationBase<Scalar, POSE_SIZE>::Options options;
+  options.lb_options.huber_parameter = estimator.huber_thresh;
+  options.lb_options.obs_std_dev = estimator.obs_std_dev;
+  options.linearization_type = basalt::LinearizationType::ABS_QR;
+
+  const std::set<basalt::FrameId> used_frames;
+  const std::unordered_set<basalt::KeypointId> lost_landmarks = {
+      0,   // Active host: must still be linearized.
+      20,  // Inactive host: must be skipped.
+  };
+
+  auto linearization =
+      basalt::LinearizationBase<Scalar, POSE_SIZE>::create(
+          &estimator, aom, options, nullptr, nullptr, &used_frames,
+          &lost_landmarks, 1);
+  ASSERT_NE(linearization, nullptr);
+
+  bool numerically_valid = false;
+  const Scalar error = linearization->linearizeProblem(&numerically_valid);
+  EXPECT_TRUE(numerically_valid);
+  EXPECT_TRUE(std::isfinite(error));
+}
+#endif

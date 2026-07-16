@@ -40,6 +40,7 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 #include <fstream>
 #include <iostream>
 #include <map>
+#include <sstream>
 #include <stdexcept>
 #include <thread>
 #include <unordered_set>
@@ -64,6 +65,7 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 #include <basalt/optimization/accumulator.h>
 #include <basalt/spline/se3_spline.h>
 #include <basalt/utils/filesystem.h>
+#include <basalt/utils/feature_mask.h>
 #include <basalt/utils/imu_types.h>
 #include <basalt/utils/mapper_trajectory.h>
 #include <basalt/utils/nfr.h>
@@ -181,11 +183,36 @@ int segment_core_keyframes = 800;
 int segment_overlap_keyframes = 60;
 int global_max_track_observations = 20;
 
+std::vector<std::string> parseX3McapCameraOrder(const std::string& value) {
+  std::vector<std::string> result;
+  std::stringstream stream(value);
+  std::string item;
+  while (std::getline(stream, item, ',')) {
+    item.erase(std::remove_if(item.begin(), item.end(), [](unsigned char c) {
+                 return std::isspace(c) != 0;
+               }),
+               item.end());
+    std::transform(item.begin(), item.end(), item.begin(), [](unsigned char c) {
+      return static_cast<char>(std::tolower(c));
+    });
+    if (!item.empty()) result.emplace_back(item);
+  }
+  if (result.size() != 2 || result[0] == result[1] ||
+      std::find(result.begin(), result.end(), "front") == result.end() ||
+      std::find(result.begin(), result.end(), "back") == result.end()) {
+    throw std::invalid_argument(
+        "--x3-mcap-camera-order must be front,back or back,front");
+  }
+  return result;
+}
+
 int main(int argc, char** argv) {
   bool show_gui = true;
   std::string cam_calib_path;
   std::string result_path;
   std::string config_path;
+  std::string x3_mcap_sensor_group;
+  std::string x3_mcap_camera_order = "front,back";
 
   CLI::App app{"App description"};
 
@@ -198,6 +225,11 @@ int main(int argc, char** argv) {
       ->required();
 
   app.add_option("--config-path", config_path, "Path to config file.");
+  app.add_option("--x3-mcap-sensor-group", x3_mcap_sensor_group,
+                 "Optional X3 feature-mask sensor group: left or right.");
+  app.add_option("--x3-mcap-camera-order", x3_mcap_camera_order,
+                 "Camera order for X3 feature masks: front,back or back,front.")
+      ->default_val(x3_mcap_camera_order);
 
   app.add_option("--result-path", result_path, "Path to config file.");
 
@@ -242,6 +274,40 @@ int main(int argc, char** argv) {
 
   if (!config_path.empty()) {
     vio_config.load(config_path);
+  }
+
+  if (!x3_mcap_sensor_group.empty()) {
+    if (config_path.empty()) {
+      std::cerr << "--config-path is required when "
+                   "--x3-mcap-sensor-group is set"
+                << std::endl;
+      return 1;
+    }
+    std::transform(x3_mcap_sensor_group.begin(), x3_mcap_sensor_group.end(),
+                   x3_mcap_sensor_group.begin(), [](unsigned char c) {
+                     return static_cast<char>(std::tolower(c));
+                   });
+    try {
+      const std::vector<std::string> camera_order =
+          parseX3McapCameraOrder(x3_mcap_camera_order);
+      const auto discovered_paths = basalt::discoverX3FeatureMaskPaths(
+          config_path, x3_mcap_sensor_group, camera_order);
+      if (discovered_paths) {
+        vio_config.feature_exclusion_mask_paths = *discovered_paths;
+        std::cout << "Mapper: using " << x3_mcap_sensor_group
+                  << " feature masks from config directory: "
+                  << (*discovered_paths)[0] << ", " << (*discovered_paths)[1]
+                  << std::endl;
+      } else {
+        std::cout << "Mapper: no feature masks found next to config for sensor "
+                     "group "
+                  << x3_mcap_sensor_group
+                  << "; using feature masks from the VIO config" << std::endl;
+      }
+    } catch (const std::exception& e) {
+      std::cerr << "Mapper: " << e.what() << std::endl;
+      return 1;
+    }
   }
 
   try {

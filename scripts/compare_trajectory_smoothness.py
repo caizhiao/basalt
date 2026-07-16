@@ -212,6 +212,46 @@ def metric_statistics(values: np.ndarray, valid: np.ndarray) -> Dict[str, float]
     }
 
 
+def jump_statistics(
+    translation_residual_m: np.ndarray,
+    rotation_residual_deg: np.ndarray,
+    valid: np.ndarray,
+    translation_threshold_m: float,
+    rotation_threshold_deg: float,
+) -> Dict[str, object]:
+    if translation_threshold_m <= 0.0 or rotation_threshold_deg <= 0.0:
+        raise ValueError("jump thresholds must be positive")
+
+    finite = (
+        valid
+        & np.isfinite(translation_residual_m)
+        & np.isfinite(rotation_residual_deg)
+    )
+    translation = finite & (translation_residual_m > translation_threshold_m)
+    rotation = finite & (rotation_residual_deg > rotation_threshold_deg)
+
+    def summarize(mask: np.ndarray) -> Dict[str, int]:
+        cluster_count = int(
+            np.count_nonzero(mask & np.concatenate(([True], ~mask[:-1])))
+        )
+        max_cluster_length = 0
+        current_length = 0
+        for selected in mask:
+            current_length = current_length + 1 if selected else 0
+            max_cluster_length = max(max_cluster_length, current_length)
+        return {
+            "sample_count": int(np.count_nonzero(mask)),
+            "cluster_count": cluster_count,
+            "max_cluster_length": max_cluster_length,
+        }
+
+    return {
+        "translation": summarize(translation),
+        "rotation": summarize(rotation),
+        "union": summarize(translation | rotation),
+    }
+
+
 def _ratio(mapper_value: float, vio_value: float) -> Optional[float]:
     if abs(vio_value) <= 1e-12:
         return 1.0 if abs(mapper_value) <= 1e-12 else None
@@ -224,12 +264,72 @@ def _is_degraded(mapper_value: float, vio_value: float, threshold: float) -> boo
     return mapper_value > (1.0 + threshold) * vio_value
 
 
+def align_timestamp_overlap(
+    vio: Trajectory,
+    mapper: Trajectory,
+    timestamp_tolerance_ns: int,
+    allow_constant_timestamp_offset: bool,
+) -> Tuple[Trajectory, Trajectory, int]:
+    if allow_constant_timestamp_offset:
+        if len(vio.t_ns) == len(mapper.t_ns):
+            offset_ns = int(np.rint(np.median(mapper.t_ns - vio.t_ns)))
+        else:
+            offset_ns = int(mapper.t_ns[-1] - vio.t_ns[-1])
+    else:
+        offset_ns = 0
+
+    adjusted_mapper_t_ns = mapper.t_ns - offset_ns
+    vio_indices: list[int] = []
+    mapper_indices: list[int] = []
+    mapper_index = 0
+    for vio_index, timestamp_ns in enumerate(vio.t_ns):
+        while (
+            mapper_index < len(adjusted_mapper_t_ns)
+            and adjusted_mapper_t_ns[mapper_index]
+            < timestamp_ns - timestamp_tolerance_ns
+        ):
+            mapper_index += 1
+        if mapper_index >= len(adjusted_mapper_t_ns):
+            break
+        if (
+            abs(int(adjusted_mapper_t_ns[mapper_index] - timestamp_ns))
+            <= timestamp_tolerance_ns
+        ):
+            vio_indices.append(vio_index)
+            mapper_indices.append(mapper_index)
+            mapper_index += 1
+
+    if len(vio_indices) < 4:
+        raise ValueError("fewer than four overlapping trajectory timestamps")
+    vio_selection = np.asarray(vio_indices, dtype=np.int64)
+    mapper_selection = np.asarray(mapper_indices, dtype=np.int64)
+    return (
+        Trajectory(
+            vio.path,
+            vio.t_ns[vio_selection],
+            vio.positions[vio_selection],
+            vio.quaternions[vio_selection],
+        ),
+        Trajectory(
+            mapper.path,
+            mapper.t_ns[mapper_selection],
+            mapper.positions[mapper_selection],
+            mapper.quaternions[mapper_selection],
+        ),
+        offset_ns,
+    )
+
+
 def analyze_trajectories(
     vio: Trajectory,
     mapper: Trajectory,
     degradation_threshold: float = 0.05,
     max_dt_factor: float = 1.5,
     timestamp_tolerance_ns: int = 1000,
+    allow_constant_timestamp_offset: bool = False,
+    translation_jump_threshold_m: float = 0.03,
+    rotation_jump_threshold_deg: float = 3.0,
+    allow_partial_overlap: bool = False,
 ) -> Tuple[Dict[str, object], MotionSeries, MotionSeries, np.ndarray]:
     if degradation_threshold < 0.0:
         raise ValueError("degradation threshold must be nonnegative")
@@ -237,9 +337,27 @@ def analyze_trajectories(
         raise ValueError("max dt factor must be greater than 1")
     if timestamp_tolerance_ns < 0:
         raise ValueError("timestamp tolerance must be nonnegative")
+    input_vio_sample_count = len(vio.t_ns)
+    input_mapper_sample_count = len(mapper.t_ns)
+    overlap_offset_ns = 0
     if len(vio.t_ns) != len(mapper.t_ns):
-        raise ValueError("VIO and mapper trajectories have different sample counts")
-    timestamp_delta_ns = np.abs(vio.t_ns - mapper.t_ns)
+        if not allow_partial_overlap:
+            raise ValueError("VIO and mapper trajectories have different sample counts")
+        vio, mapper, overlap_offset_ns = align_timestamp_overlap(
+            vio,
+            mapper,
+            timestamp_tolerance_ns,
+            allow_constant_timestamp_offset,
+        )
+    signed_timestamp_delta_ns = mapper.t_ns - vio.t_ns
+    constant_timestamp_offset_ns = (
+        int(np.rint(np.median(signed_timestamp_delta_ns)))
+        if allow_constant_timestamp_offset
+        else overlap_offset_ns
+    )
+    timestamp_delta_ns = np.abs(
+        signed_timestamp_delta_ns - constant_timestamp_offset_ns
+    )
     if np.any(timestamp_delta_ns > timestamp_tolerance_ns):
         index = int(np.argmax(timestamp_delta_ns))
         raise ValueError(
@@ -258,6 +376,27 @@ def analyze_trajectories(
     mapper_metrics = {
         key: metric_statistics(getattr(mapper_motion, key), pair_valid)
         for key in METRIC_KEYS
+    }
+
+    jump_summary = {
+        "thresholds": {
+            "translation_m": translation_jump_threshold_m,
+            "rotation_deg": rotation_jump_threshold_deg,
+        },
+        "vio": jump_statistics(
+            vio_motion.translation_prediction_residual_m,
+            vio_motion.rotation_prediction_residual_deg,
+            pair_valid,
+            translation_jump_threshold_m,
+            rotation_jump_threshold_deg,
+        ),
+        "mapper": jump_statistics(
+            mapper_motion.translation_prediction_residual_m,
+            mapper_motion.rotation_prediction_residual_deg,
+            pair_valid,
+            translation_jump_threshold_m,
+            rotation_jump_threshold_deg,
+        ),
     }
 
     comparison = {}
@@ -292,12 +431,20 @@ def analyze_trajectories(
             "degradation_threshold": degradation_threshold,
             "max_dt_factor": max_dt_factor,
             "timestamp_tolerance_ns": timestamp_tolerance_ns,
+            "allow_constant_timestamp_offset": allow_constant_timestamp_offset,
+            "translation_jump_threshold_m": translation_jump_threshold_m,
+            "rotation_jump_threshold_deg": rotation_jump_threshold_deg,
+            "allow_partial_overlap": allow_partial_overlap,
             "verdict_rule": "same-domain prediction residual and acceleration P95",
         },
         "data_quality": {
             "sample_count": int(len(vio.t_ns)),
+            "input_vio_sample_count": input_vio_sample_count,
+            "input_mapper_sample_count": input_mapper_sample_count,
+            "overlap_sample_count": int(len(vio.t_ns)),
             "duration_s": float((vio.t_ns[-1] - vio.t_ns[0]) * 1e-9),
             "max_timestamp_difference_ns": int(np.max(timestamp_delta_ns)),
+            "constant_timestamp_offset_ns": constant_timestamp_offset_ns,
             "vio_nominal_dt_s": vio_motion.nominal_dt_s,
             "mapper_nominal_dt_s": mapper_motion.nominal_dt_s,
             "vio_gap_interval_count": int(np.count_nonzero(~vio_motion.interval_valid)),
@@ -308,6 +455,7 @@ def analyze_trajectories(
             "excluded_pair_count": int(np.count_nonzero(~pair_valid)),
         },
         "metrics": {"vio": vio_metrics, "mapper": mapper_metrics},
+        "jump_statistics": jump_summary,
         "comparison": comparison,
         "verdict": {
             "translation_degraded": translation_degraded,
@@ -448,6 +596,18 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--degradation-threshold", type=float, default=0.05)
     parser.add_argument("--max-dt-factor", type=float, default=1.5)
     parser.add_argument("--timestamp-tolerance-ns", type=int, default=1000)
+    parser.add_argument(
+        "--allow-constant-timestamp-offset",
+        action="store_true",
+        help="Remove one constant candidate-to-reference timestamp offset before synchronization checks",
+    )
+    parser.add_argument("--translation-jump-threshold-m", type=float, default=0.03)
+    parser.add_argument("--rotation-jump-threshold-deg", type=float, default=3.0)
+    parser.add_argument(
+        "--allow-partial-overlap",
+        action="store_true",
+        help="Compare the overlapping timestamp range when initialization produces different trajectory lengths",
+    )
     return parser
 
 
@@ -466,6 +626,10 @@ def run(args: argparse.Namespace) -> Dict[str, object]:
         args.degradation_threshold,
         args.max_dt_factor,
         args.timestamp_tolerance_ns,
+        getattr(args, "allow_constant_timestamp_offset", False),
+        getattr(args, "translation_jump_threshold_m", 0.03),
+        getattr(args, "rotation_jump_threshold_deg", 3.0),
+        getattr(args, "allow_partial_overlap", False),
     )
     csv_path = output_dir / "smoothness_samples.csv"
     plot_path = output_dir / "smoothness_comparison.svg"

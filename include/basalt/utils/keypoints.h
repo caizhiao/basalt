@@ -44,6 +44,7 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 #include <basalt/utils/sophus_utils.hpp>
 
 #include <basalt/utils/common_types.h>
+#include <basalt/utils/feature_mask.h>
 #include <basalt/camera/generic_camera.hpp>
 
 namespace basalt {
@@ -51,13 +52,16 @@ namespace basalt {
 typedef std::bitset<256> Descriptor;
 
 void detectKeypointsMapping(const basalt::Image<const uint16_t>& img_raw,
-                            KeypointsData& kd, int num_features);
+                            KeypointsData& kd, int num_features,
+                            const FeatureMask* mask = nullptr,
+                            size_t cam_id = 0);
 
 void detectKeypoints(
     const basalt::Image<const uint16_t>& img_raw, KeypointsData& kd,
     int PATCH_SIZE = 32, int num_points_cell = 1,
     const Eigen::aligned_vector<Eigen::Vector2d>& current_points =
-        Eigen::aligned_vector<Eigen::Vector2d>());
+        Eigen::aligned_vector<Eigen::Vector2d>(),
+    const FeatureMask* mask = nullptr, size_t cam_id = 0);
 
 void computeAngles(const basalt::Image<const uint16_t>& img_raw,
                    KeypointsData& kd, bool rotate_features);

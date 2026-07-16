@@ -45,6 +45,20 @@ if(BASALT_BUILD_TESTS OR BASALT_BUILD_X3_TESTS)
   target_include_directories(test_map_alignment
     PRIVATE ${BASALT_TEST_INCLUDE_DIRS})
   gtest_add_tests(TARGET test_map_alignment AUTO)
+
+  add_executable(test_feature_mask src/test_feature_mask.cpp)
+  target_link_libraries(test_feature_mask
+    GTest::gtest GTest::gtest_main basalt)
+  target_include_directories(test_feature_mask
+    PRIVATE ${BASALT_TEST_INCLUDE_DIRS})
+  gtest_add_tests(TARGET test_feature_mask AUTO)
+
+  add_executable(test_trajectory_smoothness src/test_trajectory_smoothness.cpp)
+  target_link_libraries(test_trajectory_smoothness
+    GTest::gtest GTest::gtest_main basalt)
+  target_include_directories(test_trajectory_smoothness
+    PRIVATE ${BASALT_TEST_INCLUDE_DIRS})
+  gtest_add_tests(TARGET test_trajectory_smoothness AUTO)
 endif()
 
 if(BASALT_BUILD_X3_TESTS)
