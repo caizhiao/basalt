@@ -102,7 +102,7 @@ RUN groupadd --gid ${USER_GID} ${USERNAME} \
     && mkdir -p /workspace \
     && chown -R ${USERNAME}:${USERNAME} /workspace
 
-# 安装 Oh My Zsh 及插件
+# 安装 Oh My Zsh 及插件 (root)
 RUN sh -c "$(curl -fsSL https://raw.githubusercontent.com/ohmyzsh/ohmyzsh/master/tools/install.sh)" "" --unattended \
     && git clone --depth=1 https://github.com/zsh-users/zsh-autosuggestions \
         ${ZSH_CUSTOM:-~/.oh-my-zsh/custom}/plugins/zsh-autosuggestions \
@@ -267,7 +267,9 @@ RUN set -euxo pipefail \
     && git -C "${src}" remote add origin https://github.com/laurentkneip/opengv.git \
     && git -C "${src}" fetch --depth=1 origin "${OPENGV_COMMIT}" \
     && git -C "${src}" checkout --detach FETCH_HEAD \
-    && perl -0pi -e 's/CXX_STANDARD 11/CXX_STANDARD 17/g; s/set\(CMAKE_BUILD_TYPE Release\)/if(NOT CMAKE_BUILD_TYPE)\n  set(CMAKE_BUILD_TYPE Release)\nendif()/g; s/ENDIF\(\)\n\nset\(CMAKE_MODULE_PATH/ENDIF()\n\nadd_compile_options(-include cassert)\n\nset(CMAKE_MODULE_PATH/g' "${src}/CMakeLists.txt" \
+    && perl -0pi -e 's/CXX_STANDARD 11/CXX_STANDARD 17/g; s/set\(CMAKE_BUILD_TYPE Release\)/if(NOT CMAKE_BUILD_TYPE)\n  set(CMAKE_BUILD_TYPE Release)\nendif()/g; s/add_definitions \(-march=native\)/add_definitions (-march=x86-64)/g; s/ENDIF\(\)\n\nset\(CMAKE_MODULE_PATH/ENDIF()\n\nadd_compile_options(-include cassert)\n\nset(CMAKE_MODULE_PATH/g' "${src}/CMakeLists.txt" \
+    && grep -Fq -- '-march=x86-64' "${src}/CMakeLists.txt" \
+    && ! grep -Fq -- '-march=native' "${src}/CMakeLists.txt" \
     && perl -0pi -e 's/ << samplingPoint\.transpose\(\)//g' "${src}/src/relative_pose/modules/main.cpp" \
     && printf '%s\n' \
       'find_package(Eigen3 CONFIG REQUIRED)' \
@@ -291,8 +293,17 @@ RUN set -euxo pipefail \
       -DCMAKE_POLICY_VERSION_MINIMUM=3.5 \
       -DCMAKE_CXX_STANDARD=17 \
       -DCMAKE_CXX_STANDARD_REQUIRED=ON \
+      -DCMAKE_CXX_FLAGS="-march=x86-64" \
+    && grep -Fq -- "-march=x86-64" "${build}/build.ninja" \
+    && ! grep -Fq -- '-march=native' "${build}/build.ninja" \
     && cmake --build "${build}" -j"$(nproc)" \
     && cmake --install "${build}" \
+    && llvm-objdump -d /usr/local/lib/libopengv.a > "${build}/opengv.disassembly" \
+    && ! grep -Eq -- '%(ymm|zmm)[0-9]+' "${build}/opengv.disassembly" \
+    && mkdir -p /usr/local/share/basalt \
+    && printf 'opengv_commit=%s\neigen_version=%s\ncpu_target=%s\n' \
+      "${OPENGV_COMMIT}" "${EIGEN_VERSION}" "x86-64" \
+      > /usr/local/share/basalt/opengv-build-info.txt \
     && rm -rf "${src}" "${build}"
 
 RUN set -euxo pipefail \
@@ -393,5 +404,15 @@ USER ${USERNAME}
 ENV HOME=/home/${USERNAME}
 
 WORKDIR /workspace
+
+# 安装 Oh My Zsh 及插件 (user)
+RUN sh -c "$(curl -fsSL https://raw.githubusercontent.com/ohmyzsh/ohmyzsh/master/tools/install.sh)" "" --unattended \
+    && git clone --depth=1 https://github.com/zsh-users/zsh-autosuggestions \
+        ${ZSH_CUSTOM:-~/.oh-my-zsh/custom}/plugins/zsh-autosuggestions \
+    && git clone --depth=1 https://github.com/zsh-users/zsh-syntax-highlighting.git \
+        ${ZSH_CUSTOM:-~/.oh-my-zsh/custom}/plugins/zsh-syntax-highlighting \
+    && sed -i \
+        's/plugins=(git)/plugins=(git zsh-autosuggestions zsh-syntax-highlighting extract)/g' \
+        ~/.zshrc
 
 CMD ["zsh"]

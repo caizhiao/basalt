@@ -139,6 +139,34 @@ the final `map_alignment` outputs, per-stage logs, and
 `--output-root` to change the parent directory while retaining the timestamped
 run directory.
 
+Map alignment uses common AprilTags and 3D-to-3D landmark matches for
+initialization. When common tags are available it also builds symmetric
+left-2D/right-3D and right-2D/left-3D constraints, rejects them with a
+12-pixel initial reprojection gate, and jointly refines
+`T_world_left_from_world_right`. The total AprilTag reprojection group has 20
+times the weight of the normalized ordinary-feature group by default; both use
+Huber losses. Use `--apriltag-weight`, `--feature-reprojection-gate-px`,
+`--feature-huber-px`, and `--feature-inlier-px` to override these defaults.
+Without common tags, alignment retains the existing 3D-to-3D RANSAC path.
+`alignment.json` reports the two 2D-to-3D directions separately and records the
+effective weights and thresholds.
+
+Mapper applies robust full-rate SE(3) trajectory smoothing after keyframe BA by
+default. It fits a split translation/orientation B-spline to the recovered
+trajectory, uses optimized mapper keyframes as soft anchors, and regularizes
+world-frame linear acceleration and body-frame angular acceleration. Map poses
+and landmarks are not changed. `mapper_full_trajectory.txt` contains the
+smoothed trajectory, so the dual-session alignment outputs are smoothed as
+well. `mapper_trajectory_smoothing.json` records convergence, jump counts,
+prediction-residual P95 values, and deviation from the unsmoothed recovered
+trajectory.
+
+Use `--disable-trajectory-smoothing` for the legacy correction-interpolated
+output. The `--trajectory-smoothing-*` mapper options expose knot interval,
+pose/keyframe observation scales, acceleration scales, robust thresholds, and
+iteration count. This stage makes pose derivatives continuous and suppresses
+isolated jumps, but does not claim raw-IMU residual consistency.
+
 ### Dynamic foreground feature masks
 
 For wrist-mounted X3 recordings, annotate gripper, arm, and operator regions on the remapped images before rerunning VIO and Mapper:
@@ -155,6 +183,31 @@ Left click adds vertices; right click closes a polygon. Use `n`/`p` for sampled 
 
 For `x3_mcap`, `basalt_vio` discovers masks next to the file passed with `--config-path` using the names `feature_mask_left_back.png`, `feature_mask_left_front.png`, `feature_mask_right_back.png`, and `feature_mask_right_front.png`. It selects the sensor group and orders the two paths according to `--x3-mcap-sensor-group` and `--x3-mcap-camera-order`. When both selected files exist they override mask paths from the config; when neither exists the config is unchanged, while a partial pair is treated as an error. Loaded masks are shown in the VIO image views as a subtle translucent orange overlay. Pass the same sensor group and camera order to `basalt_mapper`; the dual-sensor pipeline does this automatically. `basalt_map_align` needs no mask input because it consumes the already-filtered mapper maps and does not detect new image features.
 
+
+### Map alignment GUI video export
+
+Inspect an aligned left/right map with synchronized X3 images:
+
+```bash
+basalt_map_alignment_gui \
+  --alignment-dir /path/to/map_alignment \
+  --mcap /path/to/recording.mcap
+```
+
+The initial 3D camera is framed from the two AprilTags toward the left/right
+wrist trajectories. If an alignment contains more than two tags, select the
+framing pair with `--view-tag-ids ID1 ID2`. Adjust the camera with the mouse and
+`ui.fov_deg`, or restore the computed view with `ui.reset_auto_view`.
+
+Map feature points are hidden by default (`ui.show_points=false`) and therefore
+are not included in video exports unless explicitly enabled. Set
+`ui.video_path` and click `ui.export_mp4` to render the complete GUI from the
+current frame to the end of the common timeline. Export is offline and does not
+drop frames when rendering is slower than playback. The default output is
+`<alignment-dir>/map_alignment.mp4`; existing output or sidecar files are never
+overwritten. A successful export also writes `<video>.json` with the camera
+matrices, FOV, display settings, timing, codec, and source paths. Use
+`ui.cancel_export` to discard an in-progress temporary output.
 
 ### VIO trajectory smoothness GUI
 
@@ -219,3 +272,41 @@ Note also the different licenses of thirdparty code.
 
 Some improvements are ported back from the fork
 [granite](https://github.com/DLR-RM/granite) (MIT license).
+
+### Linux X3 pipeline package
+
+From the Basalt Ubuntu 22.04 Docker environment, configure, build, verify, and
+archive the X3 dual-sensor runtime with one command:
+
+```bash
+./scripts/package_linux_x3_pipeline.sh
+```
+
+The default package is `RelWithDebInfo`. Use `--build-type Release` for a
+Release build, and optionally pass `--version VERSION`. Archives and their
+SHA256 files are written under `build/packages/`. The archive contains the five
+required executables (including `basalt_map_alignment_gui`), `libbasalt.so`,
+the Insta360 metadata runtime, the dual-pipeline script, its default config,
+and the four X3 feature masks. Other shared libraries are loaded from the same
+Docker image in which the package was built.
+
+After extracting the archive, run the pipeline directly from its root:
+
+```bash
+python3 scripts/run_x3_mcap_dual_pipeline.py \
+  --dataset-path /path/to/recording.mcap
+```
+
+The packaged executables use relative runtime library paths and do not require
+`LD_LIBRARY_PATH`. Launch the alignment GUI separately after the pipeline has
+completed:
+
+```bash
+bin/basalt_map_alignment_gui \
+  --alignment-dir /path/to/result/YYYYMMDD-HHMMSS/map_alignment \
+  --mcap /path/to/recording.mcap
+```
+
+The GUI requires the Docker container to have access to a display and OpenGL
+context. `--validate-only` checks the alignment and MCAP inputs without opening
+a window.

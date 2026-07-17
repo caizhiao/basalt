@@ -26,8 +26,11 @@ struct MapAlignmentOptions {
   size_t min_reference_keyframes = 3;
   size_t min_target_keyframes = 3;
   double huber_delta_m = 0.10;
+  double feature_reprojection_gate_px = 12.0;
+  double feature_huber_delta_px = 3.0;
+  double feature_inlier_threshold_px = 8.0;
   bool use_apriltags = true;
-  double apriltag_weight = 1.0;
+  double apriltag_weight = 20.0;
   double apriltag_huber_delta_px = 3.0;
   double apriltag_outlier_threshold_m = 0.15;
   size_t joint_refinement_iterations = 10;
@@ -67,6 +70,14 @@ struct MapAlignmentResult {
     double max_px = 0;
   };
 
+  struct FeatureReprojectionSummary {
+    size_t candidate_matches = 0;
+    size_t correspondences = 0;
+    size_t inliers = 0;
+    size_t keyframes = 0;
+    ReprojectionSummary inlier_reprojection;
+  };
+
   struct ApriltagObservationResult {
     bool reference_side = true;
     int tag_id = -1;
@@ -97,6 +108,9 @@ struct MapAlignmentResult {
   ReprojectionSummary reference_apriltag_reprojection;
   ReprojectionSummary target_apriltag_reprojection;
   ReprojectionSummary combined_apriltag_reprojection;
+  FeatureReprojectionSummary reference_2d_target_3d;
+  FeatureReprojectionSummary target_2d_reference_3d;
+  FeatureReprojectionSummary combined_feature_reprojection;
 };
 
 MapAlignmentResult alignMapperMaps(const MapperMap& reference,

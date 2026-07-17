@@ -29,6 +29,8 @@ https://gitlab.com/VladyslavUsenko/basalt.git
 #include <basalt/utils/trajectory_smoothness.h>
 #include <basalt/utils/vis_utils.h>
 
+#include "map_alignment_video.h"
+
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -99,6 +101,9 @@ struct Options {
   double translation_jump_threshold_m = 0.03;
   double rotation_jump_threshold_deg = 3.0;
   double max_dt_factor = 1.5;
+  std::string video_output_path;
+  std::vector<int> view_tag_ids;
+  double view_fov_deg = 60.0;
   bool validate_only = false;
 };
 
@@ -2271,6 +2276,235 @@ int runVioTrajectoryGui(
   return 0;
 }
 
+nlohmann::json matrixJson(const pangolin::OpenGlMatrix& matrix) {
+  nlohmann::json value = nlohmann::json::array();
+  for (int row = 0; row < 4; ++row) {
+    nlohmann::json json_row = nlohmann::json::array();
+    for (int column = 0; column < 4; ++column) {
+      json_row.push_back(matrix(row, column));
+    }
+    value.push_back(std::move(json_row));
+  }
+  return value;
+}
+
+Eigen::Vector3d tagCenter(const Sophus::SE3d& pose, double size_m) {
+  return pose * Eigen::Vector3d(0.5 * size_m, 0.5 * size_m, 0.0);
+}
+
+std::array<const GuiApriltag*, 2> selectViewTags(
+    const AlignmentData& alignment, const std::vector<int>& requested_ids) {
+  if (requested_ids.empty()) {
+    if (alignment.apriltags.size() != 2) {
+      throw std::runtime_error(
+          "automatic view requires exactly two AprilTags or --view-tag-ids");
+    }
+    return {&alignment.apriltags[0], &alignment.apriltags[1]};
+  }
+  if (requested_ids.size() != 2 || requested_ids[0] == requested_ids[1]) {
+    throw std::runtime_error("--view-tag-ids requires two distinct IDs");
+  }
+  std::array<const GuiApriltag*, 2> result{};
+  for (size_t slot = 0; slot < result.size(); ++slot) {
+    for (const GuiApriltag& tag : alignment.apriltags) {
+      if (tag.id == requested_ids[slot]) {
+        result[slot] = &tag;
+        break;
+      }
+    }
+    if (!result[slot]) {
+      throw std::runtime_error("AprilTag ID " +
+                               std::to_string(requested_ids[slot]) +
+                               " is not present in alignment.json");
+    }
+  }
+  return result;
+}
+
+std::vector<Eigen::Vector3d> trajectoryPositions(
+    const basalt::PoseTrajectory& trajectory) {
+  std::vector<Eigen::Vector3d> result;
+  result.reserve(trajectory.size());
+  for (const basalt::TimedPose& pose : trajectory) {
+    result.push_back(pose.T_w_i.translation());
+  }
+  return result;
+}
+
+std::vector<Eigen::Vector3d> viewTagCorners(
+    const std::array<const GuiApriltag*, 2>& tags) {
+  std::vector<Eigen::Vector3d> result;
+  result.reserve(16);
+  for (const GuiApriltag* tag : tags) {
+    for (const Sophus::SE3d* pose :
+         {&tag->T_left_tag, &tag->T_left_aligned_right_tag}) {
+      for (const Eigen::Vector3d& corner :
+           std::array<Eigen::Vector3d, 4>{
+               Eigen::Vector3d(0, 0, 0),
+               Eigen::Vector3d(tag->size_m, 0, 0),
+               Eigen::Vector3d(tag->size_m, tag->size_m, 0),
+               Eigen::Vector3d(0, tag->size_m, 0)}) {
+        result.push_back(*pose * corner);
+      }
+    }
+  }
+  return result;
+}
+
+class Mp4ExportSession {
+ public:
+  Mp4ExportSession(const fs::path& requested_path, double fps,
+                   size_t start_index, size_t end_index)
+      : final_path_(fs::absolute(requested_path)),
+        sidecar_path_(final_path_.string() + ".json"),
+        fps_(fps),
+        start_index_(start_index),
+        end_index_(end_index) {
+    if (final_path_.extension() != ".mp4") {
+      throw std::runtime_error("video output path must end in .mp4");
+    }
+    if (!fs::exists(final_path_.parent_path())) {
+      throw std::runtime_error("video output directory does not exist: " +
+                               final_path_.parent_path().string());
+    }
+    temp_video_path_ = final_path_.parent_path() /
+                       (final_path_.filename().string() + ".tmp.mp4");
+    temp_sidecar_path_ = sidecar_path_.string() + ".tmp";
+    for (const fs::path& path : {final_path_, sidecar_path_, temp_video_path_,
+                                 temp_sidecar_path_}) {
+      if (fs::exists(path)) {
+        throw std::runtime_error("refusing to overwrite existing file: " +
+                                 path.string());
+      }
+    }
+
+    const cv::Size size(kWidth, kHeight);
+    codec_ = "avc1";
+    if (!writer_.open(temp_video_path_.string(), cv::CAP_ANY,
+                      cv::VideoWriter::fourcc('a', 'v', 'c', '1'), fps_, size,
+                      true)) {
+      removeFile(temp_video_path_);
+      codec_ = "mp4v";
+      if (!writer_.open(temp_video_path_.string(), cv::CAP_ANY,
+                        cv::VideoWriter::fourcc('m', 'p', '4', 'v'), fps_, size,
+                        true)) {
+        removeFile(temp_video_path_);
+        throw std::runtime_error(
+            "OpenCV cannot create MP4 with avc1 or mp4v codec");
+      }
+      std::cerr << "Warning: avc1 encoder unavailable; using mp4v" << std::endl;
+    }
+    backend_ = writer_.getBackendName();
+  }
+
+  ~Mp4ExportSession() { cancel(); }
+
+  Mp4ExportSession(const Mp4ExportSession&) = delete;
+  Mp4ExportSession& operator=(const Mp4ExportSession&) = delete;
+
+  void write(const cv::Mat& bgr) {
+    if (!writer_.isOpened() || bgr.cols != kWidth || bgr.rows != kHeight ||
+        bgr.type() != CV_8UC3) {
+      throw std::runtime_error("invalid frame passed to MP4 exporter");
+    }
+    writer_.write(bgr);
+    ++frames_written_;
+  }
+
+  void finish(nlohmann::json metadata) {
+    if (!writer_.isOpened()) {
+      throw std::runtime_error("MP4 exporter is not active");
+    }
+    writer_.release();
+    metadata["video"]["path"] = final_path_.string();
+    metadata["video"]["codec"] = codec_;
+    metadata["video"]["backend"] = backend_;
+    metadata["video"]["width"] = kWidth;
+    metadata["video"]["height"] = kHeight;
+    metadata["video"]["fps"] = fps_;
+    metadata["video"]["frame_count"] = frames_written_;
+    metadata["video"]["start_timeline_index"] = start_index_;
+    metadata["video"]["end_timeline_index"] = end_index_;
+
+    try {
+      std::ofstream stream(temp_sidecar_path_);
+      if (!stream.is_open()) {
+        throw std::runtime_error("unable to create video sidecar");
+      }
+      stream << std::setw(2) << metadata << '\n';
+      if (!stream) throw std::runtime_error("failed to write video sidecar");
+      stream.close();
+      fs::rename(temp_video_path_, final_path_);
+      try {
+        fs::rename(temp_sidecar_path_, sidecar_path_);
+      } catch (...) {
+        removeFile(final_path_);
+        throw;
+      }
+      completed_ = true;
+    } catch (...) {
+      removeFile(temp_video_path_);
+      removeFile(temp_sidecar_path_);
+      throw;
+    }
+  }
+
+  void cancel() noexcept {
+    if (completed_) return;
+    writer_.release();
+    removeFile(temp_video_path_);
+    removeFile(temp_sidecar_path_);
+  }
+
+  size_t framesWritten() const { return frames_written_; }
+  const fs::path& finalPath() const { return final_path_; }
+  const std::string& codec() const { return codec_; }
+  const std::string& backend() const { return backend_; }
+
+  static constexpr int kWidth = 1920;
+  static constexpr int kHeight = 1080;
+
+ private:
+  static void removeFile(const fs::path& path) noexcept {
+    if (path.empty()) return;
+    std::error_code error;
+    fs::remove(path, error);
+  }
+
+  fs::path final_path_;
+  fs::path sidecar_path_;
+  fs::path temp_video_path_;
+  fs::path temp_sidecar_path_;
+  cv::VideoWriter writer_;
+  std::string codec_;
+  std::string backend_;
+  double fps_ = 0.0;
+  size_t start_index_ = 0;
+  size_t end_index_ = 0;
+  size_t frames_written_ = 0;
+  bool completed_ = false;
+};
+
+struct ExportSnapshot {
+  bool show_points = false;
+  bool show_left = true;
+  bool show_right = true;
+  bool show_hands = true;
+  bool show_apriltags = true;
+  bool show_tag_overlay = true;
+  bool show_origin = true;
+  int history_frames = 120;
+  double point_size = 2.0;
+  double line_width = 3.0;
+  double hand_scale = 1.0;
+  double fov_deg = 60.0;
+  pangolin::OpenGlMatrix model_view;
+  pangolin::OpenGlMatrix projection;
+  size_t start_index = 0;
+  std::vector<int> tag_ids;
+  nlohmann::json metadata;
+};
+
 int runGui(
     const Options& options, const AlignmentData& alignment,
     PlaybackCache& cache,
@@ -2298,7 +2532,7 @@ int runGui(
   pangolin::Var<int> frame("ui.frame", 0, 0,
                            static_cast<int>(timeline.size() - 1));
   pangolin::Var<double> speed("ui.speed", 1.0, 0.25, 4.0);
-  pangolin::Var<bool> show_points("ui.show_points", true, true);
+  pangolin::Var<bool> show_points("ui.show_points", false, true);
   pangolin::Var<bool> show_left("ui.show_left", true, true);
   pangolin::Var<bool> show_right("ui.show_right", true, true);
   pangolin::Var<bool> show_hands("ui.show_hands", true, true);
@@ -2313,6 +2547,15 @@ int runGui(
   pangolin::Var<double> point_size("ui.point_size", 2.0, 1.0, 8.0);
   pangolin::Var<double> line_width("ui.line_width", 3.0, 1.0, 8.0);
   pangolin::Var<double> hand_scale("ui.hand_scale", 1.0, 0.5, 2.0);
+  pangolin::Var<double> fov_deg("ui.fov_deg", options.view_fov_deg, 20.0,
+                                120.0);
+  const fs::path default_video_path =
+      options.video_output_path.empty()
+          ? fs::path(options.alignment_dir) / "map_alignment.mp4"
+          : fs::path(options.video_output_path);
+  pangolin::Var<std::string> video_path("ui.video_path",
+                                        default_video_path.string());
+  pangolin::Var<std::string> video_status("ui.video_status", "idle");
   pangolin::Var<std::string> timestamp_text("ui.timestamp", "loading");
   pangolin::Var<std::string> sync_text("ui.right_delta", "loading");
   pangolin::Var<std::string> status_text("ui.status", "loading");
@@ -2330,14 +2573,28 @@ int runGui(
   pangolin::Var<std::string> tag_quality_text("ui.tag_quality",
                                               tag_summary.str());
 
+  bool export_requested = false;
+  bool cancel_export_requested = false;
+  bool reset_auto_view_requested = false;
+  bool export_active = false;
   using Button = pangolin::Var<std::function<void(void)>>;
   Button previous("ui.previous", [&]() {
+    if (export_active) return;
     play = false;
     frame = std::max(0, int(frame) - 1);
   });
   Button next("ui.next", [&]() {
+    if (export_active) return;
     play = false;
     frame = std::min(static_cast<int>(timeline.size() - 1), int(frame) + 1);
+  });
+  Button reset_auto_view("ui.reset_auto_view",
+                         [&]() { reset_auto_view_requested = true; });
+  Button export_mp4("ui.export_mp4", [&]() {
+    if (!export_active) export_requested = true;
+  });
+  Button cancel_export("ui.cancel_export", [&]() {
+    if (export_active) cancel_export_requested = true;
   });
 
   pangolin::OpenGlRenderState camera(
@@ -2383,15 +2640,213 @@ int runGui(
     }
   }
 
+  const std::vector<Eigen::Vector3d> left_trajectory_points =
+      trajectoryPositions(alignment.left_trajectory);
+  const std::vector<Eigen::Vector3d> right_trajectory_points =
+      trajectoryPositions(alignment.right_trajectory);
+  std::array<const GuiApriltag*, 2> auto_view_tags{};
+  std::vector<Eigen::Vector3d> auto_view_tag_corners;
+  std::vector<int> auto_view_tag_ids;
+  std::string auto_view_error;
+  try {
+    auto_view_tags = selectViewTags(alignment, options.view_tag_ids);
+    auto_view_tag_corners = viewTagCorners(auto_view_tags);
+    auto_view_tag_ids = {auto_view_tags[0]->id, auto_view_tags[1]->id};
+  } catch (const std::exception& error) {
+    auto_view_error = error.what();
+    video_status = "auto view unavailable: " + auto_view_error;
+  }
+
+  const auto update_projection = [&]() {
+    const int width = std::max(1, display3d.v.w);
+    const int height = std::max(1, display3d.v.h);
+    constexpr double kPi = 3.14159265358979323846;
+    const double focal =
+        0.5 * height / std::tan(0.5 * double(fov_deg) * kPi / 180.0);
+    camera.SetProjectionMatrix(pangolin::ProjectionMatrix(
+        width, height, focal, focal, 0.5 * width, 0.5 * height, 0.01,
+        10000.0));
+  };
+  const auto apply_auto_view = [&]() {
+    if (!auto_view_error.empty()) {
+      video_status = "auto view unavailable: " + auto_view_error;
+      return;
+    }
+    try {
+      const Eigen::Vector3d first_center =
+          0.5 * (tagCenter(auto_view_tags[0]->T_left_tag,
+                           auto_view_tags[0]->size_m) +
+                 tagCenter(auto_view_tags[0]->T_left_aligned_right_tag,
+                           auto_view_tags[0]->size_m));
+      const Eigen::Vector3d second_center =
+          0.5 * (tagCenter(auto_view_tags[1]->T_left_tag,
+                           auto_view_tags[1]->size_m) +
+                 tagCenter(auto_view_tags[1]->T_left_aligned_right_tag,
+                           auto_view_tags[1]->size_m));
+      const double aspect =
+          display3d.v.h > 0
+              ? static_cast<double>(display3d.v.w) / display3d.v.h
+              : (1920.0 * 0.62 - kUiWidth) / 1080.0;
+      const basalt::MapAlignmentCameraView view =
+          basalt::computeMapAlignmentCameraView(
+              first_center, second_center, auto_view_tag_corners,
+              left_trajectory_points, right_trajectory_points, aspect,
+              double(fov_deg));
+      update_projection();
+      camera.SetModelViewMatrix(pangolin::ModelViewLookAt(
+          view.eye_world.x(), view.eye_world.y(), view.eye_world.z(),
+          view.target_world.x(), view.target_world.y(), view.target_world.z(),
+          view.up_world.x(), view.up_world.y(), view.up_world.z()));
+      video_status = fmt::format("auto view tags {}/{}", auto_view_tag_ids[0],
+                                 auto_view_tag_ids[1]);
+    } catch (const std::exception& error) {
+      auto_view_error = error.what();
+      video_status = "auto view unavailable: " + auto_view_error;
+    }
+  };
+  apply_auto_view();
+
+  std::unique_ptr<Mp4ExportSession> exporter;
+  ExportSnapshot export_snapshot;
+  size_t export_index = 0;
   size_t requested_index = std::numeric_limits<size_t>::max();
   size_t committed_index = std::numeric_limits<size_t>::max();
   bool playback_timing_valid = false;
+  bool camera_follow_active = false;
   double last_speed = double(speed);
   std::chrono::steady_clock::time_point next_frame_due;
   const std::array<uint8_t, 3> left_color{40, 120, 255};
   const std::array<uint8_t, 3> right_color{255, 120, 40};
+  const auto stop_camera_follow = [&]() {
+    if (camera_follow_active) {
+      camera.Unfollow();
+      camera_follow_active = false;
+    }
+    follow_left = false;
+  };
 
   while (!pangolin::ShouldQuit()) {
+    if (!bool(follow_left) && camera_follow_active) stop_camera_follow();
+    if (reset_auto_view_requested && !export_active) {
+      reset_auto_view_requested = false;
+      stop_camera_follow();
+      apply_auto_view();
+    }
+    if (!export_active) update_projection();
+
+    if (export_requested && !export_active) {
+      export_requested = false;
+      try {
+        play = false;
+        stop_camera_follow();
+        export_snapshot.show_points = bool(show_points);
+        export_snapshot.show_left = bool(show_left);
+        export_snapshot.show_right = bool(show_right);
+        export_snapshot.show_hands = bool(show_hands);
+        export_snapshot.show_apriltags = bool(show_apriltags);
+        export_snapshot.show_tag_overlay = bool(show_tag_overlay);
+        export_snapshot.show_origin = bool(show_origin);
+        export_snapshot.history_frames = int(history_frames);
+        export_snapshot.point_size = double(point_size);
+        export_snapshot.line_width = double(line_width);
+        export_snapshot.hand_scale = double(hand_scale);
+        export_snapshot.fov_deg = double(fov_deg);
+        export_snapshot.model_view = camera.GetModelViewMatrix();
+        export_snapshot.projection = camera.GetProjectionMatrix();
+        export_snapshot.start_index = static_cast<size_t>(int(frame));
+        export_snapshot.tag_ids = auto_view_tag_ids;
+        export_index = export_snapshot.start_index;
+
+        const Eigen::Matrix4d T_view_from_world =
+            static_cast<Eigen::Matrix4d>(export_snapshot.model_view);
+        if (!basalt::isValidCameraModelView(T_view_from_world)) {
+          throw std::runtime_error(
+              "camera model-view matrix is invalid; reset the automatic "
+              "view before exporting");
+        }
+        const Eigen::Matrix4d T_world_from_view = T_view_from_world.inverse();
+        if (!T_world_from_view.allFinite()) {
+          throw std::runtime_error(
+              "camera model-view matrix cannot be inverted");
+        }
+
+        const double fps = basalt::estimateTimelineFps(
+            timestamps[kLeftFront], timeline);
+        exporter = std::make_unique<Mp4ExportSession>(
+            fs::path(std::string(video_path)), fps, export_index,
+            timeline.size() - 1);
+
+        export_snapshot.metadata = {
+            {"format", "basalt_map_alignment_video_v1"},
+            {"source",
+             {{"alignment_dir", fs::absolute(options.alignment_dir).string()},
+              {"mcap", fs::absolute(options.mcap_path).string()}}},
+            {"video",
+             {{"start_t_ns",
+               timestamps[kLeftFront][timeline[export_index]]},
+              {"end_t_ns", timestamps[kLeftFront][timeline.back()]}}},
+            {"camera",
+             {{"matrix_convention",
+               "T_view_from_world transforms world points into Pangolin/OpenGL view coordinates"},
+              {"T_view_from_world", matrixJson(export_snapshot.model_view)},
+              {"projection_matrix", matrixJson(export_snapshot.projection)},
+              {"position_world_m",
+               {T_world_from_view(0, 3), T_world_from_view(1, 3),
+                T_world_from_view(2, 3)}},
+              {"vertical_fov_deg", export_snapshot.fov_deg},
+              {"near_plane_m", 0.01},
+              {"far_plane_m", 10000.0},
+              {"auto_view_tag_ids", export_snapshot.tag_ids}}},
+            {"display",
+             {{"show_points", export_snapshot.show_points},
+              {"show_left", export_snapshot.show_left},
+              {"show_right", export_snapshot.show_right},
+              {"show_hands", export_snapshot.show_hands},
+              {"show_apriltags", export_snapshot.show_apriltags},
+              {"show_tag_overlay", export_snapshot.show_tag_overlay},
+              {"show_origin", export_snapshot.show_origin},
+              {"history_frames", export_snapshot.history_frames},
+              {"point_size", export_snapshot.point_size},
+              {"line_width", export_snapshot.line_width},
+              {"hand_scale", export_snapshot.hand_scale}}}};
+        export_active = true;
+        frame = static_cast<int>(export_index);
+        requested_index = std::numeric_limits<size_t>::max();
+        video_status = fmt::format("exporting 0/{} ({}/{})",
+                                   timeline.size() - export_index,
+                                   exporter->codec(), exporter->backend());
+      } catch (const std::exception& error) {
+        exporter.reset();
+        video_status = std::string("export failed: ") + error.what();
+      }
+    }
+
+    if (cancel_export_requested) {
+      cancel_export_requested = false;
+      if (exporter) exporter->cancel();
+      exporter.reset();
+      export_active = false;
+      video_status = "export cancelled";
+    }
+
+    if (export_active) {
+      show_points = export_snapshot.show_points;
+      show_left = export_snapshot.show_left;
+      show_right = export_snapshot.show_right;
+      show_hands = export_snapshot.show_hands;
+      show_apriltags = export_snapshot.show_apriltags;
+      show_tag_overlay = export_snapshot.show_tag_overlay;
+      show_origin = export_snapshot.show_origin;
+      history_frames = export_snapshot.history_frames;
+      point_size = export_snapshot.point_size;
+      line_width = export_snapshot.line_width;
+      hand_scale = export_snapshot.hand_scale;
+      fov_deg = export_snapshot.fov_deg;
+      camera.SetModelViewMatrix(export_snapshot.model_view);
+      camera.SetProjectionMatrix(export_snapshot.projection);
+      frame = static_cast<int>(export_index);
+    }
+
     const auto now = std::chrono::steady_clock::now();
     const size_t selected = static_cast<size_t>(int(frame));
     if (selected != requested_index) {
@@ -2444,7 +2899,8 @@ int runGui(
     }
     if (!play) playback_timing_valid = false;
 
-    if (play && committed_index != std::numeric_limits<size_t>::max() &&
+    if (!export_active && play &&
+        committed_index != std::numeric_limits<size_t>::max() &&
         committed_index == requested_index && !worker.loading()) {
       if (committed_index + 1 >= timeline.size()) {
         play = false;
@@ -2480,6 +2936,12 @@ int runGui(
     status_text = decode_error.empty()
                       ? (worker.loading() ? "seeking" : "ready")
                       : decode_error;
+    if (export_active && !decode_error.empty()) {
+      if (exporter) exporter->cancel();
+      exporter.reset();
+      export_active = false;
+      video_status = "export failed: " + decode_error;
+    }
 
     glClearColor(0.08f, 0.08f, 0.10f, 1.0f);
     glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
@@ -2495,7 +2957,10 @@ int runGui(
         interpolatePose(alignment.right_trajectory, current_t_ns);
     const Sophus::SE3d left_front_pose = left_imu_pose * left_T_imu_front;
     const Sophus::SE3d right_front_pose = right_imu_pose * right_T_imu_front;
-    if (follow_left) camera.Follow(left_front_pose.matrix());
+    if (follow_left) {
+      camera.Follow(left_front_pose.matrix());
+      camera_follow_active = true;
+    }
     if (show_points) drawMapPoints(alignment.map_points, float(point_size));
     if (show_apriltags) drawApriltags(alignment.apriltags, float(line_width));
     if (show_left) {
@@ -2520,6 +2985,52 @@ int runGui(
     if (show_origin) {
       pangolin::glDrawAxis(Sophus::SE3d().matrix(), 0.5);
     }
+
+    const bool export_frame_ready =
+        export_active && exporter && committed_index == export_index &&
+        !worker.loading() && decode_error.empty();
+    if (export_active && exporter) {
+      video_status = fmt::format(
+          "exporting {}/{} ({}/{})", exporter->framesWritten(),
+          timeline.size() - export_snapshot.start_index, exporter->codec(),
+          exporter->backend());
+    }
+    if (export_frame_ready) {
+      try {
+        pangolin::DisplayBase().Render();
+        const pangolin::TypedImage rgb_frame = pangolin::ReadFramebuffer(
+            pangolin::DisplayBase().v, "RGB24");
+        cv::Mat rgb(rgb_frame.h, rgb_frame.w, CV_8UC3, rgb_frame.ptr,
+                    rgb_frame.pitch);
+        cv::Mat upright_rgb;
+        cv::flip(rgb, upright_rgb, 0);
+        cv::Mat bgr;
+        cv::cvtColor(upright_rgb, bgr, cv::COLOR_RGB2BGR);
+        if (bgr.cols != Mp4ExportSession::kWidth ||
+            bgr.rows != Mp4ExportSession::kHeight) {
+          cv::resize(bgr, bgr,
+                     cv::Size(Mp4ExportSession::kWidth,
+                              Mp4ExportSession::kHeight),
+                     0.0, 0.0, cv::INTER_AREA);
+        }
+        exporter->write(bgr);
+        if (export_index + 1 >= timeline.size()) {
+          const fs::path completed_path = exporter->finalPath();
+          exporter->finish(export_snapshot.metadata);
+          exporter.reset();
+          export_active = false;
+          video_status = "saved " + completed_path.string();
+        } else {
+          ++export_index;
+          frame = static_cast<int>(export_index);
+        }
+      } catch (const std::exception& error) {
+        if (exporter) exporter->cancel();
+        exporter.reset();
+        export_active = false;
+        video_status = std::string("export failed: ") + error.what();
+      }
+    }
     pangolin::FinishFrame();
   }
   return 0;
@@ -2542,6 +3053,14 @@ int alignmentMain(int argc, char** argv) {
       ->check(CLI::Range(size_t(1), size_t(512)));
   app.add_option("--max-sync-delta-ms", options.max_sync_delta_ms)
       ->check(CLI::PositiveNumber);
+  app.add_option("--video-output", options.video_output_path,
+                 "MP4 output path; defaults to <alignment-dir>/map_alignment.mp4");
+  app.add_option("--view-tag-ids", options.view_tag_ids,
+                 "Two AprilTag IDs used for automatic camera framing")
+      ->expected(2);
+  app.add_option("--view-fov-deg", options.view_fov_deg,
+                 "Initial vertical field of view for the 3D view")
+      ->check(CLI::Range(20.0, 120.0));
   app.add_flag("--validate-only", options.validate_only);
   try {
     app.parse(argc, argv);
@@ -2568,12 +3087,28 @@ int alignmentMain(int argc, char** argv) {
         buildTimeline(alignment, reference_timestamps);
 
     const auto& quality = alignment.report.at("quality");
-    std::cout << "Alignment: left=" << alignment.left_trajectory.size()
-              << " poses, right=" << alignment.right_trajectory.size()
-              << " poses, map=" << alignment.map_points.size()
-              << " points, RMSE=" << quality.value("rmse_m", 0.0)
-              << " m, inliers=" << quality.value("inliers", size_t(0))
-              << ", timeline=" << timeline.size() << " frames" << std::endl;
+    std::ostringstream alignment_summary;
+    alignment_summary << "Alignment: left=" << alignment.left_trajectory.size()
+                      << " poses, right=" << alignment.right_trajectory.size()
+                      << " poses, map=" << alignment.map_points.size()
+                      << " points, 3D RMSE="
+                      << quality.value("rmse_m", 0.0)
+                      << " m, 3D inliers="
+                      << quality.value("inliers", size_t(0));
+    const auto feature_quality =
+        quality.value("feature_reprojection", nlohmann::json::object());
+    const auto combined_feature_quality =
+        feature_quality.value("combined", nlohmann::json::object());
+    const auto feature_errors = combined_feature_quality.value(
+        "inlier_reprojection", nlohmann::json::object());
+    if (feature_errors.value("available", false)) {
+      alignment_summary << ", 2D-3D RMSE="
+                        << feature_errors.value("rmse_px", 0.0)
+                        << " px, 2D-3D inliers="
+                        << combined_feature_quality.value("inliers", size_t(0));
+    }
+    alignment_summary << ", timeline=" << timeline.size() << " frames";
+    std::cout << alignment_summary.str() << std::endl;
     if (options.validate_only) {
       validateDecode(cache, reference_timestamps, timeline,
                      options.image_scale, options.frame_cache_size,

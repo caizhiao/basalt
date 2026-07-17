@@ -21,6 +21,155 @@ void expectPoseNear(const Sophus::SE3d& actual, const Sophus::SE3d& expected,
   EXPECT_LT((expected.inverse() * actual).log().norm(), tolerance);
 }
 
+struct SyntheticAlignmentMaps {
+  basalt::MapperMap reference;
+  basalt::MapperMap target;
+  Sophus::SE3d T_reference_from_target;
+};
+
+Eigen::Vector2d projectSyntheticPoint(const basalt::MapperMap& map,
+                                      const Sophus::SE3d& T_w_c,
+                                      const Eigen::Vector3d& p_w) {
+  const Eigen::Vector3d p_c = T_w_c.inverse() * p_w;
+  Eigen::Vector4d p_c_h;
+  p_c_h << p_c, 1.0;
+  Eigen::Vector2d pixel;
+  if (!map.calibration.intrinsics[0].project(p_c_h, pixel))
+    throw std::runtime_error("synthetic point is not projectable");
+  return pixel;
+}
+
+std::array<Eigen::Vector3d, 4> syntheticTagCorners(double size_m) {
+  return {Eigen::Vector3d(0, 0, 0), Eigen::Vector3d(size_m, 0, 0),
+          Eigen::Vector3d(size_m, size_m, 0), Eigen::Vector3d(0, size_m, 0)};
+}
+
+SyntheticAlignmentMaps makeSyntheticAlignmentMaps(bool one_sided_landmarks,
+                                                  double feature_bias_px,
+                                                  bool include_apriltag) {
+  SyntheticAlignmentMaps maps;
+  maps.T_reference_from_target =
+      Sophus::SE3d(Sophus::SO3d::exp(Eigen::Vector3d(0.02, -0.03, 0.08)),
+                   Eigen::Vector3d(0.25, -0.12, 0.08));
+
+  Eigen::Vector4d intrinsics;
+  intrinsics << 200.0, 200.0, 320.0, 240.0;
+  basalt::GenericCamera<double> camera =
+      basalt::GenericCamera<double>::fromString("pinhole");
+  camera.variant = basalt::PinholeCamera<double>(intrinsics);
+  for (basalt::MapperMap* map : {&maps.reference, &maps.target}) {
+    map->calibration.intrinsics.push_back(camera);
+    map->calibration.T_i_c.emplace_back();
+    map->calibration.resolution.emplace_back(640, 480);
+  }
+
+  std::vector<Eigen::Vector3d> reference_points;
+  for (size_t i = 0; i < 12; ++i) {
+    const double x = -0.7 + 0.28 * static_cast<double>(i % 6);
+    const double y = -0.45 + 0.45 * static_cast<double>((i / 3) % 3);
+    const double z = 4.0 + 0.35 * static_cast<double>(i % 4);
+    reference_points.emplace_back(x, y, z);
+  }
+  for (size_t i = 0; i < reference_points.size(); ++i) {
+    const bool reference_has_landmark = !one_sided_landmarks || i >= 6;
+    const bool target_has_landmark = !one_sided_landmarks || i < 6;
+    if (reference_has_landmark) {
+      maps.reference.landmarks.push_back(
+          {static_cast<int64_t>(100 + i), reference_points[i], 3});
+    }
+    if (target_has_landmark) {
+      maps.target.landmarks.push_back(
+          {static_cast<int64_t>(200 + i),
+           maps.T_reference_from_target.inverse() * reference_points[i], 3});
+    }
+  }
+
+  for (size_t frame = 0; frame < 3; ++frame) {
+    const int64_t t_ns = 1000 + static_cast<int64_t>(frame);
+    const Sophus::SE3d T_reference_camera(
+        Sophus::SO3d::exp(Eigen::Vector3d(0.0, 0.015 * frame, 0.0)),
+        Eigen::Vector3d(0.18 * frame, 0.04 * frame, 0.0));
+    const Sophus::SE3d T_target_camera =
+        maps.T_reference_from_target.inverse() * T_reference_camera;
+    maps.reference.keyframes.push_back({t_ns, T_reference_camera});
+    maps.target.keyframes.push_back({t_ns, T_target_camera});
+
+    basalt::MapperMapImage reference_image;
+    basalt::MapperMapImage target_image;
+    reference_image.tcid = {t_ns, 0};
+    target_image.tcid = {t_ns, 0};
+    for (size_t i = 0; i < reference_points.size(); ++i) {
+      std::bitset<256> descriptor;
+      for (size_t bit = 0; bit < 8; ++bit) descriptor.set(i * 8 + bit);
+      Eigen::Vector2d reference_pixel = projectSyntheticPoint(
+          maps.reference, T_reference_camera, reference_points[i]);
+      Eigen::Vector2d target_pixel = projectSyntheticPoint(
+          maps.target, T_target_camera,
+          maps.T_reference_from_target.inverse() * reference_points[i]);
+      if (one_sided_landmarks && i < 6) reference_pixel.x() += feature_bias_px;
+      if (one_sided_landmarks && i >= 6) target_pixel.x() += feature_bias_px;
+      reference_image.keypoints.corners.push_back(reference_pixel);
+      target_image.keypoints.corners.push_back(target_pixel);
+      reference_image.keypoints.corner_angles.push_back(0.0);
+      target_image.keypoints.corner_angles.push_back(0.0);
+      reference_image.keypoints.corner_descriptors.push_back(descriptor);
+      target_image.keypoints.corner_descriptors.push_back(descriptor);
+      reference_image.landmark_ids.push_back(
+          (!one_sided_landmarks || i >= 6) ? static_cast<int64_t>(100 + i)
+                                           : basalt::kInvalidMapperLandmarkId);
+      target_image.landmark_ids.push_back(
+          (!one_sided_landmarks || i < 6) ? static_cast<int64_t>(200 + i)
+                                          : basalt::kInvalidMapperLandmarkId);
+    }
+    maps.reference.images.push_back(std::move(reference_image));
+    maps.target.images.push_back(std::move(target_image));
+  }
+
+  if (include_apriltag) {
+    constexpr double kTagSizeM = 0.3;
+    const Sophus::SE3d T_reference_tag(
+        Sophus::SO3d::exp(Eigen::Vector3d(0.04, -0.02, 0.01)),
+        Eigen::Vector3d(-0.2, -0.15, 3.5));
+    const Sophus::SE3d T_target_tag =
+        maps.T_reference_from_target.inverse() * T_reference_tag;
+    maps.reference.apriltags.push_back({7, kTagSizeM, T_reference_tag, 3, 3});
+    maps.target.apriltags.push_back({7, kTagSizeM, T_target_tag, 3, 3});
+    for (size_t frame = 0; frame < 3; ++frame) {
+      basalt::MapperMapApriltagObservation reference_observation;
+      basalt::MapperMapApriltagObservation target_observation;
+      reference_observation.tag_id = 7;
+      target_observation.tag_id = 7;
+      reference_observation.tcid = maps.reference.images[frame].tcid;
+      target_observation.tcid = maps.target.images[frame].tcid;
+      for (size_t corner = 0; corner < 4; ++corner) {
+        reference_observation.corners_px[corner] = projectSyntheticPoint(
+            maps.reference, maps.reference.keyframes[frame].T_w_i,
+            T_reference_tag * syntheticTagCorners(kTagSizeM)[corner]);
+        target_observation.corners_px[corner] = projectSyntheticPoint(
+            maps.target, maps.target.keyframes[frame].T_w_i,
+            T_target_tag * syntheticTagCorners(kTagSizeM)[corner]);
+      }
+      maps.reference.apriltag_observations.push_back(reference_observation);
+      maps.target.apriltag_observations.push_back(target_observation);
+    }
+  }
+  return maps;
+}
+
+basalt::MapAlignmentOptions syntheticAlignmentOptions() {
+  basalt::MapAlignmentOptions options;
+  options.candidates_per_image = 3;
+  options.bow_score_threshold = 0.0;
+  options.min_descriptor_matches = 6;
+  options.min_inliers = 6;
+  options.min_reference_keyframes = 1;
+  options.min_target_keyframes = 1;
+  options.ransac_inlier_threshold_m = 0.02;
+  options.feature_reprojection_gate_px = 12.0;
+  options.feature_inlier_threshold_px = 8.0;
+  return options;
+}
+
 TEST(MapAlignment, RecoversKnownRigidTransformWithoutScale) {
   const Sophus::SE3d expected(
       Sophus::SO3d::exp(Eigen::Vector3d(0.2, -0.1, 0.35)),
@@ -40,6 +189,63 @@ TEST(MapAlignment, RecoversKnownRigidTransformWithoutScale) {
   const Sophus::SE3d actual =
       basalt::estimateRigidTransform(correspondences, indices);
   expectPoseNear(actual, expected);
+}
+
+TEST(MapAlignment, UsesBidirectionalOneSidedLandmarks) {
+  const SyntheticAlignmentMaps maps =
+      makeSyntheticAlignmentMaps(true, 0.0, true);
+  const basalt::MapAlignmentResult result = basalt::alignMapperMaps(
+      maps.reference, maps.target, syntheticAlignmentOptions());
+
+  expectPoseNear(result.T_reference_from_target, maps.T_reference_from_target,
+                 1e-6);
+  EXPECT_GE(result.reference_2d_target_3d.correspondences, 18u);
+  EXPECT_GE(result.target_2d_reference_3d.correspondences, 18u);
+  EXPECT_EQ(result.reference_2d_target_3d.inliers,
+            result.reference_2d_target_3d.correspondences);
+  EXPECT_EQ(result.target_2d_reference_3d.inliers,
+            result.target_2d_reference_3d.correspondences);
+  EXPECT_EQ(result.landmark_correspondences, 0u);
+}
+
+TEST(MapAlignment, StrongApriltagWeightDominatesBiasedFeatures) {
+  const SyntheticAlignmentMaps maps =
+      makeSyntheticAlignmentMaps(true, 6.0, true);
+  basalt::MapAlignmentOptions weak_options = syntheticAlignmentOptions();
+  weak_options.apriltag_weight = 1.0;
+  basalt::MapAlignmentOptions strong_options = syntheticAlignmentOptions();
+  strong_options.apriltag_weight = 20.0;
+
+  const basalt::MapAlignmentResult weak =
+      basalt::alignMapperMaps(maps.reference, maps.target, weak_options);
+  const basalt::MapAlignmentResult strong =
+      basalt::alignMapperMaps(maps.reference, maps.target, strong_options);
+  const double weak_error =
+      (maps.T_reference_from_target.inverse() * weak.T_reference_from_target)
+          .log()
+          .norm();
+  const double strong_error =
+      (maps.T_reference_from_target.inverse() * strong.T_reference_from_target)
+          .log()
+          .norm();
+
+  EXPECT_LT(strong_error, weak_error);
+  EXPECT_LT(strong.combined_apriltag_reprojection.rmse_px,
+            weak.combined_apriltag_reprojection.rmse_px);
+}
+
+TEST(MapAlignment, PreservesLandmarkRansacWithoutApriltags) {
+  const SyntheticAlignmentMaps maps =
+      makeSyntheticAlignmentMaps(false, 0.0, false);
+  basalt::MapAlignmentOptions options = syntheticAlignmentOptions();
+  options.use_apriltags = false;
+  const basalt::MapAlignmentResult result =
+      basalt::alignMapperMaps(maps.reference, maps.target, options);
+
+  expectPoseNear(result.T_reference_from_target, maps.T_reference_from_target,
+                 1e-6);
+  EXPECT_EQ(result.combined_feature_reprojection.correspondences, 0u);
+  EXPECT_EQ(result.alignment_method, "landmarks");
 }
 
 TEST(MapAlignment, WeightedEstimateSuppressesBadCorrespondence) {

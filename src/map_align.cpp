@@ -80,6 +80,15 @@ nlohmann::json reprojectionJson(
           {"max_px", value.max_px}};
 }
 
+nlohmann::json featureReprojectionJson(
+    const basalt::MapAlignmentResult::FeatureReprojectionSummary& value) {
+  return {{"candidate_matches", value.candidate_matches},
+          {"correspondences", value.correspondences},
+          {"inliers", value.inliers},
+          {"keyframes", value.keyframes},
+          {"inlier_reprojection", reprojectionJson(value.inlier_reprojection)}};
+}
+
 nlohmann::json pointsJson(const std::array<Eigen::Vector2d, 4>& points) {
   nlohmann::json result = nlohmann::json::array();
   for (const auto& point : points) result.push_back({point.x(), point.y()});
@@ -114,10 +123,16 @@ int main(int argc, char** argv) {
   app.add_option("--min-inliers", options.min_inliers);
   app.add_option("--min-reference-keyframes", options.min_reference_keyframes);
   app.add_option("--min-target-keyframes", options.min_target_keyframes);
+  app.add_option("--feature-reprojection-gate-px",
+                 options.feature_reprojection_gate_px)
+      ->check(CLI::PositiveNumber);
+  app.add_option("--feature-huber-px", options.feature_huber_delta_px)
+      ->check(CLI::PositiveNumber);
+  app.add_option("--feature-inlier-px", options.feature_inlier_threshold_px)
+      ->check(CLI::PositiveNumber);
   app.add_flag_function(
-      "--disable-apriltag", [&options](std::int64_t) {
-        options.use_apriltags = false;
-      },
+      "--disable-apriltag",
+      [&options](std::int64_t) { options.use_apriltags = false; },
       "Disable AprilTag alignment and use landmark correspondences only");
   app.add_option("--apriltag-weight", options.apriltag_weight)
       ->check(CLI::PositiveNumber);
@@ -192,6 +207,19 @@ int main(int argc, char** argv) {
         reprojectionJson(alignment.target_apriltag_reprojection);
     report["quality"]["apriltag_reprojection"]["combined"] =
         reprojectionJson(alignment.combined_apriltag_reprojection);
+    report["quality"]["feature_reprojection"]["left_2d_right_3d"] =
+        featureReprojectionJson(alignment.reference_2d_target_3d);
+    report["quality"]["feature_reprojection"]["right_2d_left_3d"] =
+        featureReprojectionJson(alignment.target_2d_reference_3d);
+    report["quality"]["feature_reprojection"]["combined"] =
+        featureReprojectionJson(alignment.combined_feature_reprojection);
+    report["quality"]["weights"] = {
+        {"apriltag_to_feature", options.apriltag_weight}};
+    report["quality"]["thresholds_px"] = {
+        {"feature_reprojection_gate", options.feature_reprojection_gate_px},
+        {"feature_huber", options.feature_huber_delta_px},
+        {"feature_inlier", options.feature_inlier_threshold_px},
+        {"apriltag_huber", options.apriltag_huber_delta_px}};
     report["cameras"]["left_resolution_px"] = nlohmann::json::array();
     for (const auto& resolution : reference.calibration.resolution)
       report["cameras"]["left_resolution_px"].push_back(

@@ -3,11 +3,14 @@
 #include <algorithm>
 #include <cmath>
 #include <limits>
+#include <map>
 #include <numeric>
 #include <random>
 #include <set>
 #include <stdexcept>
+#include <tuple>
 #include <unordered_map>
+#include <utility>
 
 #include <Eigen/Geometry>
 
@@ -70,6 +73,62 @@ std::vector<MapAlignmentCorrespondence> tagCorrespondences(
   return result;
 }
 
+Sophus::SE3d initializeFromApriltags(
+    std::vector<CommonApriltag>& tags,
+    std::vector<MapAlignmentCorrespondence>& inlier_correspondences,
+    const MapAlignmentOptions& options) {
+  size_t best_candidate = 0;
+  size_t best_candidate_inliers = 0;
+  double best_candidate_error = std::numeric_limits<double>::infinity();
+  for (size_t candidate_index = 0; candidate_index < tags.size();
+       ++candidate_index) {
+    const Sophus::SE3d candidate =
+        tags[candidate_index].reference->T_w_tag *
+        tags[candidate_index].target->T_w_tag.inverse();
+    size_t inliers = 0;
+    double total_error = 0;
+    for (const auto& tag : tags) {
+      double squared_error = 0;
+      for (const auto& corner : apriltagCorners(tag.reference->size_m)) {
+        squared_error += (candidate * (tag.target->T_w_tag * corner) -
+                          tag.reference->T_w_tag * corner)
+                             .squaredNorm();
+      }
+      const double rms = std::sqrt(squared_error / 4.0);
+      if (rms <= options.apriltag_outlier_threshold_m) {
+        ++inliers;
+        total_error += rms;
+      }
+    }
+    if (inliers > best_candidate_inliers ||
+        (inliers == best_candidate_inliers &&
+         total_error < best_candidate_error)) {
+      best_candidate = candidate_index;
+      best_candidate_inliers = inliers;
+      best_candidate_error = total_error;
+    }
+  }
+
+  Sophus::SE3d transform = tags[best_candidate].reference->T_w_tag *
+                           tags[best_candidate].target->T_w_tag.inverse();
+  for (auto& tag : tags) {
+    double squared_error = 0;
+    for (const auto& corner : apriltagCorners(tag.reference->size_m)) {
+      squared_error += (transform * (tag.target->T_w_tag * corner) -
+                        tag.reference->T_w_tag * corner)
+                           .squaredNorm();
+    }
+    tag.inlier =
+        std::sqrt(squared_error / 4.0) <= options.apriltag_outlier_threshold_m;
+  }
+  inlier_correspondences = tagCorrespondences(tags, true);
+  if (inlier_correspondences.size() < 3)
+    throw std::runtime_error("common AprilTags are geometrically invalid");
+  std::vector<size_t> indices(inlier_correspondences.size());
+  std::iota(indices.begin(), indices.end(), 0);
+  return estimateRigidTransform(inlier_correspondences, indices);
+}
+
 using PoseLookup = std::unordered_map<int64_t, Sophus::SE3d>;
 
 PoseLookup poseLookup(const MapperMap& map) {
@@ -122,11 +181,89 @@ MapAlignmentResult::ReprojectionSummary summarizeErrors(
   return result;
 }
 
-Sophus::SE3d refineWithApriltagReprojection(
+struct FeatureObservation {
+  bool reference_2d = true;
+  TimeCamId tcid;
+  size_t feature_index = 0;
+  TimeCamId source_image;
+  Eigen::Vector2d detected_px = Eigen::Vector2d::Zero();
+  Eigen::Vector3d opposite_landmark = Eigen::Vector3d::Zero();
+  int64_t opposite_landmark_id = kInvalidMapperLandmarkId;
+  int descriptor_distance = 256;
+  double initial_error_px = std::numeric_limits<double>::infinity();
+};
+
+using FeatureKey = std::pair<TimeCamId, size_t>;
+using FeatureCandidateMap = std::map<FeatureKey, FeatureObservation>;
+
+bool projectFeatureObservation(const MapperMap& reference,
+                               const MapperMap& target,
+                               const PoseLookup& reference_poses,
+                               const PoseLookup& target_poses,
+                               const FeatureObservation& observation,
+                               const Sophus::SE3d& transform,
+                               Eigen::Vector2d& projection) {
+  if (observation.reference_2d) {
+    return projectWorldPoint(reference, reference_poses, observation.tcid,
+                             transform * observation.opposite_landmark,
+                             projection);
+  }
+  return projectWorldPoint(target, target_poses, observation.tcid,
+                           transform.inverse() * observation.opposite_landmark,
+                           projection);
+}
+
+bool betterFeatureCandidate(const FeatureObservation& lhs,
+                            const FeatureObservation& rhs) {
+  if (lhs.descriptor_distance != rhs.descriptor_distance)
+    return lhs.descriptor_distance < rhs.descriptor_distance;
+  if (lhs.initial_error_px != rhs.initial_error_px)
+    return lhs.initial_error_px < rhs.initial_error_px;
+  if (lhs.opposite_landmark_id != rhs.opposite_landmark_id)
+    return lhs.opposite_landmark_id < rhs.opposite_landmark_id;
+  return lhs.source_image < rhs.source_image;
+}
+
+void retainBestFeatureCandidate(FeatureCandidateMap& candidates,
+                                FeatureObservation observation) {
+  const FeatureKey key{observation.tcid, observation.feature_index};
+  const auto it = candidates.find(key);
+  if (it == candidates.end()) {
+    candidates.emplace(key, std::move(observation));
+  } else if (betterFeatureCandidate(observation, it->second)) {
+    it->second = std::move(observation);
+  }
+}
+
+std::vector<FeatureObservation> uniqueFeatureObservations(
+    const FeatureCandidateMap& candidates) {
+  std::vector<FeatureObservation> ranked;
+  ranked.reserve(candidates.size());
+  for (const auto& entry : candidates) ranked.push_back(entry.second);
+  std::sort(ranked.begin(), ranked.end(), betterFeatureCandidate);
+
+  std::set<std::pair<TimeCamId, int64_t>> used_landmarks;
+  std::vector<FeatureObservation> result;
+  result.reserve(ranked.size());
+  for (const FeatureObservation& observation : ranked) {
+    if (used_landmarks
+            .emplace(observation.tcid, observation.opposite_landmark_id)
+            .second) {
+      result.push_back(observation);
+    }
+  }
+  std::sort(result.begin(), result.end(), [](const auto& lhs, const auto& rhs) {
+    return std::tie(lhs.tcid, lhs.feature_index, lhs.opposite_landmark_id) <
+           std::tie(rhs.tcid, rhs.feature_index, rhs.opposite_landmark_id);
+  });
+  return result;
+}
+
+Sophus::SE3d refineWithApriltagAndFeatureReprojection(
     const MapperMap& reference, const MapperMap& target,
     const std::vector<CommonApriltag>& tags,
-    const std::vector<MapAlignmentCorrespondence>& landmarks,
-    const std::vector<size_t>& landmark_inliers,
+    const std::vector<FeatureObservation>& reference_2d_target_3d,
+    const std::vector<FeatureObservation>& target_2d_reference_3d,
     const MapAlignmentOptions& options, Sophus::SE3d transform) {
   if (tags.empty() || options.joint_refinement_iterations == 0)
     return transform;
@@ -135,49 +272,86 @@ Sophus::SE3d refineWithApriltagReprojection(
   std::unordered_map<int, const CommonApriltag*> tag_lookup;
   for (const auto& tag : tags)
     if (tag.inlier) tag_lookup.emplace(tag.reference->id, &tag);
-  size_t tag_corner_capacity = 0;
-  for (const auto& observation : reference.apriltag_observations)
-    if (tag_lookup.count(observation.tag_id)) tag_corner_capacity += 4;
-  for (const auto& observation : target.apriltag_observations)
-    if (tag_lookup.count(observation.tag_id)) tag_corner_capacity += 4;
-  if (tag_corner_capacity == 0) return transform;
 
+  std::unordered_map<int, std::array<size_t, 2>> tag_observation_counts;
+  for (const auto& observation : reference.apriltag_observations)
+    if (tag_lookup.count(observation.tag_id))
+      ++tag_observation_counts[observation.tag_id][0];
+  for (const auto& observation : target.apriltag_observations)
+    if (tag_lookup.count(observation.tag_id))
+      ++tag_observation_counts[observation.tag_id][1];
+  size_t active_tags = 0;
+  for (const auto& entry : tag_observation_counts)
+    if (entry.second[0] + entry.second[1] > 0) ++active_tags;
+  if (active_tags == 0) return transform;
+
+  const size_t feature_directions =
+      static_cast<size_t>(!reference_2d_target_3d.empty()) +
+      static_cast<size_t>(!target_2d_reference_3d.empty());
   constexpr double kEpsilon = 1e-6;
   const auto huber_weight = [](double norm) {
     return norm <= 1.0 ? 1.0 : 1.0 / std::max(norm, 1e-12);
   };
+
   for (size_t iteration = 0; iteration < options.joint_refinement_iterations;
        ++iteration) {
     Sophus::Matrix6d H = Sophus::Matrix6d::Zero();
     Sophus::Vector6d b = Sophus::Vector6d::Zero();
 
-    for (size_t index : landmark_inliers) {
-      const auto residual_at = [&](const Sophus::SE3d& candidate) {
-        return (candidate * landmarks[index].p_target -
-                landmarks[index].p_reference) /
-               options.huber_delta_m;
-      };
-      const Eigen::Vector3d residual = residual_at(transform);
-      Eigen::Matrix<double, 3, 6> J;
-      for (int column = 0; column < 6; ++column) {
-        Sophus::Vector6d delta = Sophus::Vector6d::Zero();
-        delta[column] = kEpsilon;
-        J.col(column) =
-            (residual_at(Sophus::SE3d::exp(delta) * transform) - residual) /
-            kEpsilon;
-      }
-      const double weight = huber_weight(residual.norm()) /
-                            std::max<size_t>(1, landmark_inliers.size());
-      H.noalias() += weight * J.transpose() * J;
-      b.noalias() += weight * J.transpose() * residual;
-    }
+    const auto accumulate_features =
+        [&](const std::vector<FeatureObservation>& observations) {
+          if (observations.empty()) return;
+          const double base_weight =
+              1.0 / (feature_directions * observations.size());
+          for (const FeatureObservation& observation : observations) {
+            Eigen::Vector2d projection;
+            if (!projectFeatureObservation(reference, target, reference_poses,
+                                           target_poses, observation, transform,
+                                           projection))
+              continue;
+            const Eigen::Vector2d residual =
+                (projection - observation.detected_px) /
+                options.feature_huber_delta_px;
+            Eigen::Matrix<double, 2, 6> J;
+            bool valid = true;
+            for (int column = 0; column < 6; ++column) {
+              Sophus::Vector6d delta = Sophus::Vector6d::Zero();
+              delta[column] = kEpsilon;
+              Eigen::Vector2d perturbed;
+              if (!projectFeatureObservation(
+                      reference, target, reference_poses, target_poses,
+                      observation, Sophus::SE3d::exp(delta) * transform,
+                      perturbed)) {
+                valid = false;
+                break;
+              }
+              J.col(column) = (perturbed - projection) /
+                              (kEpsilon * options.feature_huber_delta_px);
+            }
+            if (!valid) continue;
+            const double weight = base_weight * huber_weight(residual.norm());
+            H.noalias() += weight * J.transpose() * J;
+            b.noalias() += weight * J.transpose() * residual;
+          }
+        };
+    accumulate_features(reference_2d_target_3d);
+    accumulate_features(target_2d_reference_3d);
 
-    const auto accumulate_observations = [&](const MapperMap& map,
-                                             const PoseLookup& poses,
-                                             bool reference_side) {
+    const auto accumulate_tag_observations = [&](const MapperMap& map,
+                                                 const PoseLookup& poses,
+                                                 bool reference_side) {
       for (const auto& observation : map.apriltag_observations) {
         const auto tag_it = tag_lookup.find(observation.tag_id);
-        if (tag_it == tag_lookup.end()) continue;
+        const auto count_it = tag_observation_counts.find(observation.tag_id);
+        if (tag_it == tag_lookup.end() ||
+            count_it == tag_observation_counts.end())
+          continue;
+        const size_t side = reference_side ? 0 : 1;
+        const size_t side_observations = count_it->second[side];
+        const size_t active_sides =
+            static_cast<size_t>(count_it->second[0] > 0) +
+            static_cast<size_t>(count_it->second[1] > 0);
+        if (side_observations == 0 || active_sides == 0) continue;
         const CommonApriltag& tag = *tag_it->second;
         const auto corners = apriltagCorners(tag.reference->size_m);
         for (size_t corner = 0; corner < 4; ++corner) {
@@ -209,16 +383,17 @@ Sophus::SE3d refineWithApriltagReprojection(
                             (kEpsilon * options.apriltag_huber_delta_px);
           }
           if (!valid) continue;
-          const double weight = options.apriltag_weight *
-                                huber_weight(residual.norm()) /
-                                tag_corner_capacity;
+          const double base_weight =
+              options.apriltag_weight /
+              (active_tags * active_sides * side_observations * 4.0);
+          const double weight = base_weight * huber_weight(residual.norm());
           H.noalias() += weight * J.transpose() * J;
           b.noalias() += weight * J.transpose() * residual;
         }
       }
     };
-    accumulate_observations(reference, reference_poses, true);
-    accumulate_observations(target, target_poses, false);
+    accumulate_tag_observations(reference, reference_poses, true);
+    accumulate_tag_observations(target, target_poses, false);
     H.diagonal().array() += 1e-8;
     const Sophus::Vector6d increment = -H.ldlt().solve(b);
     if (!increment.allFinite()) break;
@@ -226,6 +401,43 @@ Sophus::SE3d refineWithApriltagReprojection(
     if (increment.lpNorm<Eigen::Infinity>() < 1e-8) break;
   }
   return transform;
+}
+
+struct FeatureEvaluation {
+  MapAlignmentResult::FeatureReprojectionSummary summary;
+  std::vector<double> inlier_errors;
+  size_t invalid = 0;
+};
+
+FeatureEvaluation evaluateFeatureObservations(
+    const MapperMap& reference, const MapperMap& target,
+    const PoseLookup& reference_poses, const PoseLookup& target_poses,
+    const std::vector<FeatureObservation>& observations,
+    size_t candidate_matches, const Sophus::SE3d& transform,
+    double inlier_threshold_px) {
+  FeatureEvaluation result;
+  result.summary.candidate_matches = candidate_matches;
+  result.summary.correspondences = observations.size();
+  std::set<int64_t> frames;
+  for (const FeatureObservation& observation : observations) {
+    Eigen::Vector2d projection;
+    if (!projectFeatureObservation(reference, target, reference_poses,
+                                   target_poses, observation, transform,
+                                   projection)) {
+      ++result.invalid;
+      continue;
+    }
+    const double error = (projection - observation.detected_px).norm();
+    if (error <= inlier_threshold_px) {
+      result.inlier_errors.push_back(error);
+      frames.insert(observation.tcid.frame_id);
+    }
+  }
+  result.summary.inliers = result.inlier_errors.size();
+  result.summary.keyframes = frames.size();
+  result.summary.inlier_reprojection = summarizeErrors(
+      result.summary.inliers, result.invalid, result.inlier_errors);
+  return result;
 }
 
 LandmarkLookup landmarkLookup(const MapperMap& map) {
@@ -348,7 +560,11 @@ MapAlignmentResult alignMapperMaps(const MapperMap& reference,
   validateMapperMap(target, "target map");
   if (options.ransac_iterations == 0 ||
       !(options.ransac_inlier_threshold_m > 0) || options.min_inliers < 3 ||
-      !(options.huber_delta_m > 0) || !(options.apriltag_weight > 0) ||
+      !(options.huber_delta_m > 0) ||
+      !(options.feature_reprojection_gate_px > 0) ||
+      !(options.feature_huber_delta_px > 0) ||
+      !(options.feature_inlier_threshold_px > 0) ||
+      !(options.apriltag_weight > 0) ||
       !(options.apriltag_huber_delta_px > 0) ||
       !(options.apriltag_outlier_threshold_m > 0)) {
     throw std::runtime_error("invalid map alignment options");
@@ -356,6 +572,18 @@ MapAlignmentResult alignMapperMaps(const MapperMap& reference,
 
   const LandmarkLookup reference_landmarks = landmarkLookup(reference);
   const LandmarkLookup target_landmarks = landmarkLookup(target);
+  const PoseLookup reference_poses = poseLookup(reference);
+  const PoseLookup target_poses = poseLookup(target);
+  std::vector<CommonApriltag> common_tags =
+      options.use_apriltags ? commonApriltags(reference, target)
+                            : std::vector<CommonApriltag>{};
+  std::vector<MapAlignmentCorrespondence> tag_correspondences =
+      tagCorrespondences(common_tags);
+  Sophus::SE3d transform;
+  if (!tag_correspondences.empty()) {
+    transform =
+        initializeFromApriltags(common_tags, tag_correspondences, options);
+  }
   std::unordered_map<TimeCamId, const MapperMapImage*> reference_images;
   reference_images.reserve(reference.images.size());
 
@@ -370,6 +598,8 @@ MapAlignmentResult alignMapperMaps(const MapperMap& reference,
 
   MapAlignmentResult result;
   std::vector<MapAlignmentCorrespondence> correspondences;
+  FeatureCandidateMap reference_feature_candidates;
+  FeatureCandidateMap target_feature_candidates;
   std::set<std::pair<int64_t, int64_t>> used_landmark_pairs;
 
   for (const MapperMapImage& target_image : target.images) {
@@ -397,19 +627,79 @@ MapAlignmentResult alignMapperMaps(const MapperMap& reference,
             reference_image.landmark_ids.at(reference_feature);
         const int64_t target_landmark_id =
             target_image.landmark_ids.at(target_feature);
-        if (reference_landmark_id == kInvalidMapperLandmarkId ||
-            target_landmark_id == kInvalidMapperLandmarkId ||
+        const auto reference_landmark =
+            reference_landmarks.find(reference_landmark_id);
+        const auto target_landmark = target_landmarks.find(target_landmark_id);
+        const bool reference_landmark_valid =
+            reference_landmark_id != kInvalidMapperLandmarkId &&
+            reference_landmark != reference_landmarks.end();
+        const bool target_landmark_valid =
+            target_landmark_id != kInvalidMapperLandmarkId &&
+            target_landmark != target_landmarks.end();
+        const int descriptor_distance =
+            (reference_image.keypoints.corner_descriptors.at(
+                 reference_feature) ^
+             target_image.keypoints.corner_descriptors.at(target_feature))
+                .count();
+
+        if (!tag_correspondences.empty() && target_landmark_valid) {
+          ++result.reference_2d_target_3d.candidate_matches;
+          FeatureObservation observation;
+          observation.reference_2d = true;
+          observation.tcid = reference_id;
+          observation.feature_index = static_cast<size_t>(reference_feature);
+          observation.source_image = target_image.tcid;
+          observation.detected_px =
+              reference_image.keypoints.corners.at(reference_feature);
+          observation.opposite_landmark = target_landmark->second;
+          observation.opposite_landmark_id = target_landmark_id;
+          observation.descriptor_distance = descriptor_distance;
+          Eigen::Vector2d projection;
+          if (projectFeatureObservation(reference, target, reference_poses,
+                                        target_poses, observation, transform,
+                                        projection)) {
+            observation.initial_error_px =
+                (projection - observation.detected_px).norm();
+            if (observation.initial_error_px <=
+                options.feature_reprojection_gate_px) {
+              retainBestFeatureCandidate(reference_feature_candidates,
+                                         std::move(observation));
+            }
+          }
+        }
+
+        if (!tag_correspondences.empty() && reference_landmark_valid) {
+          ++result.target_2d_reference_3d.candidate_matches;
+          FeatureObservation observation;
+          observation.reference_2d = false;
+          observation.tcid = target_image.tcid;
+          observation.feature_index = static_cast<size_t>(target_feature);
+          observation.source_image = reference_id;
+          observation.detected_px =
+              target_image.keypoints.corners.at(target_feature);
+          observation.opposite_landmark = reference_landmark->second;
+          observation.opposite_landmark_id = reference_landmark_id;
+          observation.descriptor_distance = descriptor_distance;
+          Eigen::Vector2d projection;
+          if (projectFeatureObservation(reference, target, reference_poses,
+                                        target_poses, observation, transform,
+                                        projection)) {
+            observation.initial_error_px =
+                (projection - observation.detected_px).norm();
+            if (observation.initial_error_px <=
+                options.feature_reprojection_gate_px) {
+              retainBestFeatureCandidate(target_feature_candidates,
+                                         std::move(observation));
+            }
+          }
+        }
+
+        if (!reference_landmark_valid || !target_landmark_valid ||
             !used_landmark_pairs
                  .emplace(reference_landmark_id, target_landmark_id)
                  .second) {
           continue;
         }
-        const auto reference_landmark =
-            reference_landmarks.find(reference_landmark_id);
-        const auto target_landmark = target_landmarks.find(target_landmark_id);
-        if (reference_landmark == reference_landmarks.end() ||
-            target_landmark == target_landmarks.end())
-          continue;
         correspondences.push_back(
             {reference_landmark->second, target_landmark->second, reference_id,
              target_image.tcid, reference_landmark_id, target_landmark_id});
@@ -418,71 +708,25 @@ MapAlignmentResult alignMapperMaps(const MapperMap& reference,
   }
 
   result.landmark_correspondences = correspondences.size();
-  std::vector<CommonApriltag> common_tags =
-      options.use_apriltags ? commonApriltags(reference, target)
-                            : std::vector<CommonApriltag>{};
-  std::vector<MapAlignmentCorrespondence> tag_correspondences =
-      tagCorrespondences(common_tags);
+  const std::vector<FeatureObservation> reference_2d_target_3d =
+      uniqueFeatureObservations(reference_feature_candidates);
+  const std::vector<FeatureObservation> target_2d_reference_3d =
+      uniqueFeatureObservations(target_feature_candidates);
   std::vector<size_t> best_inliers;
   double best_error = std::numeric_limits<double>::infinity();
-  Sophus::SE3d transform;
 
   if (!tag_correspondences.empty()) {
-    size_t best_candidate = 0;
-    size_t best_candidate_inliers = 0;
-    double best_candidate_error = std::numeric_limits<double>::infinity();
-    for (size_t candidate_index = 0; candidate_index < common_tags.size();
-         ++candidate_index) {
-      const Sophus::SE3d candidate =
-          common_tags[candidate_index].reference->T_w_tag *
-          common_tags[candidate_index].target->T_w_tag.inverse();
-      size_t inliers = 0;
-      double total_error = 0;
-      for (const auto& tag : common_tags) {
-        double squared_error = 0;
-        for (const auto& corner : apriltagCorners(tag.reference->size_m)) {
-          squared_error += (candidate * (tag.target->T_w_tag * corner) -
-                            tag.reference->T_w_tag * corner)
-                               .squaredNorm();
-        }
-        const double rms = std::sqrt(squared_error / 4.0);
-        if (rms <= options.apriltag_outlier_threshold_m) {
-          ++inliers;
-          total_error += rms;
-        }
-      }
-      if (inliers > best_candidate_inliers ||
-          (inliers == best_candidate_inliers &&
-           total_error < best_candidate_error)) {
-        best_candidate = candidate_index;
-        best_candidate_inliers = inliers;
-        best_candidate_error = total_error;
-      }
-    }
-    transform = common_tags[best_candidate].reference->T_w_tag *
-                common_tags[best_candidate].target->T_w_tag.inverse();
-    for (auto& tag : common_tags) {
-      double squared_error = 0;
-      const auto corners = apriltagCorners(tag.reference->size_m);
-      for (const auto& corner : corners) {
-        squared_error += (transform * (tag.target->T_w_tag * corner) -
-                          tag.reference->T_w_tag * corner)
-                             .squaredNorm();
-      }
-      tag.inlier = std::sqrt(squared_error / 4.0) <=
-                   options.apriltag_outlier_threshold_m;
-    }
-    tag_correspondences = tagCorrespondences(common_tags, true);
-    if (tag_correspondences.size() < 3) {
-      throw std::runtime_error("common AprilTags are geometrically invalid");
-    }
-    std::vector<size_t> tag_indices(tag_correspondences.size());
-    std::iota(tag_indices.begin(), tag_indices.end(), 0);
-    transform = estimateRigidTransform(tag_correspondences, tag_indices);
     best_inliers = selectInliers(transform, correspondences,
                                  options.ransac_inlier_threshold_m);
-    result.alignment_method =
-        best_inliers.empty() ? "apriltag" : "apriltag+landmarks";
+    if (!reference_2d_target_3d.empty() && !target_2d_reference_3d.empty()) {
+      result.alignment_method = "apriltag+bidirectional-reprojection";
+    } else if (!reference_2d_target_3d.empty() ||
+               !target_2d_reference_3d.empty()) {
+      result.alignment_method = "apriltag+feature-reprojection";
+    } else {
+      result.alignment_method =
+          best_inliers.empty() ? "apriltag" : "apriltag+landmarks";
+    }
   } else {
     if (correspondences.size() < options.min_inliers) {
       throw std::runtime_error(
@@ -554,9 +798,9 @@ MapAlignmentResult alignMapperMaps(const MapperMap& reference,
     transform =
         estimateRigidTransform(joint_correspondences, joint_indices, &weights);
   }
-  transform = refineWithApriltagReprojection(reference, target, common_tags,
-                                             correspondences, best_inliers,
-                                             options, transform);
+  transform = refineWithApriltagAndFeatureReprojection(
+      reference, target, common_tags, reference_2d_target_3d,
+      target_2d_reference_3d, options, transform);
   best_inliers = selectInliers(transform, correspondences,
                                options.ransac_inlier_threshold_m, &best_error);
 
@@ -589,8 +833,37 @@ MapAlignmentResult alignMapperMaps(const MapperMap& reference,
                  -1.0, 1.0);
   result.gravity_axis_angle_rad = std::acos(gravity_cos);
 
-  const PoseLookup reference_poses = poseLookup(reference);
-  const PoseLookup target_poses = poseLookup(target);
+  FeatureEvaluation reference_feature_evaluation = evaluateFeatureObservations(
+      reference, target, reference_poses, target_poses, reference_2d_target_3d,
+      result.reference_2d_target_3d.candidate_matches, transform,
+      options.feature_inlier_threshold_px);
+  FeatureEvaluation target_feature_evaluation = evaluateFeatureObservations(
+      reference, target, reference_poses, target_poses, target_2d_reference_3d,
+      result.target_2d_reference_3d.candidate_matches, transform,
+      options.feature_inlier_threshold_px);
+  result.reference_2d_target_3d = reference_feature_evaluation.summary;
+  result.target_2d_reference_3d = target_feature_evaluation.summary;
+  result.combined_feature_reprojection.candidate_matches =
+      result.reference_2d_target_3d.candidate_matches +
+      result.target_2d_reference_3d.candidate_matches;
+  result.combined_feature_reprojection.correspondences =
+      result.reference_2d_target_3d.correspondences +
+      result.target_2d_reference_3d.correspondences;
+  result.combined_feature_reprojection.inliers =
+      result.reference_2d_target_3d.inliers +
+      result.target_2d_reference_3d.inliers;
+  result.combined_feature_reprojection.keyframes =
+      result.reference_2d_target_3d.keyframes +
+      result.target_2d_reference_3d.keyframes;
+  reference_feature_evaluation.inlier_errors.insert(
+      reference_feature_evaluation.inlier_errors.end(),
+      target_feature_evaluation.inlier_errors.begin(),
+      target_feature_evaluation.inlier_errors.end());
+  result.combined_feature_reprojection.inlier_reprojection = summarizeErrors(
+      result.combined_feature_reprojection.inliers,
+      reference_feature_evaluation.invalid + target_feature_evaluation.invalid,
+      std::move(reference_feature_evaluation.inlier_errors));
+
   std::unordered_map<int, size_t> tag_result_indices;
   std::unordered_map<int, std::vector<double>> reference_tag_errors;
   std::unordered_map<int, std::vector<double>> target_tag_errors;

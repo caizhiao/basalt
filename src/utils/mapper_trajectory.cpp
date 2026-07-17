@@ -8,12 +8,18 @@ https://gitlab.com/VladyslavUsenko/basalt.git
 #include <basalt/utils/mapper_trajectory.h>
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <fstream>
 #include <iomanip>
 #include <limits>
 #include <sstream>
 #include <stdexcept>
+
+#include <basalt/optimization/accumulator.h>
+#include <basalt/spline/rd_spline.h>
+#include <basalt/spline/so3_spline.h>
+#include <basalt/utils/trajectory_smoothness.h>
 
 namespace basalt {
 namespace {
@@ -301,6 +307,552 @@ PoseTrajectory recoverFullRateTrajectory(
 
   validateTrajectory(recovered, "recovered full-rate trajectory");
   return recovered;
+}
+
+namespace {
+
+constexpr int kSmoothingSplineOrder = 5;
+constexpr size_t kMinimumSmoothingSegmentPoses = 8;
+constexpr double kRadiansToDegrees = 57.295779513082320876;
+
+using PositionSpline = RdSpline<3, kSmoothingSplineOrder, double>;
+using OrientationSpline = So3Spline<kSmoothingSplineOrder, double>;
+using Matrix36 = Eigen::Matrix<double, 3, 6>;
+
+struct TrajectorySpline {
+  TrajectorySpline(int64_t knot_interval_ns, int64_t start_time_ns)
+      : position(knot_interval_ns, start_time_ns),
+        orientation(knot_interval_ns, start_time_ns) {}
+
+  PositionSpline position;
+  OrientationSpline orientation;
+};
+
+struct SegmentFitResult {
+  size_t iterations = 0;
+  bool converged = false;
+  double initial_objective = 0.0;
+  double final_objective = 0.0;
+};
+
+double huberWeight(double residual_norm, double std_dev, double delta) {
+  const double normalized = residual_norm / std_dev;
+  const double robust_weight = normalized > delta ? delta / normalized : 1.0;
+  return robust_weight / (std_dev * std_dev);
+}
+
+double huberCost(double residual_norm, double std_dev, double delta) {
+  const double normalized = residual_norm / std_dev;
+  if (normalized <= delta) return 0.5 * normalized * normalized;
+  return delta * (normalized - 0.5 * delta);
+}
+
+Sophus::SE3d interpolateTrajectoryPose(const PoseTrajectory& trajectory,
+                                       size_t begin, size_t end, int64_t t_ns) {
+  if (t_ns <= trajectory[begin].t_ns) return trajectory[begin].T_w_i;
+  if (t_ns >= trajectory[end - 1].t_ns) return trajectory[end - 1].T_w_i;
+
+  auto upper =
+      std::lower_bound(trajectory.begin() + static_cast<std::ptrdiff_t>(begin),
+                       trajectory.begin() + static_cast<std::ptrdiff_t>(end),
+                       t_ns, [](const TimedPose& pose, int64_t timestamp) {
+                         return pose.t_ns < timestamp;
+                       });
+  if (upper->t_ns == t_ns) return upper->T_w_i;
+  const auto lower = std::prev(upper);
+  const double alpha = static_cast<double>(t_ns - lower->t_ns) /
+                       static_cast<double>(upper->t_ns - lower->t_ns);
+  const Eigen::Vector3d translation =
+      (1.0 - alpha) * lower->T_w_i.translation() +
+      alpha * upper->T_w_i.translation();
+  const Sophus::SO3d rotation =
+      lower->T_w_i.so3() *
+      Sophus::SO3d::exp(
+          alpha * (lower->T_w_i.so3().inverse() * upper->T_w_i.so3()).log());
+  return Sophus::SE3d(rotation, translation);
+}
+
+TrajectorySpline initializeSpline(const PoseTrajectory& trajectory,
+                                  size_t begin, size_t end,
+                                  int64_t knot_interval_ns) {
+  const int64_t start_time_ns = trajectory[begin].t_ns;
+  const int64_t duration_ns = trajectory[end - 1].t_ns - start_time_ns;
+  const size_t spline_intervals =
+      static_cast<size_t>(duration_ns / knot_interval_ns) + 1;
+  const size_t num_knots = spline_intervals + kSmoothingSplineOrder - 1;
+  const int center = (kSmoothingSplineOrder - 1) / 2;
+
+  TrajectorySpline spline(knot_interval_ns, start_time_ns);
+  spline.position.resize(num_knots);
+  spline.orientation.resize(num_knots);
+  for (size_t knot = 0; knot < num_knots; ++knot) {
+    const int64_t offset =
+        (static_cast<int64_t>(knot) - center) * knot_interval_ns;
+    const int64_t sample_time_ns = std::clamp(
+        start_time_ns + offset, start_time_ns, trajectory[end - 1].t_ns);
+    const Sophus::SE3d pose =
+        interpolateTrajectoryPose(trajectory, begin, end, sample_time_ns);
+    spline.position.getKnot(static_cast<int>(knot)) = pose.translation();
+    spline.orientation.getKnot(static_cast<int>(knot)) = pose.so3();
+  }
+  return spline;
+}
+
+void addPositionResidual(SparseHashAccumulator<double>& accumulator,
+                         const PositionSpline::JacobianStruct& jacobian,
+                         const Eigen::Vector3d& residual, double weight) {
+  std::array<Matrix36, kSmoothingSplineOrder> jacobians;
+  for (int i = 0; i < kSmoothingSplineOrder; ++i) {
+    jacobians[i].setZero();
+    jacobians[i].template topLeftCorner<3, 3>() =
+        jacobian.d_val_d_knot[i] * Eigen::Matrix3d::Identity();
+    const int index = 6 * static_cast<int>(jacobian.start_idx + i);
+    accumulator.addB<6>(index, weight * jacobians[i].transpose() * residual);
+  }
+  for (int i = 0; i < kSmoothingSplineOrder; ++i) {
+    const int row = 6 * static_cast<int>(jacobian.start_idx + i);
+    for (int j = 0; j < kSmoothingSplineOrder; ++j) {
+      const int column = 6 * static_cast<int>(jacobian.start_idx + j);
+      accumulator.addH<6, 6>(row, column,
+                             weight * jacobians[i].transpose() * jacobians[j]);
+    }
+  }
+}
+
+void addOrientationResidual(SparseHashAccumulator<double>& accumulator,
+                            const OrientationSpline::JacobianStruct& jacobian,
+                            const Eigen::Vector3d& residual, double weight) {
+  std::array<Matrix36, kSmoothingSplineOrder> jacobians;
+  for (int i = 0; i < kSmoothingSplineOrder; ++i) {
+    jacobians[i].setZero();
+    jacobians[i].template bottomRightCorner<3, 3>() = jacobian.d_val_d_knot[i];
+    const int index = 6 * static_cast<int>(jacobian.start_idx + i);
+    accumulator.addB<6>(index, weight * jacobians[i].transpose() * residual);
+  }
+  for (int i = 0; i < kSmoothingSplineOrder; ++i) {
+    const int row = 6 * static_cast<int>(jacobian.start_idx + i);
+    for (int j = 0; j < kSmoothingSplineOrder; ++j) {
+      const int column = 6 * static_cast<int>(jacobian.start_idx + j);
+      accumulator.addH<6, 6>(row, column,
+                             weight * jacobians[i].transpose() * jacobians[j]);
+    }
+  }
+}
+
+Eigen::Vector3d orientationResidual(
+    const OrientationSpline& spline, int64_t t_ns,
+    const Sophus::SO3d& measured_orientation,
+    OrientationSpline::JacobianStruct* jacobian = nullptr) {
+  const Sophus::SO3d orientation = spline.evaluate(t_ns, jacobian);
+  const Eigen::Vector3d residual =
+      (orientation * measured_orientation.inverse()).log();
+  if (jacobian) {
+    Eigen::Matrix3d left_jacobian;
+    Sophus::leftJacobianSO3(residual, left_jacobian);
+    for (auto& knot_jacobian : jacobian->d_val_d_knot)
+      knot_jacobian = left_jacobian * knot_jacobian;
+  }
+  return residual;
+}
+
+void addPoseLinearization(SparseHashAccumulator<double>& accumulator,
+                          const TrajectorySpline& spline,
+                          const TimedPose& measurement,
+                          double position_std_dev_m,
+                          double rotation_std_dev_rad, double huber_delta) {
+  PositionSpline::JacobianStruct position_jacobian;
+  const Eigen::Vector3d position_residual =
+      spline.position.evaluate(measurement.t_ns, &position_jacobian) -
+      measurement.T_w_i.translation();
+  addPositionResidual(
+      accumulator, position_jacobian, position_residual,
+      huberWeight(position_residual.norm(), position_std_dev_m, huber_delta));
+
+  OrientationSpline::JacobianStruct orientation_jacobian;
+  const Eigen::Vector3d orientation_residual =
+      orientationResidual(spline.orientation, measurement.t_ns,
+                          measurement.T_w_i.so3(), &orientation_jacobian);
+  addOrientationResidual(accumulator, orientation_jacobian,
+                         orientation_residual,
+                         huberWeight(orientation_residual.norm(),
+                                     rotation_std_dev_rad, huber_delta));
+}
+
+void addAccelerationLinearization(
+    SparseHashAccumulator<double>& accumulator, const TrajectorySpline& spline,
+    int64_t t_ns, const MapperTrajectorySmoothingOptions& options) {
+  PositionSpline::JacobianStruct position_jacobian;
+  const Eigen::Vector3d linear_acceleration =
+      spline.position.acceleration(t_ns, &position_jacobian);
+  addPositionResidual(
+      accumulator, position_jacobian, linear_acceleration,
+      huberWeight(linear_acceleration.norm(), options.linear_accel_std_dev_mps2,
+                  options.accel_huber_delta));
+
+  OrientationSpline::JacobianStruct orientation_jacobian;
+  const Eigen::Vector3d angular_acceleration =
+      spline.orientation.accelerationBody(t_ns, &orientation_jacobian);
+  addOrientationResidual(accumulator, orientation_jacobian,
+                         angular_acceleration,
+                         huberWeight(angular_acceleration.norm(),
+                                     options.angular_accel_std_dev_radps2,
+                                     options.accel_huber_delta));
+}
+
+std::vector<TimedPose, Eigen::aligned_allocator<TimedPose>> segmentAnchors(
+    const PoseTrajectory& optimized_keyframes, int64_t begin_t_ns,
+    int64_t end_t_ns) {
+  std::vector<TimedPose, Eigen::aligned_allocator<TimedPose>> anchors;
+  for (const TimedPose& pose : optimized_keyframes) {
+    if (pose.t_ns >= begin_t_ns && pose.t_ns <= end_t_ns)
+      anchors.push_back(pose);
+  }
+  return anchors;
+}
+
+double poseObjective(const TrajectorySpline& spline,
+                     const TimedPose& measurement, double position_std_dev_m,
+                     double rotation_std_dev_rad, double huber_delta) {
+  const Eigen::Vector3d position_residual =
+      spline.position.evaluate(measurement.t_ns) -
+      measurement.T_w_i.translation();
+  const Eigen::Vector3d orientation_residual = orientationResidual(
+      spline.orientation, measurement.t_ns, measurement.T_w_i.so3());
+  return huberCost(position_residual.norm(), position_std_dev_m, huber_delta) +
+         huberCost(orientation_residual.norm(), rotation_std_dev_rad,
+                   huber_delta);
+}
+
+double segmentObjective(
+    const TrajectorySpline& spline, const PoseTrajectory& trajectory,
+    size_t begin, size_t end,
+    const std::vector<TimedPose, Eigen::aligned_allocator<TimedPose>>& anchors,
+    const MapperTrajectorySmoothingOptions& options) {
+  double objective = 0.0;
+  for (size_t i = begin; i < end; ++i) {
+    objective +=
+        poseObjective(spline, trajectory[i], options.position_std_dev_m,
+                      options.rotation_std_dev_rad, options.pose_huber_delta);
+    objective +=
+        huberCost(spline.position.acceleration(trajectory[i].t_ns).norm(),
+                  options.linear_accel_std_dev_mps2, options.accel_huber_delta);
+    objective += huberCost(
+        spline.orientation.accelerationBody(trajectory[i].t_ns).norm(),
+        options.angular_accel_std_dev_radps2, options.accel_huber_delta);
+  }
+  for (const TimedPose& anchor : anchors) {
+    objective += poseObjective(
+        spline, anchor, options.keyframe_position_std_dev_m,
+        options.keyframe_rotation_std_dev_rad, options.pose_huber_delta);
+  }
+  objective += poseObjective(
+      spline, trajectory[begin], options.keyframe_position_std_dev_m,
+      options.keyframe_rotation_std_dev_rad, options.pose_huber_delta);
+  objective += poseObjective(
+      spline, trajectory[end - 1], options.keyframe_position_std_dev_m,
+      options.keyframe_rotation_std_dev_rad, options.pose_huber_delta);
+  return objective;
+}
+
+void linearizeSegment(
+    SparseHashAccumulator<double>& accumulator, const TrajectorySpline& spline,
+    const PoseTrajectory& trajectory, size_t begin, size_t end,
+    const std::vector<TimedPose, Eigen::aligned_allocator<TimedPose>>& anchors,
+    const MapperTrajectorySmoothingOptions& options) {
+  accumulator.reset(6 * static_cast<int>(spline.position.numKnots()));
+  for (size_t i = begin; i < end; ++i) {
+    addPoseLinearization(
+        accumulator, spline, trajectory[i], options.position_std_dev_m,
+        options.rotation_std_dev_rad, options.pose_huber_delta);
+    addAccelerationLinearization(accumulator, spline, trajectory[i].t_ns,
+                                 options);
+  }
+  for (const TimedPose& anchor : anchors) {
+    addPoseLinearization(
+        accumulator, spline, anchor, options.keyframe_position_std_dev_m,
+        options.keyframe_rotation_std_dev_rad, options.pose_huber_delta);
+  }
+  addPoseLinearization(accumulator, spline, trajectory[begin],
+                       options.keyframe_position_std_dev_m,
+                       options.keyframe_rotation_std_dev_rad,
+                       options.pose_huber_delta);
+  addPoseLinearization(accumulator, spline, trajectory[end - 1],
+                       options.keyframe_position_std_dev_m,
+                       options.keyframe_rotation_std_dev_rad,
+                       options.pose_huber_delta);
+}
+
+using PositionKnots = Eigen::aligned_vector<Eigen::Vector3d>;
+using OrientationKnots = Eigen::aligned_vector<Sophus::SO3d>;
+
+void backupKnots(const TrajectorySpline& spline, PositionKnots& positions,
+                 OrientationKnots& orientations) {
+  positions.clear();
+  orientations.clear();
+  positions.reserve(spline.position.numKnots());
+  orientations.reserve(spline.orientation.getKnots().size());
+  for (size_t i = 0; i < spline.position.numKnots(); ++i) {
+    positions.push_back(spline.position.getKnot(static_cast<int>(i)));
+    orientations.push_back(spline.orientation.getKnot(static_cast<int>(i)));
+  }
+}
+
+void restoreKnots(TrajectorySpline& spline, const PositionKnots& positions,
+                  const OrientationKnots& orientations) {
+  for (size_t i = 0; i < positions.size(); ++i) {
+    spline.position.getKnot(static_cast<int>(i)) = positions[i];
+    spline.orientation.getKnot(static_cast<int>(i)) = orientations[i];
+  }
+}
+
+void applyIncrement(TrajectorySpline& spline,
+                    const Eigen::VectorXd& increment) {
+  for (size_t i = 0; i < spline.position.numKnots(); ++i) {
+    const Eigen::Vector3d translation_increment =
+        increment.segment<3>(6 * static_cast<int>(i));
+    const Eigen::Vector3d rotation_increment =
+        increment.segment<3>(6 * static_cast<int>(i) + 3);
+    spline.position.getKnot(static_cast<int>(i)) -= translation_increment;
+    spline.orientation.getKnot(static_cast<int>(i)) =
+        Sophus::SO3d::exp(-rotation_increment) *
+        spline.orientation.getKnot(static_cast<int>(i));
+  }
+}
+
+SegmentFitResult fitSegment(
+    TrajectorySpline& spline, const PoseTrajectory& trajectory, size_t begin,
+    size_t end,
+    const std::vector<TimedPose, Eigen::aligned_allocator<TimedPose>>& anchors,
+    const MapperTrajectorySmoothingOptions& options) {
+  SegmentFitResult result;
+  double objective =
+      segmentObjective(spline, trajectory, begin, end, anchors, options);
+  result.initial_objective = objective;
+  double lambda = 1e-4;
+
+  for (int iteration = 0; iteration < options.max_iterations; ++iteration) {
+    SparseHashAccumulator<double> accumulator;
+    linearizeSegment(accumulator, spline, trajectory, begin, end, anchors,
+                     options);
+    accumulator.setup_solver();
+    const Eigen::VectorXd diagonal = accumulator.Hdiagonal().cwiseAbs();
+    PositionKnots backup_positions;
+    OrientationKnots backup_orientations;
+    backupKnots(spline, backup_positions, backup_orientations);
+
+    bool accepted = false;
+    double accepted_max_increment = 0.0;
+    double accepted_objective = objective;
+    for (int trial = 0; trial < 8; ++trial) {
+      Eigen::VectorXd damping = lambda * diagonal;
+      damping.array() += 1e-9;
+      const Eigen::VectorXd increment = accumulator.solve(&damping);
+      if (!increment.allFinite()) {
+        throw std::runtime_error(
+            "Trajectory smoothing produced a non-finite increment");
+      }
+      restoreKnots(spline, backup_positions, backup_orientations);
+      applyIncrement(spline, increment);
+      const double proposed_objective =
+          segmentObjective(spline, trajectory, begin, end, anchors, options);
+      if (std::isfinite(proposed_objective) &&
+          proposed_objective <= objective) {
+        accepted = true;
+        accepted_max_increment = increment.lpNorm<Eigen::Infinity>();
+        accepted_objective = proposed_objective;
+        lambda = std::max(1e-12, lambda / 3.0);
+        break;
+      }
+      lambda = std::min(1e12, lambda * 10.0);
+    }
+    if (!accepted) {
+      restoreKnots(spline, backup_positions, backup_orientations);
+      throw std::runtime_error(
+          "Trajectory smoothing failed to find a decreasing LM step");
+    }
+
+    ++result.iterations;
+    const double objective_reduction = objective - accepted_objective;
+    objective = accepted_objective;
+    if (accepted_max_increment < 1e-5 ||
+        objective_reduction <= 1e-7 * (1.0 + objective)) {
+      result.converged = true;
+      break;
+    }
+  }
+  result.final_objective = objective;
+  return result;
+}
+
+void validateSmoothingOptions(const MapperTrajectorySmoothingOptions& options) {
+  const std::array<double, 9> positive_values = {
+      options.position_std_dev_m,
+      options.rotation_std_dev_rad,
+      options.keyframe_position_std_dev_m,
+      options.keyframe_rotation_std_dev_rad,
+      options.linear_accel_std_dev_mps2,
+      options.angular_accel_std_dev_radps2,
+      options.pose_huber_delta,
+      options.accel_huber_delta,
+      options.max_dt_factor};
+  if (options.knot_interval_ns <= 0 || options.max_iterations <= 0) {
+    throw std::invalid_argument(
+        "Trajectory smoothing knot interval and iteration count must be "
+        "positive");
+  }
+  for (double value : positive_values) {
+    if (!(value > 0.0) || !std::isfinite(value)) {
+      throw std::invalid_argument(
+          "Trajectory smoothing scales must be finite and positive");
+    }
+  }
+  if (!(options.max_dt_factor > 1.0)) {
+    throw std::invalid_argument(
+        "Trajectory smoothing max_dt_factor must be greater than one");
+  }
+}
+
+double medianTimeStepSeconds(const PoseTrajectory& trajectory) {
+  std::vector<double> time_steps;
+  time_steps.reserve(trajectory.size() - 1);
+  for (size_t i = 1; i < trajectory.size(); ++i) {
+    time_steps.push_back(
+        static_cast<double>(trajectory[i].t_ns - trajectory[i - 1].t_ns) *
+        1e-9);
+  }
+  std::sort(time_steps.begin(), time_steps.end());
+  const size_t middle = time_steps.size() / 2;
+  return time_steps.size() % 2 == 0
+             ? 0.5 * (time_steps[middle - 1] + time_steps[middle])
+             : time_steps[middle];
+}
+
+size_t jumpCount(const TrajectorySmoothnessSeries& smoothness) {
+  size_t count = 0;
+  for (size_t i = 0; i < smoothness.valid.size(); ++i) {
+    if (smoothness.valid[i] && (smoothness.translation_residual_m[i] > 0.03 ||
+                                smoothness.rotation_residual_deg[i] > 3.0)) {
+      ++count;
+    }
+  }
+  return count;
+}
+
+void populateDiagnostics(const PoseTrajectory& input,
+                         const PoseTrajectory& output,
+                         MapperTrajectorySmoothingDiagnostics& diagnostics) {
+  double translation_squared_sum = 0.0;
+  double rotation_squared_sum = 0.0;
+  for (size_t i = 0; i < input.size(); ++i) {
+    const double translation_deviation =
+        (output[i].T_w_i.translation() - input[i].T_w_i.translation()).norm();
+    const double rotation_deviation_deg =
+        (input[i].T_w_i.so3().inverse() * output[i].T_w_i.so3()).log().norm() *
+        kRadiansToDegrees;
+    translation_squared_sum += translation_deviation * translation_deviation;
+    rotation_squared_sum += rotation_deviation_deg * rotation_deviation_deg;
+    diagnostics.translation_max_deviation_m = std::max(
+        diagnostics.translation_max_deviation_m, translation_deviation);
+    diagnostics.rotation_max_deviation_deg = std::max(
+        diagnostics.rotation_max_deviation_deg, rotation_deviation_deg);
+  }
+  diagnostics.translation_rms_deviation_m =
+      std::sqrt(translation_squared_sum / input.size());
+  diagnostics.rotation_rms_deviation_deg =
+      std::sqrt(rotation_squared_sum / input.size());
+
+  const TrajectorySmoothnessSeries input_smoothness =
+      analyzeTrajectorySmoothness(input);
+  const TrajectorySmoothnessSeries output_smoothness =
+      analyzeTrajectorySmoothness(output);
+  diagnostics.input_translation_p95_m =
+      trajectoryMetricStatistics(input_smoothness.translation_residual_m,
+                                 input_smoothness.valid)
+          .p95;
+  diagnostics.output_translation_p95_m =
+      trajectoryMetricStatistics(output_smoothness.translation_residual_m,
+                                 output_smoothness.valid)
+          .p95;
+  diagnostics.input_rotation_p95_deg =
+      trajectoryMetricStatistics(input_smoothness.rotation_residual_deg,
+                                 input_smoothness.valid)
+          .p95;
+  diagnostics.output_rotation_p95_deg =
+      trajectoryMetricStatistics(output_smoothness.rotation_residual_deg,
+                                 output_smoothness.valid)
+          .p95;
+  diagnostics.input_jump_count = jumpCount(input_smoothness);
+  diagnostics.output_jump_count = jumpCount(output_smoothness);
+}
+
+}  // namespace
+
+PoseTrajectory smoothMapperTrajectory(
+    const PoseTrajectory& recovered_trajectory,
+    const PoseTrajectory& optimized_keyframes,
+    const MapperTrajectorySmoothingOptions& options,
+    MapperTrajectorySmoothingDiagnostics* diagnostics) {
+  validateTrajectory(recovered_trajectory, "recovered mapper trajectory");
+  validateTrajectory(optimized_keyframes, "optimized keyframe trajectory");
+  validateSmoothingOptions(options);
+  if (recovered_trajectory.size() < 4) {
+    throw std::invalid_argument(
+        "Trajectory smoothing requires at least four poses");
+  }
+
+  MapperTrajectorySmoothingDiagnostics local_diagnostics;
+  local_diagnostics.converged = true;
+  PoseTrajectory smoothed = recovered_trajectory;
+  const double nominal_dt_s = medianTimeStepSeconds(recovered_trajectory);
+  const int64_t max_gap_ns = static_cast<int64_t>(
+      std::llround(options.max_dt_factor * nominal_dt_s * 1e9));
+
+  size_t segment_begin = 0;
+  while (segment_begin < recovered_trajectory.size()) {
+    size_t segment_end = segment_begin + 1;
+    while (segment_end < recovered_trajectory.size() &&
+           recovered_trajectory[segment_end].t_ns -
+                   recovered_trajectory[segment_end - 1].t_ns <=
+               max_gap_ns) {
+      ++segment_end;
+    }
+    ++local_diagnostics.segment_count;
+    const int64_t duration_ns = recovered_trajectory[segment_end - 1].t_ns -
+                                recovered_trajectory[segment_begin].t_ns;
+    if (segment_end - segment_begin < kMinimumSmoothingSegmentPoses ||
+        duration_ns < 2 * options.knot_interval_ns) {
+      ++local_diagnostics.passthrough_segment_count;
+      segment_begin = segment_end;
+      continue;
+    }
+
+    TrajectorySpline spline =
+        initializeSpline(recovered_trajectory, segment_begin, segment_end,
+                         options.knot_interval_ns);
+    const auto anchors = segmentAnchors(
+        optimized_keyframes, recovered_trajectory[segment_begin].t_ns,
+        recovered_trajectory[segment_end - 1].t_ns);
+    const SegmentFitResult fit =
+        fitSegment(spline, recovered_trajectory, segment_begin, segment_end,
+                   anchors, options);
+    ++local_diagnostics.optimized_segment_count;
+    local_diagnostics.iteration_count += fit.iterations;
+    local_diagnostics.converged = local_diagnostics.converged && fit.converged;
+    local_diagnostics.initial_objective += fit.initial_objective;
+    local_diagnostics.final_objective += fit.final_objective;
+
+    for (size_t i = segment_begin; i < segment_end; ++i) {
+      smoothed[i].T_w_i = Sophus::SE3d(
+          spline.orientation.evaluate(recovered_trajectory[i].t_ns),
+          spline.position.evaluate(recovered_trajectory[i].t_ns));
+    }
+    segment_begin = segment_end;
+  }
+
+  validateTrajectory(smoothed, "smoothed mapper trajectory");
+  populateDiagnostics(recovered_trajectory, smoothed, local_diagnostics);
+  if (diagnostics) *diagnostics = local_diagnostics;
+  return smoothed;
 }
 
 }  // namespace basalt

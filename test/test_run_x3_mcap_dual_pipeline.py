@@ -39,6 +39,27 @@ class X3McapDualPipelineTest(unittest.TestCase):
             start_frame=100,
         )
 
+    def test_default_binary_dir_prefers_complete_packaged_bin(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            packaged_bin = root / "bin"
+            packaged_bin.mkdir()
+            for name in pipeline.PIPELINE_BINARY_NAMES:
+                (packaged_bin / name).touch()
+
+            self.assertEqual(pipeline.default_binary_dir(root), packaged_bin)
+
+    def test_default_binary_dir_falls_back_for_source_tree(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "bin").mkdir()
+            (root / "bin" / "basalt_vio").touch()
+
+            self.assertEqual(
+                pipeline.default_binary_dir(root),
+                root / "build/system-relwithdebinfo",
+            )
+
     def test_create_run_directory_adds_collision_suffix(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

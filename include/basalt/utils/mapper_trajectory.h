@@ -6,6 +6,7 @@ https://gitlab.com/VladyslavUsenko/basalt.git
 */
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
 #include <iosfwd>
 #include <string>
@@ -28,6 +29,40 @@ using PoseTrajectory =
 
 constexpr int64_t kMapperTrajectoryTimestampToleranceNs = 1000;
 
+struct MapperTrajectorySmoothingOptions {
+  int64_t knot_interval_ns = 50000000;
+  double position_std_dev_m = 0.01;
+  double rotation_std_dev_rad = 0.017453292519943295;
+  double keyframe_position_std_dev_m = 0.005;
+  double keyframe_rotation_std_dev_rad = 0.008726646259971648;
+  double linear_accel_std_dev_mps2 = 15.0;
+  double angular_accel_std_dev_radps2 = 25.0;
+  double pose_huber_delta = 3.0;
+  double accel_huber_delta = 2.0;
+  double max_dt_factor = 1.5;
+  int max_iterations = 10;
+};
+
+struct MapperTrajectorySmoothingDiagnostics {
+  size_t segment_count = 0;
+  size_t optimized_segment_count = 0;
+  size_t passthrough_segment_count = 0;
+  size_t iteration_count = 0;
+  bool converged = false;
+  double initial_objective = 0.0;
+  double final_objective = 0.0;
+  double translation_rms_deviation_m = 0.0;
+  double translation_max_deviation_m = 0.0;
+  double rotation_rms_deviation_deg = 0.0;
+  double rotation_max_deviation_deg = 0.0;
+  double input_translation_p95_m = 0.0;
+  double output_translation_p95_m = 0.0;
+  double input_rotation_p95_deg = 0.0;
+  double output_rotation_p95_deg = 0.0;
+  size_t input_jump_count = 0;
+  size_t output_jump_count = 0;
+};
+
 PoseTrajectory readTumTrajectory(std::istream& is,
                                  const std::string& source_name);
 PoseTrajectory loadTumTrajectory(const std::string& path);
@@ -44,5 +79,11 @@ PoseTrajectory recoverFullRateTrajectory(
     const PoseTrajectory& optimized_keyframes,
     int64_t timestamp_tolerance_ns = kMapperTrajectoryTimestampToleranceNs,
     size_t* num_anchors_used = nullptr);
+
+PoseTrajectory smoothMapperTrajectory(
+    const PoseTrajectory& recovered_trajectory,
+    const PoseTrajectory& optimized_keyframes,
+    const MapperTrajectorySmoothingOptions& options = {},
+    MapperTrajectorySmoothingDiagnostics* diagnostics = nullptr);
 
 }  // namespace basalt

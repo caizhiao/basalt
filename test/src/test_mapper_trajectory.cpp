@@ -1,5 +1,6 @@
 #include <basalt/utils/mapper_trajectory.h>
 
+#include <cmath>
 #include <sstream>
 #include <stdexcept>
 
@@ -154,6 +155,134 @@ TEST(MapperTrajectoryTest, RejectsMalformedTumTrajectory) {
       "1.0 0 0 0 0 0 0 1\n");
   EXPECT_THROW(basalt::readTumTrajectory(duplicate, "duplicate"),
                std::runtime_error);
+}
+
+TEST(MapperTrajectoryTest, SmoothingPreservesStaticTrajectoryAndTimestamps) {
+  basalt::PoseTrajectory trajectory;
+  for (int i = 0; i < 30; ++i) {
+    trajectory.push_back(
+        pose(i * 33333333LL,
+             Sophus::SE3d(Sophus::SO3d(), Eigen::Vector3d(1.0, -2.0, 0.5))));
+  }
+  basalt::PoseTrajectory keyframes = {trajectory[0], trajectory[10],
+                                      trajectory[20], trajectory[29]};
+
+  basalt::MapperTrajectorySmoothingDiagnostics diagnostics;
+  const basalt::PoseTrajectory smoothed =
+      basalt::smoothMapperTrajectory(trajectory, keyframes, {}, &diagnostics);
+
+  ASSERT_EQ(smoothed.size(), trajectory.size());
+  for (size_t i = 0; i < trajectory.size(); ++i) {
+    EXPECT_EQ(smoothed[i].t_ns, trajectory[i].t_ns);
+    expectPoseNear(smoothed[i].T_w_i, trajectory[i].T_w_i, 1e-9);
+  }
+  EXPECT_TRUE(diagnostics.converged);
+  EXPECT_EQ(diagnostics.output_jump_count, 0u);
+}
+
+TEST(MapperTrajectoryTest, SmoothingRejectsIsolatedPoseJump) {
+  basalt::PoseTrajectory truth;
+  for (int i = 0; i < 90; ++i) {
+    const double elapsed_s = i / 30.0;
+    const Sophus::SO3d rotation =
+        Sophus::SO3d::exp(Eigen::Vector3d(0.0, 0.0, 0.2 * elapsed_s));
+    truth.push_back(pose(
+        i * 33333333LL,
+        Sophus::SE3d(rotation,
+                     Eigen::Vector3d(0.4 * elapsed_s, 0.05 * elapsed_s, 0.0))));
+  }
+  basalt::PoseTrajectory measured = truth;
+  measured[45].T_w_i = Sophus::SE3d(
+      Sophus::SO3d::exp(Eigen::Vector3d(0.0, 0.0, 0.3)) * truth[45].T_w_i.so3(),
+      truth[45].T_w_i.translation() + Eigen::Vector3d(0.3, -0.1, 0.05));
+
+  basalt::PoseTrajectory keyframes;
+  for (size_t i = 0; i < truth.size(); i += 7) keyframes.push_back(truth[i]);
+  keyframes.push_back(truth.back());
+
+  basalt::MapperTrajectorySmoothingOptions options;
+  options.knot_interval_ns = 100000000;
+  basalt::MapperTrajectorySmoothingDiagnostics diagnostics;
+  const basalt::PoseTrajectory smoothed = basalt::smoothMapperTrajectory(
+      measured, keyframes, options, &diagnostics);
+
+  EXPECT_LT(
+      (smoothed[45].T_w_i.translation() - truth[45].T_w_i.translation()).norm(),
+      0.05);
+  EXPECT_LT(
+      (truth[45].T_w_i.so3().inverse() * smoothed[45].T_w_i.so3()).log().norm(),
+      0.05);
+  EXPECT_LT(diagnostics.output_jump_count, diagnostics.input_jump_count);
+  EXPECT_LT(diagnostics.translation_rms_deviation_m, 0.05);
+  EXPECT_LT(diagnostics.rotation_rms_deviation_deg, 2.0);
+}
+
+TEST(MapperTrajectoryTest, SmoothingPreservesSustainedDynamicMotion) {
+  basalt::PoseTrajectory trajectory;
+  for (int i = 0; i < 120; ++i) {
+    const double elapsed_s = i / 30.0;
+    const Eigen::Vector3d translation(0.2 * std::sin(5.0 * elapsed_s),
+                                      0.1 * std::cos(4.0 * elapsed_s),
+                                      0.03 * elapsed_s);
+    const Sophus::SO3d rotation = Sophus::SO3d::exp(Eigen::Vector3d(
+        0.15 * std::sin(4.0 * elapsed_s), 0.1 * std::cos(5.0 * elapsed_s),
+        0.5 * std::sin(6.0 * elapsed_s)));
+    trajectory.push_back(
+        pose(i * 33333333LL, Sophus::SE3d(rotation, translation)));
+  }
+  basalt::PoseTrajectory keyframes;
+  for (size_t i = 0; i + 1 < trajectory.size(); i += 7)
+    keyframes.push_back(trajectory[i]);
+  keyframes.push_back(trajectory.back());
+
+  const basalt::PoseTrajectory smoothed =
+      basalt::smoothMapperTrajectory(trajectory, keyframes);
+  double translation_squared_error = 0.0;
+  double rotation_squared_error = 0.0;
+  for (size_t i = 0; i < trajectory.size(); ++i) {
+    const double translation_error =
+        (smoothed[i].T_w_i.translation() - trajectory[i].T_w_i.translation())
+            .norm();
+    const double rotation_error =
+        (trajectory[i].T_w_i.so3().inverse() * smoothed[i].T_w_i.so3())
+            .log()
+            .norm();
+    translation_squared_error += translation_error * translation_error;
+    rotation_squared_error += rotation_error * rotation_error;
+  }
+  EXPECT_LT(std::sqrt(translation_squared_error / trajectory.size()), 0.02);
+  EXPECT_LT(std::sqrt(rotation_squared_error / trajectory.size()), 0.05);
+}
+
+TEST(MapperTrajectoryTest, SmoothingDoesNotBridgeTimestampGap) {
+  basalt::PoseTrajectory trajectory;
+  for (int i = 0; i < 12; ++i) {
+    const int64_t timestamp =
+        i < 6 ? i * 33333333LL : 1000000000LL + (i - 6) * 33333333LL;
+    trajectory.push_back(pose(
+        timestamp,
+        Sophus::SE3d(Sophus::SO3d(), Eigen::Vector3d(0.01 * i, 0.0, 0.0))));
+  }
+  basalt::PoseTrajectory keyframes = {trajectory[0], trajectory[5],
+                                      trajectory[6], trajectory[11]};
+  basalt::MapperTrajectorySmoothingDiagnostics diagnostics;
+  const basalt::PoseTrajectory smoothed =
+      basalt::smoothMapperTrajectory(trajectory, keyframes, {}, &diagnostics);
+
+  EXPECT_EQ(diagnostics.segment_count, 2u);
+  EXPECT_EQ(diagnostics.passthrough_segment_count, 2u);
+  for (size_t i = 0; i < trajectory.size(); ++i)
+    expectPoseNear(smoothed[i].T_w_i, trajectory[i].T_w_i);
+}
+
+TEST(MapperTrajectoryTest, SmoothingRejectsInvalidOptions) {
+  basalt::PoseTrajectory trajectory;
+  for (int i = 0; i < 8; ++i)
+    trajectory.push_back(pose(i * 100, Sophus::SE3d()));
+  basalt::MapperTrajectorySmoothingOptions options;
+  options.knot_interval_ns = 0;
+  EXPECT_THROW(basalt::smoothMapperTrajectory(trajectory, trajectory, options),
+               std::invalid_argument);
 }
 
 }  // namespace

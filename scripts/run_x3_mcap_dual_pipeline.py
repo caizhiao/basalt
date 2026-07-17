@@ -18,6 +18,12 @@ from typing import Callable, Dict, List, Optional, Sequence, TypeVar
 
 
 T = TypeVar("T")
+PIPELINE_BINARY_NAMES = (
+    "basalt_apriltag_cache",
+    "basalt_vio",
+    "basalt_mapper",
+    "basalt_map_align",
+)
 
 
 class PipelineError(RuntimeError):
@@ -158,17 +164,20 @@ def require_directory(path: Path, description: str) -> Path:
     return path
 
 
+def default_binary_dir(repo_root: Path) -> Path:
+    """Prefer a packaged bin directory while preserving source-tree defaults."""
+    packaged_bin = repo_root / "bin"
+    if all((packaged_bin / name).is_file() for name in PIPELINE_BINARY_NAMES):
+        return packaged_bin
+    return repo_root / "build/system-relwithdebinfo"
+
+
 def validate_options(options: PipelineOptions) -> None:
     require_file(options.dataset_path, "MCAP dataset")
     if options.dataset_path.suffix.lower() != ".mcap":
         raise PipelineError(f"dataset must be an .mcap file: {options.dataset_path}")
     require_file(options.config_path, "VIO config")
-    for name in (
-        "basalt_apriltag_cache",
-        "basalt_vio",
-        "basalt_mapper",
-        "basalt_map_align",
-    ):
+    for name in PIPELINE_BINARY_NAMES:
         binary = require_file(options.binary(name), name)
         if not os.access(binary, os.X_OK):
             raise PipelineError(f"binary is not executable: {binary}")
@@ -371,6 +380,9 @@ def check_mapper_outputs(vio_run: Path) -> None:
     require_file(
         vio_run / "mapper_full_trajectory.txt", "full-rate mapper trajectory"
     )
+    require_file(
+        vio_run / "mapper_trajectory_smoothing.json", "mapper smoothing report"
+    )
 
 
 def check_alignment_outputs(output_dir: Path) -> None:
@@ -490,7 +502,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--binary-dir",
         type=Path,
-        default=repo_root / "build/system-relwithdebinfo",
+        default=default_binary_dir(repo_root),
         help="Directory containing the four Basalt executables",
     )
     parser.add_argument(

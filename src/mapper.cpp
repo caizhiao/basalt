@@ -58,14 +58,15 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 #include <pangolin/pangolin.h>
 
 #include <CLI/CLI.hpp>
+#include <nlohmann/json.hpp>
 
 #include <basalt/io/dataset_io.h>
 #include <basalt/io/mapper_map_io.h>
 #include <basalt/io/marg_data_io.h>
 #include <basalt/optimization/accumulator.h>
 #include <basalt/spline/se3_spline.h>
-#include <basalt/utils/filesystem.h>
 #include <basalt/utils/feature_mask.h>
+#include <basalt/utils/filesystem.h>
 #include <basalt/utils/imu_types.h>
 #include <basalt/utils/mapper_trajectory.h>
 #include <basalt/utils/nfr.h>
@@ -100,6 +101,10 @@ Eigen::aligned_vector<Eigen::Vector3d> keyframe_trajectory_vis;
 Eigen::aligned_vector<Eigen::Vector3d> full_rate_trajectory_vis;
 basalt::PoseTrajectory vio_trajectory;
 basalt::PoseTrajectory full_rate_trajectory;
+basalt::MapperTrajectorySmoothingOptions trajectory_smoothing_options;
+basalt::MapperTrajectorySmoothingDiagnostics trajectory_smoothing_diagnostics;
+bool trajectory_smoothing_enabled = true;
+bool trajectory_smoothing_applied = false;
 basalt::fs::path trajectory_output_dir;
 std::string vio_trajectory_path;
 
@@ -130,6 +135,7 @@ void invalidateFullRateTrajectory();
 void recoverFullRateTrajectory();
 void recoverFullRateTrajectoryButton();
 void saveFullRateTrajectory(bool tum_format);
+void saveTrajectorySmoothingDiagnostics();
 void saveTrajectoryButton();
 
 constexpr int UI_WIDTH = 200;
@@ -213,6 +219,9 @@ int main(int argc, char** argv) {
   std::string config_path;
   std::string x3_mcap_sensor_group;
   std::string x3_mcap_camera_order = "front,back";
+  double trajectory_smoothing_knot_interval_ms = 50.0;
+  double trajectory_smoothing_rotation_std_dev_deg = 1.0;
+  double trajectory_smoothing_keyframe_rotation_std_dev_deg = 0.5;
 
   CLI::App app{"App description"};
 
@@ -247,6 +256,40 @@ int main(int argc, char** argv) {
   app.add_option("--global-max-track-observations",
                  global_max_track_observations,
                  "Maximum observations per landmark in global BA.");
+  app.add_flag_function(
+      "--disable-trajectory-smoothing",
+      [](std::int64_t) { trajectory_smoothing_enabled = false; },
+      "Write the legacy correction-interpolated full-rate trajectory.");
+  app.add_option("--trajectory-smoothing-knot-interval-ms",
+                 trajectory_smoothing_knot_interval_ms,
+                 "SE(3) smoothing spline knot interval in milliseconds.");
+  app.add_option("--trajectory-smoothing-position-std-dev-m",
+                 trajectory_smoothing_options.position_std_dev_m,
+                 "Full-rate position observation standard deviation.");
+  app.add_option("--trajectory-smoothing-rotation-std-dev-deg",
+                 trajectory_smoothing_rotation_std_dev_deg,
+                 "Full-rate orientation observation standard deviation.");
+  app.add_option("--trajectory-smoothing-keyframe-position-std-dev-m",
+                 trajectory_smoothing_options.keyframe_position_std_dev_m,
+                 "Mapper keyframe position anchor standard deviation.");
+  app.add_option("--trajectory-smoothing-keyframe-rotation-std-dev-deg",
+                 trajectory_smoothing_keyframe_rotation_std_dev_deg,
+                 "Mapper keyframe orientation anchor standard deviation.");
+  app.add_option("--trajectory-smoothing-linear-accel-std-dev-mps2",
+                 trajectory_smoothing_options.linear_accel_std_dev_mps2,
+                 "World-frame linear acceleration regularizer scale.");
+  app.add_option("--trajectory-smoothing-angular-accel-std-dev-radps2",
+                 trajectory_smoothing_options.angular_accel_std_dev_radps2,
+                 "Body-frame angular acceleration regularizer scale.");
+  app.add_option("--trajectory-smoothing-pose-huber-delta",
+                 trajectory_smoothing_options.pose_huber_delta,
+                 "Pose residual Huber threshold in standard deviations.");
+  app.add_option("--trajectory-smoothing-accel-huber-delta",
+                 trajectory_smoothing_options.accel_huber_delta,
+                 "Acceleration Huber threshold in standard deviations.");
+  app.add_option("--trajectory-smoothing-max-iterations",
+                 trajectory_smoothing_options.max_iterations,
+                 "Maximum trajectory smoothing LM iterations per segment.");
 
   try {
     app.parse(argc, argv);
@@ -271,6 +314,36 @@ int main(int argc, char** argv) {
               << std::endl;
     return 1;
   }
+
+  constexpr double kPi = 3.14159265358979323846;
+  const auto finite_positive = [](double value) {
+    return std::isfinite(value) && value > 0.0;
+  };
+  if (!std::isfinite(trajectory_smoothing_knot_interval_ms) ||
+      trajectory_smoothing_knot_interval_ms <= 0.0 ||
+      !finite_positive(trajectory_smoothing_rotation_std_dev_deg) ||
+      !finite_positive(trajectory_smoothing_keyframe_rotation_std_dev_deg) ||
+      !finite_positive(trajectory_smoothing_options.position_std_dev_m) ||
+      !finite_positive(
+          trajectory_smoothing_options.keyframe_position_std_dev_m) ||
+      !finite_positive(
+          trajectory_smoothing_options.linear_accel_std_dev_mps2) ||
+      !finite_positive(
+          trajectory_smoothing_options.angular_accel_std_dev_radps2) ||
+      !finite_positive(trajectory_smoothing_options.pose_huber_delta) ||
+      !finite_positive(trajectory_smoothing_options.accel_huber_delta) ||
+      trajectory_smoothing_options.max_iterations <= 0) {
+    std::cerr << "Trajectory smoothing scales and iteration count must be "
+                 "finite and positive"
+              << std::endl;
+    return 1;
+  }
+  trajectory_smoothing_options.knot_interval_ns = static_cast<int64_t>(
+      std::llround(trajectory_smoothing_knot_interval_ms * 1e6));
+  trajectory_smoothing_options.rotation_std_dev_rad =
+      trajectory_smoothing_rotation_std_dev_deg * kPi / 180.0;
+  trajectory_smoothing_options.keyframe_rotation_std_dev_rad =
+      trajectory_smoothing_keyframe_rotation_std_dev_deg * kPi / 180.0;
 
   if (!config_path.empty()) {
     vio_config.load(config_path);
@@ -599,6 +672,7 @@ void loadVioTrajectory() {
 void invalidateFullRateTrajectory() {
   full_rate_trajectory.clear();
   full_rate_trajectory_vis.clear();
+  trajectory_smoothing_applied = false;
 }
 
 void recoverFullRateTrajectory() {
@@ -617,9 +691,32 @@ void recoverFullRateTrajectory() {
   }
 
   size_t num_anchors_used = 0;
-  full_rate_trajectory = basalt::recoverFullRateTrajectory(
-      vio_trajectory, optimized_keyframes,
-      basalt::kMapperTrajectoryTimestampToleranceNs, &num_anchors_used);
+  basalt::PoseTrajectory recovered_trajectory =
+      basalt::recoverFullRateTrajectory(
+          vio_trajectory, optimized_keyframes,
+          basalt::kMapperTrajectoryTimestampToleranceNs, &num_anchors_used);
+  trajectory_smoothing_applied = false;
+  trajectory_smoothing_diagnostics = {};
+  if (trajectory_smoothing_enabled) {
+    full_rate_trajectory = basalt::smoothMapperTrajectory(
+        recovered_trajectory, optimized_keyframes, trajectory_smoothing_options,
+        &trajectory_smoothing_diagnostics);
+    trajectory_smoothing_applied = true;
+    std::cout << "Smoothed full-rate mapper trajectory: jumps "
+              << trajectory_smoothing_diagnostics.input_jump_count << " -> "
+              << trajectory_smoothing_diagnostics.output_jump_count
+              << ", translation P95 "
+              << trajectory_smoothing_diagnostics.input_translation_p95_m
+              << " -> "
+              << trajectory_smoothing_diagnostics.output_translation_p95_m
+              << " m, rotation P95 "
+              << trajectory_smoothing_diagnostics.input_rotation_p95_deg
+              << " -> "
+              << trajectory_smoothing_diagnostics.output_rotation_p95_deg
+              << " deg" << std::endl;
+  } else {
+    full_rate_trajectory = std::move(recovered_trajectory);
+  }
   full_rate_trajectory_vis.clear();
   full_rate_trajectory_vis.reserve(full_rate_trajectory.size());
   for (const basalt::TimedPose& pose : full_rate_trajectory) {
@@ -647,6 +744,76 @@ void recoverFullRateTrajectoryButton() {
   }
 }
 
+void saveTrajectorySmoothingDiagnostics() {
+  constexpr double kRadiansToDegrees = 57.295779513082320876;
+  nlohmann::json report;
+  report["format"] = "basalt_mapper_trajectory_smoothing_v1";
+  report["enabled"] = trajectory_smoothing_enabled;
+  report["applied"] = trajectory_smoothing_applied;
+  report["options"] = {
+      {"knot_interval_ms",
+       trajectory_smoothing_options.knot_interval_ns * 1e-6},
+      {"position_std_dev_m", trajectory_smoothing_options.position_std_dev_m},
+      {"rotation_std_dev_deg",
+       trajectory_smoothing_options.rotation_std_dev_rad * kRadiansToDegrees},
+      {"keyframe_position_std_dev_m",
+       trajectory_smoothing_options.keyframe_position_std_dev_m},
+      {"keyframe_rotation_std_dev_deg",
+       trajectory_smoothing_options.keyframe_rotation_std_dev_rad *
+           kRadiansToDegrees},
+      {"linear_accel_std_dev_mps2",
+       trajectory_smoothing_options.linear_accel_std_dev_mps2},
+      {"angular_accel_std_dev_radps2",
+       trajectory_smoothing_options.angular_accel_std_dev_radps2},
+      {"pose_huber_delta", trajectory_smoothing_options.pose_huber_delta},
+      {"accel_huber_delta", trajectory_smoothing_options.accel_huber_delta},
+      {"max_iterations", trajectory_smoothing_options.max_iterations}};
+  if (trajectory_smoothing_applied) {
+    report["optimization"] = {
+        {"segments", trajectory_smoothing_diagnostics.segment_count},
+        {"optimized_segments",
+         trajectory_smoothing_diagnostics.optimized_segment_count},
+        {"passthrough_segments",
+         trajectory_smoothing_diagnostics.passthrough_segment_count},
+        {"iterations", trajectory_smoothing_diagnostics.iteration_count},
+        {"converged", trajectory_smoothing_diagnostics.converged},
+        {"initial_objective",
+         trajectory_smoothing_diagnostics.initial_objective},
+        {"final_objective", trajectory_smoothing_diagnostics.final_objective}};
+    report["metrics"] = {
+        {"input_jump_count", trajectory_smoothing_diagnostics.input_jump_count},
+        {"output_jump_count",
+         trajectory_smoothing_diagnostics.output_jump_count},
+        {"input_translation_p95_m",
+         trajectory_smoothing_diagnostics.input_translation_p95_m},
+        {"output_translation_p95_m",
+         trajectory_smoothing_diagnostics.output_translation_p95_m},
+        {"input_rotation_p95_deg",
+         trajectory_smoothing_diagnostics.input_rotation_p95_deg},
+        {"output_rotation_p95_deg",
+         trajectory_smoothing_diagnostics.output_rotation_p95_deg},
+        {"translation_rms_deviation_m",
+         trajectory_smoothing_diagnostics.translation_rms_deviation_m},
+        {"translation_max_deviation_m",
+         trajectory_smoothing_diagnostics.translation_max_deviation_m},
+        {"rotation_rms_deviation_deg",
+         trajectory_smoothing_diagnostics.rotation_rms_deviation_deg},
+        {"rotation_max_deviation_deg",
+         trajectory_smoothing_diagnostics.rotation_max_deviation_deg}};
+  }
+
+  const basalt::fs::path output_path =
+      trajectory_output_dir / "mapper_trajectory_smoothing.json";
+  std::ofstream stream(output_path);
+  if (!stream.is_open())
+    throw std::runtime_error("Unable to open smoothing diagnostics: " +
+                             output_path.string());
+  stream << report.dump(2) << '\n';
+  if (!stream)
+    throw std::runtime_error("Failed to write smoothing diagnostics: " +
+                             output_path.string());
+}
+
 void saveFullRateTrajectory(bool tum_format) {
   if (full_rate_trajectory.empty()) {
     throw std::runtime_error("Full-rate trajectory has not been recovered");
@@ -660,6 +827,7 @@ void saveFullRateTrajectory(bool tum_format) {
   } else {
     basalt::saveEurocTrajectory(output_path.string(), full_rate_trajectory);
   }
+  saveTrajectorySmoothingDiagnostics();
   std::cout << "Saved full-rate mapper trajectory in " << output_path.string()
             << std::endl;
 }

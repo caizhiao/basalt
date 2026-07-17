@@ -551,7 +551,9 @@ if(BASALT_BUILD_MAPPER)
   list(APPEND BASALT_INSTALL_TARGETS basalt_map_align)
 
   if(BASALT_BUILD_GUI)
-    add_executable(basalt_map_alignment_gui src/map_alignment_gui.cpp)
+    add_executable(basalt_map_alignment_gui
+      src/map_alignment_gui.cpp
+      src/map_alignment_video.cpp)
     target_link_libraries(basalt_map_alignment_gui
       PRIVATE basalt basalt::mcap basalt::opencv basalt::cli11
       nlohmann_json::nlohmann_json fmt::fmt ${BASALT_PANGO_TARGETS})
@@ -562,7 +564,9 @@ if(BASALT_BUILD_MAPPER)
 endif()
 
 if(BASALT_BUILD_GUI)
-  add_executable(basalt_vio_trajectory_gui src/map_alignment_gui.cpp)
+  add_executable(basalt_vio_trajectory_gui
+    src/map_alignment_gui.cpp
+    src/map_alignment_video.cpp)
   target_compile_definitions(basalt_vio_trajectory_gui
     PRIVATE BASALT_VIO_TRAJECTORY_GUI_ONLY=1)
   target_link_libraries(basalt_vio_trajectory_gui
@@ -663,6 +667,54 @@ install(FILES ${CONFIG_FILES}
   DESTINATION ${CMAKE_INSTALL_PREFIX}/etc/basalt)
 install(DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/data/udev"
   DESTINATION ${CMAKE_INSTALL_PREFIX}/etc/basalt)
+
+# Minimal relocatable runtime used by scripts/package_linux_x3_pipeline.sh.
+# System and /usr/local dependencies are intentionally provided by the Docker
+# image; only Basalt and the Insta360 metadata runtime are installed here.
+if(BASALT_BUILD_MAPPER)
+  set(BASALT_X3_PIPELINE_RUNTIME_TARGETS
+    basalt
+    basalt_apriltag_cache
+    basalt_vio
+    basalt_mapper
+    basalt_map_align)
+  if(BASALT_BUILD_GUI)
+    list(APPEND BASALT_X3_PIPELINE_RUNTIME_TARGETS basalt_map_alignment_gui)
+  endif()
+
+  if(UNIX AND NOT APPLE)
+    set_property(TARGET basalt PROPERTY INSTALL_RPATH "$ORIGIN")
+    foreach(_target IN LISTS BASALT_X3_PIPELINE_RUNTIME_TARGETS)
+      if(NOT _target STREQUAL "basalt")
+        set_property(TARGET ${_target} PROPERTY INSTALL_RPATH "$ORIGIN/../lib")
+      endif()
+    endforeach()
+  endif()
+
+  install(TARGETS ${BASALT_X3_PIPELINE_RUNTIME_TARGETS}
+    RUNTIME DESTINATION bin COMPONENT basalt_x3_pipeline_runtime
+    LIBRARY DESTINATION lib COMPONENT basalt_x3_pipeline_runtime
+    ARCHIVE DESTINATION lib
+    COMPONENT basalt_x3_pipeline_runtime)
+  install(FILES "${INSTA_METADATA_SDK_ROOT}/lib/libInsMetaDataSDK.so"
+    DESTINATION lib
+    COMPONENT basalt_x3_pipeline_runtime)
+  install(PROGRAMS
+    "${CMAKE_CURRENT_SOURCE_DIR}/scripts/run_x3_mcap_dual_pipeline.py"
+    DESTINATION scripts
+    COMPONENT basalt_x3_pipeline_runtime)
+  install(FILES
+    "${CMAKE_CURRENT_SOURCE_DIR}/data/x3_dual_no_overlap_vio_config.json"
+    "${CMAKE_CURRENT_SOURCE_DIR}/data/feature_mask_left_back.png"
+    "${CMAKE_CURRENT_SOURCE_DIR}/data/feature_mask_left_front.png"
+    "${CMAKE_CURRENT_SOURCE_DIR}/data/feature_mask_right_back.png"
+    "${CMAKE_CURRENT_SOURCE_DIR}/data/feature_mask_right_front.png"
+    DESTINATION data
+    COMPONENT basalt_x3_pipeline_runtime)
+  install(FILES "${CMAKE_CURRENT_SOURCE_DIR}/LICENSE"
+    DESTINATION .
+    COMPONENT basalt_x3_pipeline_runtime)
+endif()
 
 
 if(BASALT_BUILD_TESTS OR BASALT_BUILD_X3_TESTS)

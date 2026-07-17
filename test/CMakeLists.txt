@@ -46,6 +46,15 @@ if(BASALT_BUILD_TESTS OR BASALT_BUILD_X3_TESTS)
     PRIVATE ${BASALT_TEST_INCLUDE_DIRS})
   gtest_add_tests(TARGET test_map_alignment AUTO)
 
+  add_executable(test_map_alignment_video
+    src/test_map_alignment_video.cpp
+    ${CMAKE_SOURCE_DIR}/src/map_alignment_video.cpp)
+  target_link_libraries(test_map_alignment_video
+    GTest::gtest GTest::gtest_main basalt)
+  target_include_directories(test_map_alignment_video
+    PRIVATE ${BASALT_TEST_INCLUDE_DIRS} ${CMAKE_SOURCE_DIR}/src)
+  gtest_add_tests(TARGET test_map_alignment_video AUTO)
+
   add_executable(test_feature_mask src/test_feature_mask.cpp)
   target_link_libraries(test_feature_mask
     GTest::gtest GTest::gtest_main basalt)
