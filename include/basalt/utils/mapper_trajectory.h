@@ -63,9 +63,32 @@ struct MapperTrajectorySmoothingDiagnostics {
   size_t output_jump_count = 0;
 };
 
+struct MapperTrajectoryResamplingDiagnostics {
+  std::string method = "source_rate";
+  size_t source_pose_count = 0;
+  size_t requested_timestamp_count = 0;
+  size_t written_pose_count = 0;
+  size_t skipped_before_range = 0;
+  size_t skipped_after_range = 0;
+  size_t skipped_gap = 0;
+  size_t spline_sampled_pose_count = 0;
+  size_t se3_interpolated_pose_count = 0;
+};
+
+struct MapperTrajectoryProducts {
+  PoseTrajectory vio_rate;
+  PoseTrajectory image_rate;
+  MapperTrajectorySmoothingDiagnostics smoothing;
+  MapperTrajectoryResamplingDiagnostics resampling;
+};
+
 PoseTrajectory readTumTrajectory(std::istream& is,
                                  const std::string& source_name);
 PoseTrajectory loadTumTrajectory(const std::string& path);
+
+std::vector<int64_t> readNanosecondTimestamps(std::istream& is,
+                                              const std::string& source_name);
+std::vector<int64_t> loadNanosecondTimestamps(const std::string& path);
 
 void writeTumTrajectory(std::ostream& os, const PoseTrajectory& trajectory);
 void writeEurocTrajectory(std::ostream& os, const PoseTrajectory& trajectory);
@@ -85,5 +108,11 @@ PoseTrajectory smoothMapperTrajectory(
     const PoseTrajectory& optimized_keyframes,
     const MapperTrajectorySmoothingOptions& options = {},
     MapperTrajectorySmoothingDiagnostics* diagnostics = nullptr);
+
+MapperTrajectoryProducts buildMapperTrajectories(
+    const PoseTrajectory& recovered_trajectory,
+    const PoseTrajectory& optimized_keyframes,
+    const std::vector<int64_t>& target_timestamps, bool smoothing_enabled,
+    const MapperTrajectorySmoothingOptions& options = {});
 
 }  // namespace basalt

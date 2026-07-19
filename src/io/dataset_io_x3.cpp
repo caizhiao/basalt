@@ -2156,13 +2156,19 @@ void X3McapIO::read(const std::string& path_str) {
       cam1_by_timestamp.emplace(data->camera_timestamps[1][i], i);
     }
 
-    int64_t last_common_t_ns = std::numeric_limits<int64_t>::min();
+    int64_t last_full_rate_t_ns = std::numeric_limits<int64_t>::min();
+    int64_t last_vio_t_ns = std::numeric_limits<int64_t>::min();
     for (size_t i = 0; i < data->camera_timestamps[0].size(); ++i) {
-      if (i % g_x3_mcap_options.downsample != 0) continue;
       const int64_t t_ns = data->camera_timestamps[0][i];
       const auto other = cam1_by_timestamp.find(t_ns);
-      if (other == cam1_by_timestamp.end() || t_ns <= last_common_t_ns) continue;
-      last_common_t_ns = t_ns;
+      if (other == cam1_by_timestamp.end()) continue;
+      if (t_ns > last_full_rate_t_ns) {
+        data->full_rate_image_timestamps.emplace_back(t_ns);
+        last_full_rate_t_ns = t_ns;
+      }
+      if (i % g_x3_mcap_options.downsample != 0 || t_ns <= last_vio_t_ns)
+        continue;
+      last_vio_t_ns = t_ns;
       data->timestamp_to_frame[t_ns] = data->image_timestamps.size();
       data->image_timestamps.emplace_back(t_ns);
       data->common_raw_frame_indices[0].emplace_back(i);
@@ -2214,7 +2220,8 @@ void X3McapIO::read(const std::string& path_str) {
               << " resize_ratio="
               << g_x3_mcap_options.resize_ratio << " downsample="
               << g_x3_mcap_options.downsample << " messages=" << total_messages
-              << " ignored=" << ignored_messages << " common_frames="
+              << " ignored=" << ignored_messages << " common_raw_frames="
+              << data->full_rate_image_timestamps.size() << " vio_frames="
               << data->image_timestamps.size() << " cam0_raw="
               << raw_camera_message_counts[0] << " cam1_raw="
               << raw_camera_message_counts[1] << " imu_samples="

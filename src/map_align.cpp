@@ -15,6 +15,8 @@
 #include <basalt/utils/mapper_trajectory.h>
 #include <basalt/utils/time_sync.h>
 
+#include "map_alignment_metrics.h"
+
 namespace {
 
 basalt::PoseTrajectory transformTargetTrajectory(
@@ -105,6 +107,7 @@ int main(int argc, char** argv) {
   std::string sync_json_path;
   std::string output_dir;
   basalt::MapAlignmentOptions options;
+  basalt::MapAlignmentEvaluationOptions evaluation_options;
 
   CLI::App app{"Align two independently optimized Basalt mapper sessions"};
   app.add_option("--reference-map", reference_map_path)->required();
@@ -140,6 +143,10 @@ int main(int argc, char** argv) {
       ->check(CLI::PositiveNumber);
   app.add_option("--apriltag-outlier-m", options.apriltag_outlier_threshold_m)
       ->check(CLI::PositiveNumber);
+  app.add_option("--smoothness-max-dt-factor",
+                 evaluation_options.smoothness_max_dt_factor,
+                 "Maximum adjacent dt relative to nominal dt for trajectory "
+                 "smoothness samples");
   try {
     app.parse(argc, argv);
   } catch (const CLI::ParseError& error) {
@@ -147,6 +154,11 @@ int main(int argc, char** argv) {
   }
 
   try {
+    if (!(evaluation_options.smoothness_max_dt_factor > 1.0) ||
+        !std::isfinite(evaluation_options.smoothness_max_dt_factor)) {
+      throw std::runtime_error(
+          "--smoothness-max-dt-factor must be finite and greater than 1");
+    }
     const basalt::MapperMap reference =
         basalt::loadMapperMap(reference_map_path);
     const basalt::MapperMap target = basalt::loadMapperMap(target_map_path);
@@ -264,6 +276,30 @@ int main(int argc, char** argv) {
     if (!report_stream.is_open())
       throw std::runtime_error("unable to write alignment report");
     report_stream << std::setw(2) << report << '\n';
+    if (!report_stream)
+      throw std::runtime_error("failed to write alignment report");
+
+    const basalt::MapAlignmentEvaluationOutput evaluation =
+        basalt::evaluateMapAlignmentMetrics(
+            reference, target, reference_trajectory, target_trajectory,
+            aligned_target, alignment, sync, evaluation_options);
+    const std::string evaluation_json_path =
+        (output_path / "evaluation_metrics.json").string();
+    std::ofstream evaluation_json_stream(evaluation_json_path);
+    if (!evaluation_json_stream.is_open())
+      throw std::runtime_error("unable to write evaluation metrics JSON");
+    evaluation_json_stream << std::setw(2) << evaluation.report << '\n';
+    if (!evaluation_json_stream)
+      throw std::runtime_error("failed to write evaluation metrics JSON");
+
+    const std::string evaluation_markdown_path =
+        (output_path / "evaluation_metrics.md").string();
+    std::ofstream evaluation_markdown_stream(evaluation_markdown_path);
+    if (!evaluation_markdown_stream.is_open())
+      throw std::runtime_error("unable to write evaluation metrics Markdown");
+    evaluation_markdown_stream << evaluation.markdown;
+    if (!evaluation_markdown_stream)
+      throw std::runtime_error("failed to write evaluation metrics Markdown");
 
     std::cout << "Alignment succeeded with " << alignment.inlier_indices.size()
               << " inliers, RMSE " << alignment.rmse_m << " m, scale "

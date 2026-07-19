@@ -206,6 +206,11 @@ class X3McapVioDataset : public VioDataset {
     return image_timestamps;
   }
 
+  const std::vector<int64_t>* get_full_rate_image_timestamps()
+      const override {
+    return &full_rate_image_timestamps;
+  }
+
   const Eigen::aligned_vector<AccelData>& get_accel_data() const override {
     return accel_data;
   }
@@ -238,6 +243,7 @@ class X3McapVioDataset : public VioDataset {
   std::vector<fs::path> stream_paths;
   std::vector<std::vector<int64_t>> camera_timestamps;
   std::vector<std::vector<size_t>> common_raw_frame_indices;
+  std::vector<int64_t> full_rate_image_timestamps;
   std::vector<int64_t> image_timestamps;
   std::unordered_map<int64_t, size_t> timestamp_to_frame;
 

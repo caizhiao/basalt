@@ -182,6 +182,30 @@ void createParentDirectory(const basalt::fs::path& path) {
   if (!parent.empty()) basalt::fs::create_directories(parent);
 }
 
+void saveFullRateImageTimestamps(
+    const basalt::fs::path& path, const std::vector<int64_t>& timestamps,
+    const std::string& sensor_group, const std::string& camera_order) {
+  if (timestamps.empty()) {
+    throw std::runtime_error(
+        "X3 MCAP dataset did not provide full-rate image timestamps");
+  }
+  std::ofstream stream(path);
+  if (!stream.is_open()) {
+    throw std::runtime_error("Unable to write image timestamps: " +
+                             path.string());
+  }
+  stream << "# format: basalt_image_timestamps_v1\n"
+         << "# unit: ns\n"
+         << "# scope: x3_mcap_strict_stereo_common_raw_frames\n"
+         << "# sensor_group: " << sensor_group << "\n"
+         << "# camera_order: " << camera_order << "\n";
+  for (const int64_t t_ns : timestamps) stream << t_ns << '\n';
+  if (!stream) {
+    throw std::runtime_error("Failed to write image timestamps: " +
+                             path.string());
+  }
+}
+
 bool isApriltagCamAllowed(const std::vector<int>& allowed_cams, int cam_id) {
   return allowed_cams.empty() ||
          std::find(allowed_cams.begin(), allowed_cams.end(), cam_id) !=
@@ -1081,6 +1105,30 @@ int main(int argc, char** argv) {
     }
 
     vio_dataset = dataset_io->get_data();
+
+    if (dataset_type == "x3_mcap") {
+      const std::vector<int64_t>* full_rate_timestamps =
+          vio_dataset->get_full_rate_image_timestamps();
+      if (!full_rate_timestamps) {
+        std::cerr << "X3 MCAP dataset does not expose full-rate image "
+                     "timestamps"
+                  << std::endl;
+        return 1;
+      }
+      const basalt::fs::path timestamps_path =
+          pathInRunOutputDir("image_timestamps_ns.txt");
+      try {
+        saveFullRateImageTimestamps(timestamps_path, *full_rate_timestamps,
+                                    x3_mcap_sensor_group,
+                                    x3_mcap_camera_order);
+      } catch (const std::exception& e) {
+        std::cerr << e.what() << std::endl;
+        return 1;
+      }
+      std::cout << "Saved " << full_rate_timestamps->size()
+                << " full-rate strict stereo-common image timestamps to "
+                << timestamps_path << std::endl;
+    }
 
     if (dataset_type == "x3" || dataset_type == "x3_jpeg" ||
         dataset_type == "x3_mcap") {

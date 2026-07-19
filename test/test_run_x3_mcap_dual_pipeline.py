@@ -124,11 +124,34 @@ class X3McapDualPipelineTest(unittest.TestCase):
             left_mapper_group = left_mapper.index("--x3-mcap-sensor-group")
             right_mapper_group = right_mapper.index("--x3-mcap-sensor-group")
             left_mapper_order = left_mapper.index("--x3-mcap-camera-order")
+            left_mapper_timestamps = left_mapper.index("--image-timestamps")
             self.assertEqual(left_mapper[left_mapper_group + 1], "left")
             self.assertEqual(right_mapper[right_mapper_group + 1], "right")
             self.assertEqual(
                 left_mapper[left_mapper_order + 1], options.camera_order
             )
+            self.assertEqual(
+                left_mapper[left_mapper_timestamps + 1],
+                str(options.output_root / "left" / "vio" / "image_timestamps_ns.txt"),
+            )
+
+    def test_mapper_output_check_requires_both_trajectory_rates(self):
+        filenames = (
+            "mapper_map.cereal",
+            "mapper_full_trajectory.txt",
+            "mapper_vio_rate_trajectory.txt",
+            "mapper_trajectory_smoothing.json",
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            run_dir = Path(directory)
+            for filename in filenames:
+                (run_dir / filename).touch()
+            pipeline.check_mapper_outputs(run_dir)
+            (run_dir / "mapper_vio_rate_trajectory.txt").unlink()
+            with self.assertRaisesRegex(
+                pipeline.PipelineError, "mapper_vio_rate_trajectory"
+            ):
+                pipeline.check_mapper_outputs(run_dir)
 
     def test_alignment_uses_left_as_reference(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -216,6 +239,26 @@ class X3McapDualPipelineTest(unittest.TestCase):
                 (run_dir / "pipeline_summary.json").read_text(encoding="utf-8")
             )
             self.assertEqual(summary["status"], "succeeded")
+
+    def test_alignment_output_check_requires_evaluation_reports(self):
+        filenames = (
+            "alignment.json",
+            "evaluation_metrics.json",
+            "evaluation_metrics.md",
+            "left_aligned_trajectory.txt",
+            "right_aligned_trajectory.txt",
+            "merged_map.ply",
+        )
+        for missing in ("evaluation_metrics.json", "evaluation_metrics.md"):
+            with self.subTest(missing=missing):
+                with tempfile.TemporaryDirectory() as directory:
+                    output_dir = Path(directory)
+                    for filename in filenames:
+                        (output_dir / filename).touch()
+                    pipeline.check_alignment_outputs(output_dir)
+                    (output_dir / missing).unlink()
+                    with self.assertRaisesRegex(pipeline.PipelineError, missing):
+                        pipeline.check_alignment_outputs(output_dir)
 
     def test_pipeline_stops_at_first_failure(self):
         with tempfile.TemporaryDirectory() as directory:

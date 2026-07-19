@@ -458,9 +458,11 @@ def run_vio_variant(
 def run_mapper(
     args: argparse.Namespace, candidate_run: Path, config_path: Path, variant_dir: Path
 ) -> None:
-    if (candidate_run / "mapper_map.cereal").is_file() and (
-        candidate_run / "mapper_full_trajectory.txt"
-    ).is_file():
+    if (
+        (candidate_run / "mapper_map.cereal").is_file()
+        and (candidate_run / "mapper_full_trajectory.txt").is_file()
+        and (candidate_run / "mapper_vio_rate_trajectory.txt").is_file()
+    ):
         return
     command = [
         str(args.mapper_bin.resolve()),

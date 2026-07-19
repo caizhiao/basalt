@@ -251,6 +251,9 @@ def find_vio_run(output_base: Path) -> Path:
     run_dir = candidates[0].resolve()
     require_file(run_dir / "calibration.json", "generated VIO calibration")
     require_file(run_dir / "trajectory.txt", "VIO TUM trajectory")
+    require_file(
+        run_dir / "image_timestamps_ns.txt", "full-rate image timestamps"
+    )
     require_directory(run_dir / "marg-data", "VIO marginalization data")
     return run_dir
 
@@ -346,6 +349,8 @@ def build_mapper_command(
         str(vio_run / "calibration.json"),
         "--marg-data",
         str(vio_run / "marg-data"),
+        "--image-timestamps",
+        str(vio_run / "image_timestamps_ns.txt"),
         "--config-path",
         str(options.config_path),
         "--x3-mcap-sensor-group",
@@ -381,6 +386,10 @@ def check_mapper_outputs(vio_run: Path) -> None:
         vio_run / "mapper_full_trajectory.txt", "full-rate mapper trajectory"
     )
     require_file(
+        vio_run / "mapper_vio_rate_trajectory.txt",
+        "VIO-rate mapper trajectory",
+    )
+    require_file(
         vio_run / "mapper_trajectory_smoothing.json", "mapper smoothing report"
     )
 
@@ -388,6 +397,8 @@ def check_mapper_outputs(vio_run: Path) -> None:
 def check_alignment_outputs(output_dir: Path) -> None:
     for filename in (
         "alignment.json",
+        "evaluation_metrics.json",
+        "evaluation_metrics.md",
         "left_aligned_trajectory.txt",
         "right_aligned_trajectory.txt",
         "merged_map.ply",

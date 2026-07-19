@@ -117,6 +117,9 @@ class VioDataset {
   virtual size_t get_num_cams() const = 0;
 
   virtual std::vector<int64_t>& get_image_timestamps() = 0;
+  virtual const std::vector<int64_t>* get_full_rate_image_timestamps() const {
+    return nullptr;
+  }
 
   virtual const Eigen::aligned_vector<AccelData>& get_accel_data() const = 0;
   virtual const Eigen::aligned_vector<GyroData>& get_gyro_data() const = 0;

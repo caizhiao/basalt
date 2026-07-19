@@ -100,13 +100,18 @@ Eigen::aligned_vector<Eigen::Vector3d> rel_edges_vis;
 Eigen::aligned_vector<Eigen::Vector3d> keyframe_trajectory_vis;
 Eigen::aligned_vector<Eigen::Vector3d> full_rate_trajectory_vis;
 basalt::PoseTrajectory vio_trajectory;
+basalt::PoseTrajectory vio_rate_trajectory;
 basalt::PoseTrajectory full_rate_trajectory;
+std::vector<int64_t> full_rate_image_timestamps;
 basalt::MapperTrajectorySmoothingOptions trajectory_smoothing_options;
 basalt::MapperTrajectorySmoothingDiagnostics trajectory_smoothing_diagnostics;
+basalt::MapperTrajectoryResamplingDiagnostics trajectory_resampling_diagnostics;
 bool trajectory_smoothing_enabled = true;
 bool trajectory_smoothing_applied = false;
 basalt::fs::path trajectory_output_dir;
 std::string vio_trajectory_path;
+std::string image_timestamps_path;
+bool image_timestamps_explicit = false;
 
 void draw_image_overlay(pangolin::View& v, size_t cam_id);
 void draw_scene();
@@ -194,10 +199,10 @@ std::vector<std::string> parseX3McapCameraOrder(const std::string& value) {
   std::stringstream stream(value);
   std::string item;
   while (std::getline(stream, item, ',')) {
-    item.erase(std::remove_if(item.begin(), item.end(), [](unsigned char c) {
-                 return std::isspace(c) != 0;
-               }),
-               item.end());
+    item.erase(
+        std::remove_if(item.begin(), item.end(),
+                       [](unsigned char c) { return std::isspace(c) != 0; }),
+        item.end());
     std::transform(item.begin(), item.end(), item.begin(), [](unsigned char c) {
       return static_cast<char>(std::tolower(c));
     });
@@ -232,6 +237,9 @@ int main(int argc, char** argv) {
 
   app.add_option("--marg-data", marg_data_path, "Path to cache folder.")
       ->required();
+  app.add_option("--image-timestamps", image_timestamps_path,
+                 "Optional strict-increasing image timestamps in nanoseconds; "
+                 "defaults to image_timestamps_ns.txt beside --marg-data.");
 
   app.add_option("--config-path", config_path, "Path to config file.");
   app.add_option("--x3-mcap-sensor-group", x3_mcap_sensor_group,
@@ -259,7 +267,7 @@ int main(int argc, char** argv) {
   app.add_flag_function(
       "--disable-trajectory-smoothing",
       [](std::int64_t) { trajectory_smoothing_enabled = false; },
-      "Write the legacy correction-interpolated full-rate trajectory.");
+      "Disable spline smoothing and resample with SE(3) interpolation.");
   app.add_option("--trajectory-smoothing-knot-interval-ms",
                  trajectory_smoothing_knot_interval_ms,
                  "SE(3) smoothing spline knot interval in milliseconds.");
@@ -296,6 +304,7 @@ int main(int argc, char** argv) {
   } catch (const CLI::ParseError& e) {
     return app.exit(e);
   }
+  image_timestamps_explicit = !image_timestamps_path.empty();
 
   if (mapper_mode != "auto" && mapper_mode != "monolithic" &&
       mapper_mode != "segmented") {
@@ -565,14 +574,13 @@ int main(int argc, char** argv) {
 
     constexpr double kReferenceMemoryBudgetGiB = 15.0;
     constexpr double kReferenceCoreKeyframes = 800.0;
-    const double budget_limited_core = std::max(
-        100.0, kReferenceCoreKeyframes * mapper_memory_budget_gb /
-                   kReferenceMemoryBudgetGiB);
+    const double budget_limited_core =
+        std::max(100.0, kReferenceCoreKeyframes * mapper_memory_budget_gb /
+                            kReferenceMemoryBudgetGiB);
     const size_t budget_scaled_core = static_cast<size_t>(std::min(
         static_cast<double>(segment_core_keyframes), budget_limited_core));
-    const size_t effective_overlap =
-        std::min(static_cast<size_t>(segment_overlap_keyframes),
-                 budget_scaled_core / 3);
+    const size_t effective_overlap = std::min(
+        static_cast<size_t>(segment_overlap_keyframes), budget_scaled_core / 3);
 
     const size_t num_keyframes = nrf_mapper->getFramePoses().size();
     const size_t planned_segments =
@@ -665,13 +673,37 @@ void loadVioTrajectory() {
   trajectory_output_dir = marg_dir.parent_path();
   vio_trajectory_path = (trajectory_output_dir / "trajectory.txt").string();
   vio_trajectory = basalt::loadTumTrajectory(vio_trajectory_path);
-  std::cout << "Loaded " << vio_trajectory.size()
-            << " full-rate VIO poses from " << vio_trajectory_path << std::endl;
+  std::cout << "Loaded " << vio_trajectory.size() << " VIO-rate poses from "
+            << vio_trajectory_path << std::endl;
+
+  full_rate_image_timestamps.clear();
+  if (!image_timestamps_explicit) {
+    const basalt::fs::path candidate =
+        trajectory_output_dir / "image_timestamps_ns.txt";
+    if (basalt::fs::exists(candidate)) {
+      image_timestamps_path = candidate.string();
+    } else {
+      image_timestamps_path.clear();
+      std::cout << "No image_timestamps_ns.txt beside --marg-data; mapper "
+                   "full trajectory will retain the VIO-rate timestamps"
+                << std::endl;
+    }
+  }
+  if (!image_timestamps_path.empty()) {
+    full_rate_image_timestamps =
+        basalt::loadNanosecondTimestamps(image_timestamps_path);
+    std::cout << "Loaded " << full_rate_image_timestamps.size()
+              << " image timestamps from " << image_timestamps_path
+              << std::endl;
+  }
 }
 
 void invalidateFullRateTrajectory() {
+  vio_rate_trajectory.clear();
   full_rate_trajectory.clear();
   full_rate_trajectory_vis.clear();
+  trajectory_smoothing_diagnostics = {};
+  trajectory_resampling_diagnostics = {};
   trajectory_smoothing_applied = false;
 }
 
@@ -691,18 +723,21 @@ void recoverFullRateTrajectory() {
   }
 
   size_t num_anchors_used = 0;
-  basalt::PoseTrajectory recovered_trajectory =
+  const basalt::PoseTrajectory recovered_trajectory =
       basalt::recoverFullRateTrajectory(
           vio_trajectory, optimized_keyframes,
           basalt::kMapperTrajectoryTimestampToleranceNs, &num_anchors_used);
-  trajectory_smoothing_applied = false;
-  trajectory_smoothing_diagnostics = {};
+  basalt::MapperTrajectoryProducts products = basalt::buildMapperTrajectories(
+      recovered_trajectory, optimized_keyframes, full_rate_image_timestamps,
+      trajectory_smoothing_enabled, trajectory_smoothing_options);
+  vio_rate_trajectory = std::move(products.vio_rate);
+  full_rate_trajectory = std::move(products.image_rate);
+  trajectory_smoothing_diagnostics = products.smoothing;
+  trajectory_resampling_diagnostics = products.resampling;
+  trajectory_smoothing_applied = trajectory_smoothing_enabled;
+
   if (trajectory_smoothing_enabled) {
-    full_rate_trajectory = basalt::smoothMapperTrajectory(
-        recovered_trajectory, optimized_keyframes, trajectory_smoothing_options,
-        &trajectory_smoothing_diagnostics);
-    trajectory_smoothing_applied = true;
-    std::cout << "Smoothed full-rate mapper trajectory: jumps "
+    std::cout << "Smoothed mapper VIO-rate trajectory: jumps "
               << trajectory_smoothing_diagnostics.input_jump_count << " -> "
               << trajectory_smoothing_diagnostics.output_jump_count
               << ", translation P95 "
@@ -714,9 +749,8 @@ void recoverFullRateTrajectory() {
               << " -> "
               << trajectory_smoothing_diagnostics.output_rotation_p95_deg
               << " deg" << std::endl;
-  } else {
-    full_rate_trajectory = std::move(recovered_trajectory);
   }
+
   full_rate_trajectory_vis.clear();
   full_rate_trajectory_vis.reserve(full_rate_trajectory.size());
   for (const basalt::TimedPose& pose : full_rate_trajectory) {
@@ -728,10 +762,17 @@ void recoverFullRateTrajectory() {
       1e-9;
   const double rate_hz =
       duration_s > 0 ? (full_rate_trajectory.size() - 1) / duration_s : 0;
-  std::cout << "Recovered full-rate mapper trajectory: "
-            << full_rate_trajectory.size() << " poses, " << num_anchors_used
-            << " keyframe anchors (" << optimized_keyframes.size()
-            << " mapper keyframes), " << rate_hz << " Hz" << std::endl;
+  std::cout << "Recovered mapper trajectories: " << vio_rate_trajectory.size()
+            << " VIO-rate poses, " << full_rate_trajectory.size()
+            << " image-rate poses (" << rate_hz
+            << " Hz, method=" << trajectory_resampling_diagnostics.method
+            << "), " << num_anchors_used << " keyframe anchors ("
+            << optimized_keyframes.size() << " mapper keyframes), skipped "
+            << trajectory_resampling_diagnostics.skipped_before_range
+            << " before, "
+            << trajectory_resampling_diagnostics.skipped_after_range
+            << " after, " << trajectory_resampling_diagnostics.skipped_gap
+            << " in gaps" << std::endl;
 }
 
 void recoverFullRateTrajectoryButton() {
@@ -747,7 +788,7 @@ void recoverFullRateTrajectoryButton() {
 void saveTrajectorySmoothingDiagnostics() {
   constexpr double kRadiansToDegrees = 57.295779513082320876;
   nlohmann::json report;
-  report["format"] = "basalt_mapper_trajectory_smoothing_v1";
+  report["format"] = "basalt_mapper_trajectory_smoothing_v2";
   report["enabled"] = trajectory_smoothing_enabled;
   report["applied"] = trajectory_smoothing_applied;
   report["options"] = {
@@ -767,7 +808,8 @@ void saveTrajectorySmoothingDiagnostics() {
        trajectory_smoothing_options.angular_accel_std_dev_radps2},
       {"pose_huber_delta", trajectory_smoothing_options.pose_huber_delta},
       {"accel_huber_delta", trajectory_smoothing_options.accel_huber_delta},
-      {"max_iterations", trajectory_smoothing_options.max_iterations}};
+      {"max_iterations", trajectory_smoothing_options.max_iterations},
+      {"max_dt_factor", trajectory_smoothing_options.max_dt_factor}};
   if (trajectory_smoothing_applied) {
     report["optimization"] = {
         {"segments", trajectory_smoothing_diagnostics.segment_count},
@@ -801,6 +843,27 @@ void saveTrajectorySmoothingDiagnostics() {
         {"rotation_max_deviation_deg",
          trajectory_smoothing_diagnostics.rotation_max_deviation_deg}};
   }
+  report["resampling"] = {
+      {"method", trajectory_resampling_diagnostics.method},
+      {"timestamp_file", image_timestamps_path},
+      {"source_pose_count",
+       trajectory_resampling_diagnostics.source_pose_count},
+      {"requested_timestamp_count",
+       trajectory_resampling_diagnostics.requested_timestamp_count},
+      {"written_pose_count",
+       trajectory_resampling_diagnostics.written_pose_count},
+      {"skipped_before_range",
+       trajectory_resampling_diagnostics.skipped_before_range},
+      {"skipped_after_range",
+       trajectory_resampling_diagnostics.skipped_after_range},
+      {"skipped_gap", trajectory_resampling_diagnostics.skipped_gap},
+      {"spline_sampled_pose_count",
+       trajectory_resampling_diagnostics.spline_sampled_pose_count},
+      {"se3_interpolated_pose_count",
+       trajectory_resampling_diagnostics.se3_interpolated_pose_count}};
+  report["outputs"] = {
+      {"mapper_vio_rate_trajectory.txt", vio_rate_trajectory.size()},
+      {"mapper_full_trajectory.txt", full_rate_trajectory.size()}};
 
   const basalt::fs::path output_path =
       trajectory_output_dir / "mapper_trajectory_smoothing.json";
@@ -815,21 +878,28 @@ void saveTrajectorySmoothingDiagnostics() {
 }
 
 void saveFullRateTrajectory(bool tum_format) {
-  if (full_rate_trajectory.empty()) {
-    throw std::runtime_error("Full-rate trajectory has not been recovered");
+  if (vio_rate_trajectory.empty() || full_rate_trajectory.empty()) {
+    throw std::runtime_error("Mapper trajectories have not been recovered");
   }
 
-  const basalt::fs::path output_path =
+  const basalt::fs::path full_output_path =
       trajectory_output_dir / (tum_format ? "mapper_full_trajectory.txt"
                                           : "mapper_full_trajectory.csv");
+  const basalt::fs::path vio_output_path =
+      trajectory_output_dir / (tum_format ? "mapper_vio_rate_trajectory.txt"
+                                          : "mapper_vio_rate_trajectory.csv");
   if (tum_format) {
-    basalt::saveTumTrajectory(output_path.string(), full_rate_trajectory);
+    basalt::saveTumTrajectory(full_output_path.string(), full_rate_trajectory);
+    basalt::saveTumTrajectory(vio_output_path.string(), vio_rate_trajectory);
   } else {
-    basalt::saveEurocTrajectory(output_path.string(), full_rate_trajectory);
+    basalt::saveEurocTrajectory(full_output_path.string(),
+                                full_rate_trajectory);
+    basalt::saveEurocTrajectory(vio_output_path.string(), vio_rate_trajectory);
   }
   saveTrajectorySmoothingDiagnostics();
-  std::cout << "Saved full-rate mapper trajectory in " << output_path.string()
-            << std::endl;
+  std::cout << "Saved image-rate mapper trajectory in "
+            << full_output_path.string() << " and VIO-rate trajectory in "
+            << vio_output_path.string() << std::endl;
 }
 
 void draw_image_overlay(pangolin::View& v, size_t view_id) {

@@ -544,7 +544,9 @@ if(BASALT_BUILD_MAPPER)
   basalt_add_macos_runtime_paths(basalt_mapper)
   list(APPEND BASALT_INSTALL_TARGETS basalt_mapper)
 
-  add_executable(basalt_map_align src/map_align.cpp)
+  add_executable(basalt_map_align
+    src/map_align.cpp
+    src/map_alignment_metrics.cpp)
   target_link_libraries(basalt_map_align basalt basalt::cli11 nlohmann_json::nlohmann_json)
   basalt_add_static_link_options(basalt_map_align)
   basalt_add_macos_runtime_paths(basalt_map_align)

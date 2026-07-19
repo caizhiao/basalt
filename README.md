@@ -151,21 +151,45 @@ Without common tags, alignment retains the existing 3D-to-3D RANSAC path.
 `alignment.json` reports the two 2D-to-3D directions separately and records the
 effective weights and thresholds.
 
-Mapper applies robust full-rate SE(3) trajectory smoothing after keyframe BA by
-default. It fits a split translation/orientation B-spline to the recovered
-trajectory, uses optimized mapper keyframes as soft anchors, and regularizes
-world-frame linear acceleration and body-frame angular acceleration. Map poses
-and landmarks are not changed. `mapper_full_trajectory.txt` contains the
-smoothed trajectory, so the dual-session alignment outputs are smoothed as
-well. `mapper_trajectory_smoothing.json` records convergence, jump counts,
-prediction-residual P95 values, and deviation from the unsmoothed recovered
-trajectory.
+`basalt_map_align` also writes `evaluation_metrics.json` and
+`evaluation_metrics.md`. The versioned JSON and English Markdown report contain
+left/right full-rate trajectory continuity from an SE(3) constant-velocity
+model, per-side AprilTag self-reprojection consistency, and bidirectional
+cross-map AprilTag reprojection. Self-reprojection uses the final native
+trajectory for each side with a 1 microsecond observation timestamp tolerance
+and is a drift proxy, not independent trajectory ground truth. Reprojection
+summaries are provided overall, per camera, and per tag with percentiles and
+fixed pixel histograms. Missing metrics are reported as unavailable without
+changing map alignment success. Use `--smoothness-max-dt-factor` to change the
+default 1.5 time-gap rejection factor.
 
-Use `--disable-trajectory-smoothing` for the legacy correction-interpolated
-output. The `--trajectory-smoothing-*` mapper options expose knot interval,
-pose/keyframe observation scales, acceleration scales, robust thresholds, and
-iteration count. This stage makes pose derivatives continuous and suppresses
-isolated jumps, but does not claim raw-IMU residual consistency.
+For `x3_mcap`, `basalt_vio` writes `image_timestamps_ns.txt` into the run
+directory during its initial MCAP traversal. The file contains the strictly
+increasing nanosecond timestamps shared exactly by both selected cameras across
+the whole MCAP, before VIO downsampling and independently of `--start-frame`.
+
+Mapper keeps VIO and keyframe BA at their existing rate (typically 30 Hz). After
+keyframe BA it fits the robust split translation/orientation B-spline to the
+mapper-corrected VIO-rate trajectory, then evaluates that same continuous motion
+model at the timestamps from `image_timestamps_ns.txt`. Target timestamps are
+not optimization variables and do not increase VIO or BA computation. Map poses
+and landmarks are not changed. Short trajectory segments, or
+`--disable-trajectory-smoothing`, use linear translation plus SO(3) geodesic
+interpolation. Samples outside trajectory support or across a source gap larger
+than `--trajectory-smoothing-max-dt-factor` are omitted and counted.
+
+`mapper_vio_rate_trajectory.txt` contains the smoothed mapper-corrected
+source-rate trajectory. `mapper_full_trajectory.txt` contains the image-rate trajectory and
+remains the input to dual-session map alignment. Mapper auto-discovers the
+timestamp file beside `--marg-data`; `--image-timestamps` selects one explicitly.
+If auto-discovery finds no file, mapper preserves backward compatibility by
+writing both trajectories at the VIO rate. `mapper_trajectory_smoothing.json`
+uses format v2 and records smoothing convergence and residual metrics together
+with the resampling method, requested/written counts, and skipped boundary/gap
+counts. The `--trajectory-smoothing-*` options expose knot interval, pose and
+keyframe observation scales, acceleration scales, robust thresholds, iteration
+count, and gap factor. This stage makes pose derivatives continuous and
+suppresses isolated jumps, but does not claim raw-IMU residual consistency.
 
 ### Dynamic foreground feature masks
 

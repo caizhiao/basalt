@@ -13,6 +13,7 @@ https://gitlab.com/VladyslavUsenko/basalt.git
 #include <fstream>
 #include <iomanip>
 #include <limits>
+#include <memory>
 #include <sstream>
 #include <stdexcept>
 
@@ -172,6 +173,48 @@ PoseTrajectory loadTumTrajectory(const std::string& path) {
     throw std::runtime_error("Unable to open VIO trajectory: " + path);
   }
   return readTumTrajectory(is, path);
+}
+
+std::vector<int64_t> readNanosecondTimestamps(std::istream& is,
+                                              const std::string& source_name) {
+  std::vector<int64_t> timestamps;
+  std::string line;
+  size_t line_number = 0;
+  while (std::getline(is, line)) {
+    ++line_number;
+    const size_t first = line.find_first_not_of(" \t\r");
+    if (first == std::string::npos || line[first] == '#') continue;
+
+    std::istringstream line_stream(line);
+    int64_t t_ns = 0;
+    if (!(line_stream >> t_ns)) {
+      throw std::runtime_error(source_name + ": malformed timestamp line " +
+                               std::to_string(line_number));
+    }
+    std::string trailing;
+    if (line_stream >> trailing) {
+      throw std::runtime_error(source_name +
+                               ": unexpected data on timestamp line " +
+                               std::to_string(line_number));
+    }
+    if (!timestamps.empty() && timestamps.back() >= t_ns) {
+      throw std::runtime_error(source_name +
+                               ": timestamps must be strictly increasing");
+    }
+    timestamps.emplace_back(t_ns);
+  }
+  if (timestamps.empty()) {
+    throw std::runtime_error(source_name + " contains no timestamps");
+  }
+  return timestamps;
+}
+
+std::vector<int64_t> loadNanosecondTimestamps(const std::string& path) {
+  std::ifstream is(path);
+  if (!is.is_open()) {
+    throw std::runtime_error("Unable to open image timestamps: " + path);
+  }
+  return readNanosecondTimestamps(is, path);
 }
 
 void writeTumTrajectory(std::ostream& os, const PoseTrajectory& trajectory) {
@@ -738,6 +781,12 @@ size_t jumpCount(const TrajectorySmoothnessSeries& smoothness) {
   return count;
 }
 
+size_t validSmoothnessSampleCount(
+    const TrajectorySmoothnessSeries& smoothness) {
+  return static_cast<size_t>(
+      std::count(smoothness.valid.begin(), smoothness.valid.end(), true));
+}
+
 void populateDiagnostics(const PoseTrajectory& input,
                          const PoseTrajectory& output,
                          MapperTrajectorySmoothingDiagnostics& diagnostics) {
@@ -765,47 +814,67 @@ void populateDiagnostics(const PoseTrajectory& input,
       analyzeTrajectorySmoothness(input);
   const TrajectorySmoothnessSeries output_smoothness =
       analyzeTrajectorySmoothness(output);
-  diagnostics.input_translation_p95_m =
-      trajectoryMetricStatistics(input_smoothness.translation_residual_m,
-                                 input_smoothness.valid)
-          .p95;
-  diagnostics.output_translation_p95_m =
-      trajectoryMetricStatistics(output_smoothness.translation_residual_m,
-                                 output_smoothness.valid)
-          .p95;
-  diagnostics.input_rotation_p95_deg =
-      trajectoryMetricStatistics(input_smoothness.rotation_residual_deg,
-                                 input_smoothness.valid)
-          .p95;
-  diagnostics.output_rotation_p95_deg =
-      trajectoryMetricStatistics(output_smoothness.rotation_residual_deg,
-                                 output_smoothness.valid)
-          .p95;
+  if (validSmoothnessSampleCount(input_smoothness) >= 2) {
+    diagnostics.input_translation_p95_m =
+        trajectoryMetricStatistics(input_smoothness.translation_residual_m,
+                                   input_smoothness.valid)
+            .p95;
+    diagnostics.input_rotation_p95_deg =
+        trajectoryMetricStatistics(input_smoothness.rotation_residual_deg,
+                                   input_smoothness.valid)
+            .p95;
+  }
+  if (validSmoothnessSampleCount(output_smoothness) >= 2) {
+    diagnostics.output_translation_p95_m =
+        trajectoryMetricStatistics(output_smoothness.translation_residual_m,
+                                   output_smoothness.valid)
+            .p95;
+    diagnostics.output_rotation_p95_deg =
+        trajectoryMetricStatistics(output_smoothness.rotation_residual_deg,
+                                   output_smoothness.valid)
+            .p95;
+  }
   diagnostics.input_jump_count = jumpCount(input_smoothness);
   diagnostics.output_jump_count = jumpCount(output_smoothness);
 }
 
 }  // namespace
 
-PoseTrajectory smoothMapperTrajectory(
+MapperTrajectoryProducts buildMapperTrajectories(
     const PoseTrajectory& recovered_trajectory,
     const PoseTrajectory& optimized_keyframes,
-    const MapperTrajectorySmoothingOptions& options,
-    MapperTrajectorySmoothingDiagnostics* diagnostics) {
+    const std::vector<int64_t>& target_timestamps, bool smoothing_enabled,
+    const MapperTrajectorySmoothingOptions& options) {
   validateTrajectory(recovered_trajectory, "recovered mapper trajectory");
   validateTrajectory(optimized_keyframes, "optimized keyframe trajectory");
   validateSmoothingOptions(options);
-  if (recovered_trajectory.size() < 4) {
+  if (recovered_trajectory.size() < 2) {
     throw std::invalid_argument(
-        "Trajectory smoothing requires at least four poses");
+        "Trajectory resampling requires at least two poses");
+  }
+  for (size_t i = 1; i < target_timestamps.size(); ++i) {
+    if (target_timestamps[i - 1] >= target_timestamps[i]) {
+      throw std::invalid_argument(
+          "Target image timestamps must be strictly increasing");
+    }
   }
 
-  MapperTrajectorySmoothingDiagnostics local_diagnostics;
-  local_diagnostics.converged = true;
-  PoseTrajectory smoothed = recovered_trajectory;
+  struct SegmentModel {
+    size_t begin = 0;
+    size_t end = 0;
+    std::unique_ptr<TrajectorySpline> spline;
+  };
+
+  MapperTrajectoryProducts products;
+  products.vio_rate = recovered_trajectory;
+  products.smoothing.converged = true;
+  products.resampling.source_pose_count = recovered_trajectory.size();
+  products.resampling.requested_timestamp_count = target_timestamps.size();
+
   const double nominal_dt_s = medianTimeStepSeconds(recovered_trajectory);
   const int64_t max_gap_ns = static_cast<int64_t>(
       std::llround(options.max_dt_factor * nominal_dt_s * 1e9));
+  std::vector<SegmentModel> segments;
 
   size_t segment_begin = 0;
   while (segment_begin < recovered_trajectory.size()) {
@@ -816,43 +885,124 @@ PoseTrajectory smoothMapperTrajectory(
                max_gap_ns) {
       ++segment_end;
     }
-    ++local_diagnostics.segment_count;
+
+    SegmentModel model;
+    model.begin = segment_begin;
+    model.end = segment_end;
+    ++products.smoothing.segment_count;
     const int64_t duration_ns = recovered_trajectory[segment_end - 1].t_ns -
                                 recovered_trajectory[segment_begin].t_ns;
-    if (segment_end - segment_begin < kMinimumSmoothingSegmentPoses ||
-        duration_ns < 2 * options.knot_interval_ns) {
-      ++local_diagnostics.passthrough_segment_count;
-      segment_begin = segment_end;
-      continue;
-    }
+    const bool can_optimize =
+        smoothing_enabled &&
+        segment_end - segment_begin >= kMinimumSmoothingSegmentPoses &&
+        duration_ns >= 2 * options.knot_interval_ns;
+    if (!can_optimize) {
+      ++products.smoothing.passthrough_segment_count;
+    } else {
+      model.spline = std::make_unique<TrajectorySpline>(
+          initializeSpline(recovered_trajectory, segment_begin, segment_end,
+                           options.knot_interval_ns));
+      const auto anchors = segmentAnchors(
+          optimized_keyframes, recovered_trajectory[segment_begin].t_ns,
+          recovered_trajectory[segment_end - 1].t_ns);
+      const SegmentFitResult fit =
+          fitSegment(*model.spline, recovered_trajectory, segment_begin,
+                     segment_end, anchors, options);
+      ++products.smoothing.optimized_segment_count;
+      products.smoothing.iteration_count += fit.iterations;
+      products.smoothing.converged =
+          products.smoothing.converged && fit.converged;
+      products.smoothing.initial_objective += fit.initial_objective;
+      products.smoothing.final_objective += fit.final_objective;
 
-    TrajectorySpline spline =
-        initializeSpline(recovered_trajectory, segment_begin, segment_end,
-                         options.knot_interval_ns);
-    const auto anchors = segmentAnchors(
-        optimized_keyframes, recovered_trajectory[segment_begin].t_ns,
-        recovered_trajectory[segment_end - 1].t_ns);
-    const SegmentFitResult fit =
-        fitSegment(spline, recovered_trajectory, segment_begin, segment_end,
-                   anchors, options);
-    ++local_diagnostics.optimized_segment_count;
-    local_diagnostics.iteration_count += fit.iterations;
-    local_diagnostics.converged = local_diagnostics.converged && fit.converged;
-    local_diagnostics.initial_objective += fit.initial_objective;
-    local_diagnostics.final_objective += fit.final_objective;
-
-    for (size_t i = segment_begin; i < segment_end; ++i) {
-      smoothed[i].T_w_i = Sophus::SE3d(
-          spline.orientation.evaluate(recovered_trajectory[i].t_ns),
-          spline.position.evaluate(recovered_trajectory[i].t_ns));
+      for (size_t i = segment_begin; i < segment_end; ++i) {
+        products.vio_rate[i].T_w_i = Sophus::SE3d(
+            model.spline->orientation.evaluate(recovered_trajectory[i].t_ns),
+            model.spline->position.evaluate(recovered_trajectory[i].t_ns));
+      }
     }
+    segments.emplace_back(std::move(model));
     segment_begin = segment_end;
   }
 
-  validateTrajectory(smoothed, "smoothed mapper trajectory");
-  populateDiagnostics(recovered_trajectory, smoothed, local_diagnostics);
-  if (diagnostics) *diagnostics = local_diagnostics;
-  return smoothed;
+  validateTrajectory(products.vio_rate, "mapper VIO-rate trajectory");
+  populateDiagnostics(recovered_trajectory, products.vio_rate,
+                      products.smoothing);
+
+  if (target_timestamps.empty()) {
+    products.image_rate = products.vio_rate;
+    products.resampling.method = "source_rate";
+    products.resampling.written_pose_count = products.image_rate.size();
+    return products;
+  }
+
+  size_t segment_index = 0;
+  products.image_rate.reserve(target_timestamps.size());
+  for (const int64_t t_ns : target_timestamps) {
+    if (t_ns < recovered_trajectory.front().t_ns) {
+      ++products.resampling.skipped_before_range;
+      continue;
+    }
+    if (t_ns > recovered_trajectory.back().t_ns) {
+      ++products.resampling.skipped_after_range;
+      continue;
+    }
+    while (segment_index < segments.size() &&
+           t_ns > recovered_trajectory[segments[segment_index].end - 1].t_ns) {
+      ++segment_index;
+    }
+    if (segment_index == segments.size()) {
+      ++products.resampling.skipped_after_range;
+      continue;
+    }
+
+    const SegmentModel& segment = segments[segment_index];
+    if (t_ns < recovered_trajectory[segment.begin].t_ns) {
+      ++products.resampling.skipped_gap;
+      continue;
+    }
+
+    TimedPose pose;
+    pose.t_ns = t_ns;
+    if (segment.spline) {
+      pose.T_w_i = Sophus::SE3d(segment.spline->orientation.evaluate(t_ns),
+                                segment.spline->position.evaluate(t_ns));
+      ++products.resampling.spline_sampled_pose_count;
+    } else {
+      pose.T_w_i = interpolateTrajectoryPose(products.vio_rate, segment.begin,
+                                             segment.end, t_ns);
+      ++products.resampling.se3_interpolated_pose_count;
+    }
+    products.image_rate.emplace_back(std::move(pose));
+  }
+
+  if (products.image_rate.empty()) {
+    throw std::runtime_error(
+        "No target image timestamps fall within supported trajectory "
+        "segments");
+  }
+  validateTrajectory(products.image_rate, "mapper image-rate trajectory");
+  products.resampling.written_pose_count = products.image_rate.size();
+  if (products.resampling.spline_sampled_pose_count > 0 &&
+      products.resampling.se3_interpolated_pose_count > 0) {
+    products.resampling.method = "continuous_spline_with_se3_fallback";
+  } else if (products.resampling.spline_sampled_pose_count > 0) {
+    products.resampling.method = "continuous_spline";
+  } else {
+    products.resampling.method = "se3_interpolation";
+  }
+  return products;
+}
+
+PoseTrajectory smoothMapperTrajectory(
+    const PoseTrajectory& recovered_trajectory,
+    const PoseTrajectory& optimized_keyframes,
+    const MapperTrajectorySmoothingOptions& options,
+    MapperTrajectorySmoothingDiagnostics* diagnostics) {
+  MapperTrajectoryProducts products = buildMapperTrajectories(
+      recovered_trajectory, optimized_keyframes, {}, true, options);
+  if (diagnostics) *diagnostics = products.smoothing;
+  return products.vio_rate;
 }
 
 }  // namespace basalt

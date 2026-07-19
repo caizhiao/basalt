@@ -1,5 +1,6 @@
 #include <basalt/utils/mapper_trajectory.h>
 
+#include <algorithm>
 #include <cmath>
 #include <sstream>
 #include <stdexcept>
@@ -283,6 +284,99 @@ TEST(MapperTrajectoryTest, SmoothingRejectsInvalidOptions) {
   options.knot_interval_ns = 0;
   EXPECT_THROW(basalt::smoothMapperTrajectory(trajectory, trajectory, options),
                std::invalid_argument);
+}
+
+TEST(MapperTrajectoryTest, ParsesStrictNanosecondTimestamps) {
+  std::istringstream input(
+      "# format: basalt_image_timestamps_v1\n"
+      "100\n"
+      "200\n"
+      "300\n");
+  EXPECT_EQ(basalt::readNanosecondTimestamps(input, "timestamps"),
+            (std::vector<int64_t>{100, 200, 300}));
+
+  std::istringstream duplicate("100\n100\n");
+  EXPECT_THROW(
+      basalt::readNanosecondTimestamps(duplicate, "duplicate timestamps"),
+      std::runtime_error);
+  std::istringstream trailing("100 extra\n");
+  EXPECT_THROW(
+      basalt::readNanosecondTimestamps(trailing, "trailing timestamp data"),
+      std::runtime_error);
+}
+
+TEST(MapperTrajectoryTest, ShortSegmentUsesSe3Interpolation) {
+  basalt::PoseTrajectory trajectory;
+  for (int i = 0; i < 4; ++i) {
+    trajectory.push_back(
+        pose(i * 100,
+             Sophus::SE3d(Sophus::SO3d::exp(Eigen::Vector3d(0.0, 0.0, 0.2 * i)),
+                          Eigen::Vector3d(i, 0.0, 0.0))));
+  }
+  const basalt::MapperTrajectoryProducts products =
+      basalt::buildMapperTrajectories(trajectory, trajectory, {50, 150, 250},
+                                      true);
+
+  ASSERT_EQ(products.image_rate.size(), 3u);
+  EXPECT_EQ(products.resampling.method, "se3_interpolation");
+  EXPECT_EQ(products.resampling.se3_interpolated_pose_count, 3u);
+  EXPECT_NEAR(products.image_rate[0].T_w_i.translation().x(), 0.5, 1e-12);
+  const Sophus::SO3d expected_rotation =
+      Sophus::SO3d::exp(Eigen::Vector3d(0.0, 0.0, 0.1));
+  EXPECT_LT((expected_rotation.inverse() * products.image_rate[0].T_w_i.so3())
+                .log()
+                .norm(),
+            1e-12);
+}
+
+TEST(MapperTrajectoryTest, ResamplingSkipsOutsideRangeAndTimestampGaps) {
+  basalt::PoseTrajectory trajectory = {
+      pose(0, Sophus::SE3d(Sophus::SO3d(), Eigen::Vector3d(0, 0, 0))),
+      pose(100, Sophus::SE3d(Sophus::SO3d(), Eigen::Vector3d(1, 0, 0))),
+      pose(1000, Sophus::SE3d(Sophus::SO3d(), Eigen::Vector3d(10, 0, 0))),
+      pose(1100, Sophus::SE3d(Sophus::SO3d(), Eigen::Vector3d(11, 0, 0)))};
+  const std::vector<int64_t> targets = {-10,  0,    50,   100, 500,
+                                        1000, 1050, 1100, 1200};
+  const basalt::MapperTrajectoryProducts products =
+      basalt::buildMapperTrajectories(trajectory, trajectory, targets, false);
+
+  ASSERT_EQ(products.image_rate.size(), 6u);
+  EXPECT_EQ(products.resampling.skipped_before_range, 1u);
+  EXPECT_EQ(products.resampling.skipped_after_range, 1u);
+  EXPECT_EQ(products.resampling.skipped_gap, 1u);
+  EXPECT_NEAR(products.image_rate[2].T_w_i.translation().x(), 1.0, 1e-12);
+  EXPECT_NEAR(products.image_rate[3].T_w_i.translation().x(), 10.0, 1e-12);
+}
+
+TEST(MapperTrajectoryTest, SplineSamplesOriginalAndIntermediateTimestamps) {
+  basalt::PoseTrajectory trajectory;
+  std::vector<int64_t> targets;
+  for (int i = 0; i < 30; ++i) {
+    const int64_t t_ns = i * 33333333LL;
+    trajectory.push_back(pose(
+        t_ns, Sophus::SE3d(Sophus::SO3d(), Eigen::Vector3d(1.0, -2.0, 0.5))));
+    targets.emplace_back(t_ns);
+    if (i + 1 < 30) targets.emplace_back(t_ns + 16666666LL);
+  }
+  std::sort(targets.begin(), targets.end());
+  basalt::PoseTrajectory keyframes = {trajectory[0], trajectory[10],
+                                      trajectory[20], trajectory[29]};
+  const basalt::MapperTrajectoryProducts products =
+      basalt::buildMapperTrajectories(trajectory, keyframes, targets, true);
+
+  ASSERT_EQ(products.image_rate.size(), targets.size());
+  EXPECT_EQ(products.resampling.method, "continuous_spline");
+  EXPECT_EQ(products.resampling.written_pose_count, targets.size());
+  for (size_t i = 0; i < trajectory.size(); ++i) {
+    const auto it = std::lower_bound(
+        products.image_rate.begin(), products.image_rate.end(),
+        trajectory[i].t_ns, [](const basalt::TimedPose& value, int64_t t_ns) {
+          return value.t_ns < t_ns;
+        });
+    ASSERT_NE(it, products.image_rate.end());
+    ASSERT_EQ(it->t_ns, trajectory[i].t_ns);
+    expectPoseNear(it->T_w_i, products.vio_rate[i].T_w_i, 1e-12);
+  }
 }
 
 }  // namespace
