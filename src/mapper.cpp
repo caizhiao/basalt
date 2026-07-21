@@ -39,6 +39,7 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 #include <cmath>
 #include <fstream>
 #include <iostream>
+#include <limits>
 #include <map>
 #include <sstream>
 #include <stdexcept>
@@ -227,6 +228,7 @@ int main(int argc, char** argv) {
   double trajectory_smoothing_knot_interval_ms = 50.0;
   double trajectory_smoothing_rotation_std_dev_deg = 1.0;
   double trajectory_smoothing_keyframe_rotation_std_dev_deg = 0.5;
+  double trajectory_startup_stable_window_s = 1.0;
 
   CLI::App app{"App description"};
 
@@ -298,6 +300,23 @@ int main(int argc, char** argv) {
   app.add_option("--trajectory-smoothing-max-iterations",
                  trajectory_smoothing_options.max_iterations,
                  "Maximum trajectory smoothing LM iterations per segment.");
+  app.add_flag_function(
+      "--disable-trajectory-startup-trimming",
+      [](std::int64_t) {
+        trajectory_smoothing_options.startup_trimming_enabled = false;
+      },
+      "Keep the image-rate trajectory before its first stable startup window.");
+  app.add_option("--trajectory-startup-stable-window-s",
+                 trajectory_startup_stable_window_s,
+                 "Required jump-free startup window in seconds.");
+  app.add_option(
+      "--trajectory-startup-translation-jump-m",
+      trajectory_smoothing_options.startup_translation_jump_threshold_m,
+      "Startup translation prediction-residual threshold.");
+  app.add_option(
+      "--trajectory-startup-rotation-jump-deg",
+      trajectory_smoothing_options.startup_rotation_jump_threshold_deg,
+      "Startup rotation prediction-residual threshold.");
 
   try {
     app.parse(argc, argv);
@@ -341,6 +360,13 @@ int main(int argc, char** argv) {
           trajectory_smoothing_options.angular_accel_std_dev_radps2) ||
       !finite_positive(trajectory_smoothing_options.pose_huber_delta) ||
       !finite_positive(trajectory_smoothing_options.accel_huber_delta) ||
+      !finite_positive(trajectory_startup_stable_window_s) ||
+      trajectory_startup_stable_window_s >
+          static_cast<double>(std::numeric_limits<int64_t>::max()) * 1e-9 ||
+      !finite_positive(
+          trajectory_smoothing_options.startup_translation_jump_threshold_m) ||
+      !finite_positive(
+          trajectory_smoothing_options.startup_rotation_jump_threshold_deg) ||
       trajectory_smoothing_options.max_iterations <= 0) {
     std::cerr << "Trajectory smoothing scales and iteration count must be "
                  "finite and positive"
@@ -353,6 +379,8 @@ int main(int argc, char** argv) {
       trajectory_smoothing_rotation_std_dev_deg * kPi / 180.0;
   trajectory_smoothing_options.keyframe_rotation_std_dev_rad =
       trajectory_smoothing_keyframe_rotation_std_dev_deg * kPi / 180.0;
+  trajectory_smoothing_options.startup_stable_window_ns = static_cast<int64_t>(
+      std::llround(trajectory_startup_stable_window_s * 1e9));
 
   if (!config_path.empty()) {
     vio_config.load(config_path);
@@ -772,7 +800,10 @@ void recoverFullRateTrajectory() {
             << " before, "
             << trajectory_resampling_diagnostics.skipped_after_range
             << " after, " << trajectory_resampling_diagnostics.skipped_gap
-            << " in gaps" << std::endl;
+            << " in gaps, startup trim="
+            << trajectory_resampling_diagnostics.startup_trim_status << " ("
+            << trajectory_resampling_diagnostics.startup_trimmed_pose_count
+            << " poses)" << std::endl;
 }
 
 void recoverFullRateTrajectoryButton() {
@@ -809,7 +840,15 @@ void saveTrajectorySmoothingDiagnostics() {
       {"pose_huber_delta", trajectory_smoothing_options.pose_huber_delta},
       {"accel_huber_delta", trajectory_smoothing_options.accel_huber_delta},
       {"max_iterations", trajectory_smoothing_options.max_iterations},
-      {"max_dt_factor", trajectory_smoothing_options.max_dt_factor}};
+      {"max_dt_factor", trajectory_smoothing_options.max_dt_factor},
+      {"startup_trimming_enabled",
+       trajectory_smoothing_options.startup_trimming_enabled},
+      {"startup_stable_window_s",
+       trajectory_smoothing_options.startup_stable_window_ns * 1e-9},
+      {"startup_translation_jump_threshold_m",
+       trajectory_smoothing_options.startup_translation_jump_threshold_m},
+      {"startup_rotation_jump_threshold_deg",
+       trajectory_smoothing_options.startup_rotation_jump_threshold_deg}};
   if (trajectory_smoothing_applied) {
     report["optimization"] = {
         {"segments", trajectory_smoothing_diagnostics.segment_count},
@@ -857,6 +896,16 @@ void saveTrajectorySmoothingDiagnostics() {
       {"skipped_after_range",
        trajectory_resampling_diagnostics.skipped_after_range},
       {"skipped_gap", trajectory_resampling_diagnostics.skipped_gap},
+      {"startup_trim_status",
+       trajectory_resampling_diagnostics.startup_trim_status},
+      {"startup_stable_window_found",
+       trajectory_resampling_diagnostics.startup_stable_window_found},
+      {"startup_trimmed_pose_count",
+       trajectory_resampling_diagnostics.startup_trimmed_pose_count},
+      {"startup_original_start_t_ns",
+       trajectory_resampling_diagnostics.startup_original_start_t_ns},
+      {"startup_kept_start_t_ns",
+       trajectory_resampling_diagnostics.startup_kept_start_t_ns},
       {"spline_sampled_pose_count",
        trajectory_resampling_diagnostics.spline_sampled_pose_count},
       {"se3_interpolated_pose_count",

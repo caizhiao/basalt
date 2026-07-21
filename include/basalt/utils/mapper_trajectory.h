@@ -41,6 +41,10 @@ struct MapperTrajectorySmoothingOptions {
   double accel_huber_delta = 2.0;
   double max_dt_factor = 1.5;
   int max_iterations = 10;
+  bool startup_trimming_enabled = true;
+  int64_t startup_stable_window_ns = 1000000000;
+  double startup_translation_jump_threshold_m = 0.03;
+  double startup_rotation_jump_threshold_deg = 3.0;
 };
 
 struct MapperTrajectorySmoothingDiagnostics {
@@ -73,6 +77,11 @@ struct MapperTrajectoryResamplingDiagnostics {
   size_t skipped_gap = 0;
   size_t spline_sampled_pose_count = 0;
   size_t se3_interpolated_pose_count = 0;
+  std::string startup_trim_status = "not_evaluated";
+  bool startup_stable_window_found = false;
+  size_t startup_trimmed_pose_count = 0;
+  int64_t startup_original_start_t_ns = 0;
+  int64_t startup_kept_start_t_ns = 0;
 };
 
 struct MapperTrajectoryProducts {

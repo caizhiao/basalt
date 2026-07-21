@@ -13,7 +13,7 @@
       "binaryDir": "${sourceDir}/build/system-${presetName}",
       "cacheVariables": {
         "CMAKE_EXPORT_COMPILE_COMMANDS": "ON",
-        "CXX_MARCH": "native",
+        "CXX_MARCH": "x86-64",
         "BASALT_X3_ONLY": "ON",
         "BASALT_BUILD_GUI": "ON",
         "BASALT_BUILD_MAPPER": "ON",

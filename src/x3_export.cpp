@@ -31,6 +31,8 @@ https://gitlab.com/VladyslavUsenko/basalt.git
 #include <Eigen/Dense>
 #include <Eigen/Geometry>
 
+#include <nlohmann/json.hpp>
+
 #include <basalt/utils/filesystem.h>
 #include <basalt/io/x3_offset_remap.h>
 
@@ -47,6 +49,7 @@ constexpr double kDefaultGyroBiasStd = 0.0002;
 struct Options {
   std::string dataset_path;
   std::string output_path;
+  std::string config_path;
   std::string cam_index = "all";
   std::string input_layout = "auto";
   std::string stitched_cam_order = "auto";
@@ -72,6 +75,23 @@ struct Options {
   int ds_valid_margin_px = 12;
   double ds_min_valid_fraction = 0.999;
   double ds_safety_scale = 1.02;
+};
+
+struct McapCalibrationProfile {
+  bool enabled = false;
+  double crop_width_ratio = 1.0;
+  double crop_height_ratio = 1.0;
+  bool has_T_imu_cam0 = false;
+  Eigen::Quaterniond q_imu_cam0 = Eigen::Quaterniond::Identity();
+  Eigen::Vector3d t_imu_cam0 = Eigen::Vector3d::Zero();
+  std::array<double, 3> accel_noise_std = {
+      kDefaultAccelNoiseStd, kDefaultAccelNoiseStd, kDefaultAccelNoiseStd};
+  std::array<double, 3> gyro_noise_std = {
+      kDefaultGyroNoiseStd, kDefaultGyroNoiseStd, kDefaultGyroNoiseStd};
+  std::array<double, 3> accel_bias_std = {
+      kDefaultAccelBiasStd, kDefaultAccelBiasStd, kDefaultAccelBiasStd};
+  std::array<double, 3> gyro_bias_std = {
+      kDefaultGyroBiasStd, kDefaultGyroBiasStd, kDefaultGyroBiasStd};
 };
 
 struct VideoSegment {
@@ -175,6 +195,75 @@ std::string jsonEscape(const std::string& s) {
     }
   }
   return os.str();
+}
+
+McapCalibrationProfile loadMcapCalibrationProfile(const std::string& config_path) {
+  McapCalibrationProfile profile;
+  if (config_path.empty()) return profile;
+
+  std::ifstream input(config_path);
+  if (!input.is_open()) {
+    throw std::runtime_error("Unable to open VIO config: " + config_path);
+  }
+  const nlohmann::json document = nlohmann::json::parse(input);
+  const nlohmann::json& root = document.contains("value0")
+                                   ? document.at("value0")
+                                   : document;
+  const auto crop_it = root.find("config.x3_mcap_calib_crop");
+  if (crop_it == root.end()) {
+    throw std::runtime_error(
+        "--config-path must define config.x3_mcap_calib_crop for "
+        "MCAP-compatible INSV export");
+  }
+  const double src_width = crop_it->at("src_width").get<double>();
+  const double src_height = crop_it->at("src_height").get<double>();
+  const double dst_width = crop_it->at("dst_width").get<double>();
+  const double dst_height = crop_it->at("dst_height").get<double>();
+  if (!(src_width > 0.0) || !(src_height > 0.0) || !(dst_width > 0.0) ||
+      !(dst_height > 0.0) || dst_width > src_width ||
+      dst_height > src_height) {
+    throw std::runtime_error("Invalid config.x3_mcap_calib_crop");
+  }
+  profile.enabled = true;
+  profile.crop_width_ratio = dst_width / src_width;
+  profile.crop_height_ratio = dst_height / src_height;
+
+  const auto extrinsic_it = root.find("config.x3_mcap_T_imu_cam0");
+  if (extrinsic_it != root.end()) {
+    profile.t_imu_cam0 = Eigen::Vector3d(
+        extrinsic_it->at("px").get<double>(),
+        extrinsic_it->at("py").get<double>(),
+        extrinsic_it->at("pz").get<double>());
+    profile.q_imu_cam0 = Eigen::Quaterniond(
+        extrinsic_it->at("qw").get<double>(),
+        extrinsic_it->at("qx").get<double>(),
+        extrinsic_it->at("qy").get<double>(),
+        extrinsic_it->at("qz").get<double>());
+    if (!profile.t_imu_cam0.allFinite() ||
+        !profile.q_imu_cam0.coeffs().allFinite() ||
+        std::abs(profile.q_imu_cam0.norm() - 1.0) > 1e-6) {
+      throw std::runtime_error("Invalid config.x3_mcap_T_imu_cam0");
+    }
+    profile.q_imu_cam0.normalize();
+    profile.has_T_imu_cam0 = true;
+  }
+
+  const auto noise_it = root.find("config.x3_mcap_imu_noise");
+  if (noise_it != root.end()) {
+    const auto read = [&](const char* name, std::array<double, 3>& values) {
+      values = noise_it->at(name).get<std::array<double, 3>>();
+      for (double value : values) {
+        if (!(value > 0.0) || !std::isfinite(value)) {
+          throw std::runtime_error(std::string("Invalid config.x3_mcap_imu_noise.") + name);
+        }
+      }
+    };
+    read("accel_noise_std", profile.accel_noise_std);
+    read("gyro_noise_std", profile.gyro_noise_std);
+    read("accel_bias_std", profile.accel_bias_std);
+    read("gyro_bias_std", profile.gyro_bias_std);
+  }
+  return profile;
 }
 
 std::vector<fs::path> listInsvFiles(const fs::path& path) {
@@ -507,6 +596,34 @@ std::vector<X3V3Lens> scaleLensesToImage(const std::vector<X3V3Lens>& lenses,
   scaled.reserve(lenses.size());
   for (const auto& lens : lenses) {
     scaled.emplace_back(scaleLensToImage(lens, width, height));
+  }
+  return scaled;
+}
+
+std::vector<X3V3Lens> scaleLensesToMcapPixelDomain(
+    const std::vector<X3V3Lens>& lenses, int width, int height,
+    const McapCalibrationProfile& profile) {
+  if (!profile.enabled) return scaleLensesToImage(lenses, width, height);
+  std::vector<X3V3Lens> scaled;
+  scaled.reserve(lenses.size());
+  for (const X3V3Lens& lens : lenses) {
+    if (lens.height <= 0) {
+      throw std::runtime_error("Cannot scale X3 V3 lens with non-positive dimensions");
+    }
+    X3V3Lens out = lens;
+    const double crop_width = lens.height * profile.crop_width_ratio;
+    const double crop_height = lens.height * profile.crop_height_ratio;
+    const double crop_x = lens.cx - 0.5 * crop_width;
+    const double crop_y = lens.cy - 0.5 * crop_height;
+    const double sx = static_cast<double>(width) / crop_width;
+    const double sy = static_cast<double>(height) / crop_height;
+    out.fx = lens.fx * sx;
+    out.fy = lens.fy * sy;
+    out.cx = (lens.cx - crop_x) * sx;
+    out.cy = (lens.cy - crop_y) * sy;
+    out.width = width;
+    out.height = height;
+    scaled.emplace_back(out);
   }
   return scaled;
 }
@@ -1008,7 +1125,8 @@ CalibrationDiagnostics writeCalibrationJson(
     const fs::path& output_path, const std::vector<CameraExport>& cameras,
     const std::vector<X3V3Lens>& lenses, int src_width, int src_height,
     int target_width, int target_height, double imu_update_rate_hz,
-    int64_t cam_time_offset_ns, const Options& options) {
+    int64_t cam_time_offset_ns, const Options& options,
+    const McapCalibrationProfile& profile) {
   validateCameraSelection(cameras, lenses);
   const Eigen::Matrix3d R_imu_body = adjustedRImuBody(lenses);
   std::cout << "X3 export: R_imu_body rows=[" << R_imu_body.row(0) << "] ["
@@ -1017,6 +1135,15 @@ CalibrationDiagnostics writeCalibrationJson(
 
   std::ofstream os(output_path / "calibration.json");
   if (!os.is_open()) throw std::runtime_error("Unable to write calibration.json");
+
+  Options fit_options = options;
+  if (profile.enabled) {
+    fit_options.sample_step = 12;
+    fit_options.valid_radius_ratio = 0.92;
+    fit_options.max_theta_deg = 175.0;
+    fit_options.robust_huber_px = 0.0;
+    fit_options.max_iters = 60;
+  }
 
   std::vector<CameraIntrinsicsOut> intrinsics;
   std::vector<BasaltCameraExtrinsic> extrinsics;
@@ -1030,7 +1157,7 @@ CalibrationDiagnostics writeCalibrationJson(
     CameraIntrinsicsOut intr;
     if (options.camera_model == "kb4") {
       intr.kb4 = fitKb4(lens, makeMapping(lens, target_width, target_height),
-                        options);
+                        fit_options);
       const auto& fit = intr.kb4;
       std::cout << "KB4 fit cam" << camera.cam_index << ": samples="
                 << fit.samples << " iterations=" << fit.iterations
@@ -1077,6 +1204,27 @@ CalibrationDiagnostics writeCalibrationJson(
               << extrinsic.q_i_c.y() << " " << extrinsic.q_i_c.z() << " "
               << extrinsic.q_i_c.w() << std::endl;
     extrinsics.emplace_back(extrinsic);
+  }
+
+  if (profile.has_T_imu_cam0) {
+    if (extrinsics.size() != 2 || cameras[0].cam_index != 0 ||
+        cameras[1].cam_index != 1) {
+      throw std::runtime_error(
+          "config.x3_mcap_T_imu_cam0 requires exporting physical cams 0,1");
+    }
+    const Eigen::Matrix3d relative_R =
+        extrinsics[0].R_i_c.transpose() * extrinsics[1].R_i_c;
+    const Eigen::Vector3d relative_t = extrinsics[0].R_i_c.transpose() *
+        (extrinsics[1].t_i_c - extrinsics[0].t_i_c);
+    extrinsics[0].R_i_c = profile.q_imu_cam0.toRotationMatrix();
+    extrinsics[0].t_i_c = profile.t_imu_cam0;
+    extrinsics[0].q_i_c = profile.q_imu_cam0;
+    extrinsics[1].R_i_c = extrinsics[0].R_i_c * relative_R;
+    extrinsics[1].t_i_c =
+        extrinsics[0].t_i_c + extrinsics[0].R_i_c * relative_t;
+    extrinsics[1].q_i_c = Eigen::Quaterniond(extrinsics[1].R_i_c).normalized();
+    std::cout << "X3 export: extrinsic source=config anchor; T_imu_cam0 "
+              << extrinsics[0].t_i_c.transpose() << std::endl;
   }
 
   CalibrationDiagnostics diagnostics;
@@ -1163,14 +1311,15 @@ CalibrationDiagnostics writeCalibrationJson(
   os << "    \"calib_accel_bias\": [0, 0, 0, 0, 0, 0, 0, 0, 0],\n";
   os << "    \"calib_gyro_bias\": [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],\n";
   os << "    \"imu_update_rate\": " << imu_update_rate_hz << ",\n";
-  os << "    \"accel_noise_std\": [" << kDefaultAccelNoiseStd << ", "
-     << kDefaultAccelNoiseStd << ", " << kDefaultAccelNoiseStd << "],\n";
-  os << "    \"gyro_noise_std\": [" << kDefaultGyroNoiseStd << ", "
-     << kDefaultGyroNoiseStd << ", " << kDefaultGyroNoiseStd << "],\n";
-  os << "    \"accel_bias_std\": [" << kDefaultAccelBiasStd << ", "
-     << kDefaultAccelBiasStd << ", " << kDefaultAccelBiasStd << "],\n";
-  os << "    \"gyro_bias_std\": [" << kDefaultGyroBiasStd << ", "
-     << kDefaultGyroBiasStd << ", " << kDefaultGyroBiasStd << "],\n";
+  const auto write_noise = [&](const char* name,
+                               const std::array<double, 3>& values) {
+    os << "    \"" << name << "\": [" << values[0] << ", " << values[1]
+       << ", " << values[2] << "],\n";
+  };
+  write_noise("accel_noise_std", profile.accel_noise_std);
+  write_noise("gyro_noise_std", profile.gyro_noise_std);
+  write_noise("accel_bias_std", profile.accel_bias_std);
+  write_noise("gyro_bias_std", profile.gyro_bias_std);
   os << "    \"cam_time_offset_ns\": " << cam_time_offset_ns << ",\n";
   os << "    \"vignette\": []\n";
   os << "  }\n}\n";
@@ -1227,7 +1376,9 @@ void writeV3OffsetJson(const fs::path& output_path,
   os << "  ]\n}\n";
 }
 
-cv::Mat resizeForExport(const cv::Mat& frame, double resize_ratio) {
+cv::Mat resizeForExport(const cv::Mat& frame, int target_width,
+                        int target_height,
+                        const McapCalibrationProfile& profile) {
   cv::Mat color;
   if (frame.channels() == 4) {
     cv::cvtColor(frame, color, cv::COLOR_BGRA2BGR);
@@ -1237,10 +1388,24 @@ cv::Mat resizeForExport(const cv::Mat& frame, double resize_ratio) {
     color = frame;
   }
 
-  if (std::abs(resize_ratio - 1.0) <= 1e-12) return color;
+  cv::Mat cropped = color;
+  if (profile.enabled) {
+    const int crop_width = std::clamp(
+        static_cast<int>(std::llround(color.cols * profile.crop_width_ratio)),
+        1, color.cols);
+    const int crop_height = std::clamp(
+        static_cast<int>(std::llround(color.rows * profile.crop_height_ratio)),
+        1, color.rows);
+    const int crop_x = (color.cols - crop_width) / 2;
+    const int crop_y = (color.rows - crop_height) / 2;
+    cropped = color(cv::Rect(crop_x, crop_y, crop_width, crop_height));
+  }
 
+  if (cropped.cols == target_width && cropped.rows == target_height) {
+    return cropped.clone();
+  }
   cv::Mat resized;
-  cv::resize(color, resized, cv::Size(), resize_ratio, resize_ratio,
+  cv::resize(cropped, resized, cv::Size(target_width, target_height), 0.0, 0.0,
              cv::INTER_AREA);
   return resized;
 }
@@ -1364,7 +1529,9 @@ void writeImuCsv(const fs::path& output_path,
 size_t exportCamera(const CameraExport& camera, const fs::path& output_path,
                     const std::vector<int64_t>& timestamps,
                     const std::map<int64_t, int64_t>& exposure_by_image_t_ns,
-                    const Options& options, int& dst_width, int& dst_height) {
+                    const Options& options, const McapCalibrationProfile& profile,
+                    int export_width, int export_height, int& dst_width,
+                    int& dst_height) {
   const fs::path cam_dir = output_path / ("cam" + std::to_string(camera.cam_index));
   const fs::path data_dir = cam_dir / "data";
   fs::create_directories(data_dir);
@@ -1416,7 +1583,8 @@ size_t exportCamera(const CameraExport& camera, const fs::path& output_path,
         camera_frame = frame;
       }
 
-      cv::Mat resized = resizeForExport(camera_frame, options.resize_ratio);
+      cv::Mat resized = resizeForExport(camera_frame, export_width, export_height,
+                                        profile);
       dst_width = resized.cols;
       dst_height = resized.rows;
 
@@ -1459,7 +1627,8 @@ void writeDatasetManifest(const fs::path& output_path, const Options& options,
                           const std::string& firmware,
                           const std::string& serial_number,
                           const std::string& v3_flag,
-                          const CalibrationDiagnostics& calibration_diagnostics) {
+                          const CalibrationDiagnostics& calibration_diagnostics,
+                          const McapCalibrationProfile& profile) {
   std::ofstream os(output_path / "dataset.json");
   if (!os.is_open()) throw std::runtime_error("Unable to write dataset.json");
 
@@ -1470,6 +1639,16 @@ void writeDatasetManifest(const fs::path& output_path, const Options& options,
   os << "  \"metadata_file\": \"" << jsonEscape(metadata_file.string()) << "\",\n";
   os << "  \"camera_type\": \"" << jsonEscape(camera_type) << "\",\n";
   os << "  \"calibration_camera_model\": \"" << jsonEscape(options.camera_model) << "\",\n";
+  os << "  \"calibration_profile\": \""
+     << (profile.enabled ? "x3_mcap_compatible" : "native_insv")
+     << "\",\n";
+  os << "  \"calibration_config_path\": \""
+     << jsonEscape(options.config_path) << "\",\n";
+  os << "  \"camera_order\": [\"back\", \"front\"],\n";
+  os << "  \"physical_cam0\": \"back\",\n";
+  os << "  \"T_imu_cam_direction\": \"camera_to_imu\",\n";
+  os << "  \"mcap_crop_ratio\": [" << profile.crop_width_ratio << ", "
+     << profile.crop_height_ratio << "],\n";
   os << "  \"input_layout\": \"" << jsonEscape(input_layout) << "\",\n";
   os << "  \"stitched_cam_order\": \"" << jsonEscape(options.stitched_cam_order) << "\",\n";
   os << "  \"resolved_stitched_cam_order\": \""
@@ -1555,6 +1734,8 @@ int run(const Options& options) {
     throw std::runtime_error("--x3-ds-width/height must be positive");
   }
 
+  const McapCalibrationProfile profile =
+      loadMcapCalibrationProfile(options.config_path);
   const fs::path dataset_path(options.dataset_path);
   const fs::path output_path(options.output_path);
   if (!fs::exists(dataset_path)) {
@@ -1722,8 +1903,8 @@ int run(const Options& options) {
   const int target_height =
       options.camera_model == "ds_remap" ? options.ds_height : export_height;
 
-  const std::vector<X3V3Lens> export_lenses =
-      scaleLensesToImage(lenses, export_width, export_height);
+  const std::vector<X3V3Lens> export_lenses = scaleLensesToMcapPixelDomain(
+      lenses, export_width, export_height, profile);
   writeV3OffsetFile(output_path, serializeV3Offset(export_lenses, v3_flag));
   writeV3OffsetJson(output_path, export_lenses, v3_flag);
 
@@ -1749,7 +1930,7 @@ int run(const Options& options) {
 
   const CalibrationDiagnostics calibration_diagnostics = writeCalibrationJson(
       output_path, cameras, export_lenses, export_width, export_height, target_width,
-      target_height, imu_rate_hz, options.cam_time_offset_ns, options);
+      target_height, imu_rate_hz, options.cam_time_offset_ns, options, profile);
 
   std::map<int64_t, int64_t> exposure_by_image_t_ns;
   const std::vector<int64_t> image_timestamps = buildImageTimestamps(
@@ -1764,8 +1945,8 @@ int run(const Options& options) {
   for (const auto& camera : cameras) {
     min_images = std::min(min_images,
                           exportCamera(camera, output_path, image_timestamps,
-                                       exposure_by_image_t_ns, options, dst_width,
-                                       dst_height));
+                                       exposure_by_image_t_ns, options, profile, export_width,
+                                       export_height, dst_width, dst_height));
   }
 
   writeDatasetManifest(output_path, options, cameras, input_layout,
@@ -1774,7 +1955,7 @@ int run(const Options& options) {
                        dst_height, fps, gyro_items.size(), min_images,
                        metadata_file, parser->GetCameraType(),
                        parser->GetFireWareVersion(), parser->GetSerialNumber(),
-                       v3_flag, calibration_diagnostics);
+                       v3_flag, calibration_diagnostics, profile);
   std::cout << "Wrote dataset manifest to " << (output_path / "dataset.json")
             << std::endl;
   return 0;
@@ -1791,6 +1972,8 @@ int main(int argc, char** argv) {
   app.add_option("--output-path", options.output_path,
                  "Output directory for decoded dataset")
       ->required();
+  app.add_option("--config-path", options.config_path,
+                 "Optional VIO config; enables MCAP-compatible crop, extrinsic anchor, and IMU noise");
   app.add_option("--x3-cam-index", options.cam_index,
                  "Camera index to export: all, 0, 1, or 0,1");
   app.add_option("--x3-input-layout", options.input_layout,

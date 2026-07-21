@@ -2183,12 +2183,20 @@ void X3McapIO::read(const std::string& path_str) {
     const int64_t last_img = data->image_timestamps.back();
     const int64_t first_imu = data->gyro_data.front().timestamp_ns;
     const int64_t last_imu = data->gyro_data.back().timestamp_ns;
-    if (first_imu > first_img || last_imu < last_img) {
+    if (last_imu < last_img) {
       std::ostringstream os;
       os << "IMU timestamps do not cover image timestamps. image=[" << first_img
          << ", " << last_img << "] imu=[" << first_imu << ", " << last_imu
          << "]";
       throw std::runtime_error(os.str());
+    }
+    if (first_imu > first_img) {
+      std::cerr << "X3McapIO: warning: first IMU timestamp is later than "
+                   "first image timestamp; continuing with the first available "
+                   "IMU sample. gap_ns="
+                << first_imu - first_img << " image=[" << first_img << ", "
+                << last_img << "] imu=[" << first_imu << ", " << last_imu
+                << "]" << std::endl;
     }
 
     data->next_common_decode_index = std::min(g_x3_mcap_options.start_frame_index,

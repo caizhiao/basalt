@@ -56,7 +56,7 @@ while [ "$#" -gt 0 ]; do
   esac
 done
 
-for command_name in cmake ninja tar sha256sum ldd readelf python3; do
+for command_name in cmake ninja tar sha256sum ldd readelf llvm-objdump python3; do
   if ! command -v "${command_name}" >/dev/null 2>&1; then
     echo "Required command '${command_name}' was not found." >&2
     exit 1
@@ -97,8 +97,12 @@ cmake -S "${REPO_ROOT}" -B "${BUILD_DIR}" -G Ninja \
   -DBASALT_BUILD_REALSENSE=OFF \
   -DBASALT_FULLY_STATIC_BINARIES=OFF
 
+echo "Cleaning the dedicated package build directory..."
+cmake --build "${BUILD_DIR}" --target clean
+
 echo "Building Basalt X3 pipeline executables..."
 cmake --build "${BUILD_DIR}" --parallel "$(nproc)" --target \
+  basalt_x3_export \
   basalt_apriltag_cache \
   basalt_vio \
   basalt_mapper \
@@ -111,6 +115,7 @@ cmake --install "${BUILD_DIR}" \
   --component basalt_x3_pipeline_runtime
 
 REQUIRED_FILES=(
+  bin/basalt_x3_export
   bin/basalt_apriltag_cache
   bin/basalt_vio
   bin/basalt_mapper
@@ -135,6 +140,7 @@ for relative_path in "${REQUIRED_FILES[@]}"; do
 done
 
 ELF_FILES=(
+  "${PACKAGE_ROOT}/bin/basalt_x3_export"
   "${PACKAGE_ROOT}/bin/basalt_apriltag_cache"
   "${PACKAGE_ROOT}/bin/basalt_vio"
   "${PACKAGE_ROOT}/bin/basalt_mapper"
@@ -158,6 +164,19 @@ for elf_path in "${ELF_FILES[@]}"; do
   fi
 done
 
+echo "Checking packaged Basalt binaries for non-baseline SIMD instructions..."
+for elf_path in "${ELF_FILES[@]}"; do
+  if [ "${elf_path}" = "${PACKAGE_ROOT}/lib/libInsMetaDataSDK.so" ]; then
+    continue
+  fi
+  disassembly_path="${STAGING_DIR}/${elf_path##*/}.disassembly"
+  llvm-objdump -d "${elf_path}" >"${disassembly_path}"
+  if grep -Eq -- "%(ymm|zmm)[0-9]+" "${disassembly_path}"; then
+    echo "Non-x86-64-baseline SIMD instruction found in ${elf_path}." >&2
+    exit 1
+  fi
+done
+
 if ! ldd "${PACKAGE_ROOT}/bin/basalt_vio" |
     grep -F 'libbasalt.so =>' |
     grep -Fq "${PACKAGE_ROOT}/"; then
@@ -172,6 +191,7 @@ if ! ldd "${PACKAGE_ROOT}/lib/libbasalt.so" |
 fi
 
 for executable in \
+  basalt_x3_export \
   basalt_apriltag_cache \
   basalt_vio \
   basalt_mapper \
@@ -198,7 +218,18 @@ This package uses OpenCV, Pangolin, TBB, FFmpeg, OpenGL/X11, and other system
 libraries from the Basalt Ubuntu 22.04 Docker image. It is not a standalone
 Ubuntu distribution package.
 
-Run the complete headless pipeline:
+Run a single INSV through export, AprilTag, VIO, and mapper:
+
+    python3 scripts/run_x3_mcap_dual_pipeline.py \
+      --dataset-path /path/to/recording.insv \
+      --sensor-group left
+
+Inspect the completed single session:
+
+    bin/basalt_map_alignment_gui \
+      --session /path/to/result/YYYYMMDD-HHMMSS/left/session.json
+
+Run the complete dual-MCAP headless pipeline:
 
     python3 scripts/run_x3_mcap_dual_pipeline.py \
       --dataset-path /path/to/recording.mcap

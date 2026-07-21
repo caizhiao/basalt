@@ -183,9 +183,6 @@ void detectKeypoints(
   cells.setZero(img_raw.h / PATCH_SIZE + 1, img_raw.w / PATCH_SIZE + 1);
 
   for (const Eigen::Vector2d& p : current_points) {
-    if (mask && mask->excludes(cam_id, p[0], p[1], img_raw.w, img_raw.h)) {
-      continue;
-    }
     if (p[0] >= x_start && p[1] >= y_start && p[0] < x_stop + PATCH_SIZE &&
         p[1] < y_stop + PATCH_SIZE) {
       int x = (p[0] - x_start) / PATCH_SIZE;

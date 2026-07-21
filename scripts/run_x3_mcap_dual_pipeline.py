@@ -1,13 +1,15 @@
 #!/usr/bin/env python3
 
-"""Run the left/right X3 MCAP AprilTag, VIO, mapper, and alignment pipeline."""
+"""Run an X3 MCAP or INSV dataset through AprilTag, VIO, and mapping."""
 
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import shlex
+import shutil
 import subprocess
 import sys
 import time
@@ -19,6 +21,7 @@ from typing import Callable, Dict, List, Optional, Sequence, TypeVar
 
 T = TypeVar("T")
 PIPELINE_BINARY_NAMES = (
+    "basalt_x3_export",
     "basalt_apriltag_cache",
     "basalt_vio",
     "basalt_mapper",
@@ -41,6 +44,11 @@ class PipelineOptions:
     resize_ratio: float
     downsample: int
     start_frame: int
+    sensor_group: str = "both"
+    export_cache_root: Optional[Path] = None
+    rebuild_export_cache: bool = False
+    time_reference: str = "exposure_center"
+    insv_tag_size_m: float = 0.5
 
     def binary(self, name: str) -> Path:
         return self.binary_dir / name
@@ -52,7 +60,7 @@ class PipelineRecorder:
     def __init__(self, run_dir: Path, options: PipelineOptions):
         self.path = run_dir / "pipeline_summary.json"
         self.document: Dict[str, object] = {
-            "format": "basalt_x3_mcap_dual_pipeline_v1",
+            "format": "basalt_x3_pipeline_v2",
             "status": "running",
             "started_at": local_timestamp_iso(),
             "finished_at": None,
@@ -66,6 +74,10 @@ class PipelineRecorder:
                 "x3_mcap_resize_ratio": options.resize_ratio,
                 "x3_downsample": options.downsample,
                 "start_frame": options.start_frame,
+                "sensor_group": options.sensor_group,
+                "dataset_type": dataset_type(options),
+                "time_reference": options.time_reference,
+                "insv_tag_size_m": options.insv_tag_size_m,
             },
             "stages": [],
             "outputs": {},
@@ -138,6 +150,75 @@ def parse_camera_order(value: str) -> str:
     return ",".join(cameras)
 
 
+def dataset_type(options: PipelineOptions) -> str:
+    suffix = options.dataset_path.suffix.lower()
+    if suffix == ".mcap":
+        return "x3_mcap"
+    if suffix == ".insv":
+        return "x3_jpeg"
+    raise PipelineError(f"unsupported dataset extension: {options.dataset_path}")
+
+
+def selected_groups(options: PipelineOptions) -> List[str]:
+    if options.sensor_group == "both":
+        return ["left", "right"]
+    return [options.sensor_group]
+
+
+def _file_sha256(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as stream:
+        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def export_cache_fingerprint(options: PipelineOptions) -> str:
+    stat = options.dataset_path.stat()
+    document = {
+        "source": str(options.dataset_path),
+        "size": stat.st_size,
+        "mtime_ns": stat.st_mtime_ns,
+        "config_sha256": _file_sha256(options.config_path),
+        "resize_ratio": options.resize_ratio,
+        "time_reference": options.time_reference,
+        "camera_model": "kb4",
+        "camera_order": ["back", "front"],
+    }
+    encoded = json.dumps(document, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(encoded.encode("utf-8")).hexdigest()[:16]
+
+
+def default_export_cache_path(options: PipelineOptions) -> Path:
+    root = options.export_cache_root
+    if root is None:
+        root = options.dataset_path.parent / ".basalt_x3_cache"
+    return (
+        root / options.dataset_path.stem / export_cache_fingerprint(options)
+    ).resolve()
+
+
+def validate_x3_jpeg_dataset(path: Path) -> Path:
+    for filename in (
+        "dataset.json",
+        "calibration.json",
+        "cam0/data.csv",
+        "cam1/data.csv",
+        "imu0/data.csv",
+        "x3_v3_offset.txt",
+    ):
+        require_file(path / filename, f"x3_jpeg output {filename}")
+    manifest_path = path / "dataset.json"
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    if manifest.get("dataset_type") != "x3_jpeg":
+        raise PipelineError(f"invalid x3_jpeg manifest: {manifest_path}")
+    if manifest.get("calibration_profile") != "x3_mcap_compatible":
+        raise PipelineError(f"x3_jpeg cache is not MCAP-compatible: {path}")
+    if manifest.get("camera_order") != ["back", "front"]:
+        raise PipelineError(f"x3_jpeg camera order is not back,front: {path}")
+    return path
+
+
 def create_run_directory(output_root: Path, timestamp: Optional[str] = None) -> Path:
     output_root.mkdir(parents=True, exist_ok=True)
     base_name = timestamp or datetime.now().strftime("%Y%m%d-%H%M%S")
@@ -173,20 +254,39 @@ def default_binary_dir(repo_root: Path) -> Path:
 
 
 def validate_options(options: PipelineOptions) -> None:
-    require_file(options.dataset_path, "MCAP dataset")
-    if options.dataset_path.suffix.lower() != ".mcap":
-        raise PipelineError(f"dataset must be an .mcap file: {options.dataset_path}")
+    require_file(options.dataset_path, "X3 dataset")
+    input_type = dataset_type(options)
     require_file(options.config_path, "VIO config")
-    for name in PIPELINE_BINARY_NAMES:
+    if options.sensor_group not in ("left", "right", "both"):
+        if input_type == "x3_jpeg":
+            raise PipelineError(
+                "INSV input requires explicit --sensor-group left or right"
+            )
+        raise PipelineError("--sensor-group must be left, right, or both")
+    if input_type == "x3_jpeg" and options.sensor_group == "both":
+        raise PipelineError(
+            "INSV input requires exactly one --sensor-group: left or right"
+        )
+
+    binary_names = ["basalt_apriltag_cache", "basalt_vio", "basalt_mapper"]
+    if input_type == "x3_jpeg":
+        binary_names.append("basalt_x3_export")
+    if options.sensor_group == "both":
+        binary_names.append("basalt_map_align")
+    for name in binary_names:
         binary = require_file(options.binary(name), name)
         if not os.access(binary, os.X_OK):
             raise PipelineError(f"binary is not executable: {binary}")
     if not 0.0 < options.resize_ratio <= 1.0:
-        raise PipelineError("--x3-mcap-resize-ratio must be in (0, 1]")
+        raise PipelineError("--x3-resize-ratio must be in (0, 1]")
     if options.downsample < 1:
         raise PipelineError("--x3-downsample must be at least 1")
     if options.start_frame < 0:
         raise PipelineError("--start-frame must be non-negative")
+    if options.time_reference not in ("exposure_center", "frame_pts"):
+        raise PipelineError("--x3-time-reference must be exposure_center or frame_pts")
+    if input_type == "x3_jpeg" and options.insv_tag_size_m <= 0.0:
+        raise PipelineError("--insv-tag-size-m must be positive")
 
 
 def run_stage(
@@ -258,13 +358,67 @@ def find_vio_run(output_base: Path) -> Path:
     return run_dir
 
 
+def write_effective_config(options: PipelineOptions, group: str, run_dir: Path) -> Path:
+    document = json.loads(options.config_path.read_text(encoding="utf-8"))
+    root = document.get("value0", document)
+    if not isinstance(root, dict):
+        raise PipelineError(f"invalid VIO config root: {options.config_path}")
+    if dataset_type(options) == "x3_jpeg":
+        # INSV sessions use the full fisheye images and 50 cm square tags.
+        root["config.feature_exclusion_mask_paths"] = []
+        root["config.vio_init_apriltag_size_m"] = options.insv_tag_size_m
+        root["config.mapper_apriltag_size_m"] = options.insv_tag_size_m
+    else:
+        camera_order = options.camera_order.split(",")
+        mask_paths = [
+            options.config_path.parent / f"feature_mask_{group}_{camera}.png"
+            for camera in camera_order
+        ]
+        existing = [path.is_file() for path in mask_paths]
+        if any(existing) and not all(existing):
+            missing = [
+                str(path)
+                for path, exists in zip(mask_paths, existing)
+                if not exists
+            ]
+            raise PipelineError(f"incomplete {group} feature masks: {missing}")
+        if all(existing):
+            root["config.feature_exclusion_mask_paths"] = [
+                str(path.resolve()) for path in mask_paths
+            ]
+    group_dir = run_dir / group
+    group_dir.mkdir(parents=True, exist_ok=True)
+    output_path = group_dir / "effective_config.json"
+    output_path.write_text(json.dumps(document, indent=2) + "\n", encoding="utf-8")
+    return output_path.resolve()
+
+
+def build_export_command(options: PipelineOptions, output_path: Path) -> List[str]:
+    return [
+        str(options.binary("basalt_x3_export")),
+        "--dataset-path", str(options.dataset_path),
+        "--output-path", str(output_path),
+        "--config-path", str(options.config_path),
+        "--x3-cam-index", "all",
+        "--x3-resize-ratio", str(options.resize_ratio),
+        "--x3-time-reference", options.time_reference,
+        "--x3-camera-model", "kb4",
+    ]
+
+
 def normalized_cache_ratio(value: float) -> str:
     return format(value, ".12g").replace(".", "p").replace("-", "m")
 
 
 def default_apriltag_cache_path(
-    options: PipelineOptions, sensor_group: str
+    options: PipelineOptions, sensor_group: str, dataset_path: Optional[Path] = None
 ) -> Path:
+    if dataset_type(options) == "x3_jpeg":
+        if dataset_path is None:
+            raise PipelineError("x3_jpeg AprilTag cache requires the export path")
+        return (
+            dataset_path / f"apriltag_detections.d{options.downsample}.csv"
+        ).resolve()
     camera_order = options.camera_order.replace(",", "-")
     filename = (
         f"{options.dataset_path.stem}.apriltag_detections.x3_mcap."
@@ -276,90 +430,85 @@ def default_apriltag_cache_path(
 
 
 def build_apriltag_command(
-    options: PipelineOptions, sensor_group: str, output_path: Path
+    options: PipelineOptions, sensor_group: str, output_path: Path,
+    dataset_path: Optional[Path] = None, config_path: Optional[Path] = None,
 ) -> List[str]:
-    return [
+    input_type = dataset_type(options)
+    command = [
         str(options.binary("basalt_apriltag_cache")),
-        "--dataset-type",
-        "x3_mcap",
-        "--dataset-path",
-        str(options.dataset_path),
-        "--config-path",
-        str(options.config_path),
-        "--output-path",
-        str(output_path),
-        "--x3-mcap-sensor-group",
-        sensor_group,
-        "--x3-mcap-camera-order",
-        options.camera_order,
-        "--x3-mcap-resize-ratio",
-        str(options.resize_ratio),
-        "--x3-downsample",
-        str(options.downsample),
+        "--dataset-type", input_type,
+        "--dataset-path", str(dataset_path or options.dataset_path),
+        "--config-path", str(config_path or options.config_path),
+        "--output-path", str(output_path),
     ]
+    if input_type == "x3_mcap":
+        command += [
+            "--x3-mcap-sensor-group", sensor_group,
+            "--x3-mcap-camera-order", options.camera_order,
+            "--x3-mcap-resize-ratio", str(options.resize_ratio),
+        ]
+    else:
+        command += ["--x3-cam-index", "-1"]
+    command += ["--x3-downsample", str(options.downsample)]
+    return command
 
 
 def build_vio_command(
-    options: PipelineOptions,
-    sensor_group: str,
-    apriltag_cache: Path,
-    output_base: Path,
+    options: PipelineOptions, sensor_group: str, apriltag_cache: Path,
+    output_base: Path, dataset_path: Optional[Path] = None,
+    config_path: Optional[Path] = None,
 ) -> List[str]:
-    return [
+    input_type = dataset_type(options)
+    data_path = dataset_path or options.dataset_path
+    command = [
         str(options.binary("basalt_vio")),
-        "--dataset-type",
-        "x3_mcap",
-        "--dataset-path",
-        str(options.dataset_path),
-        "--config-path",
-        str(options.config_path),
-        "--output-path",
-        str(output_base),
-        "--apriltag-cache-path",
-        str(apriltag_cache),
-        "--show-gui",
-        "false",
-        "--use-imu",
-        "true",
-        "--x3-mcap-sensor-group",
-        sensor_group,
-        "--x3-mcap-camera-order",
-        options.camera_order,
-        "--x3-mcap-resize-ratio",
-        str(options.resize_ratio),
-        "--x3-downsample",
-        str(options.downsample),
-        "--marg-data",
-        "marg-data",
-        "--save-trajectory",
-        "tum",
-        "--start-frame",
-        str(options.start_frame),
+        "--dataset-type", input_type,
+        "--dataset-path", str(data_path),
+        "--config-path", str(config_path or options.config_path),
+        "--output-path", str(output_base),
+        "--apriltag-cache-path", str(apriltag_cache),
+        "--show-gui", "false",
+        "--use-imu", "true",
     ]
+    if input_type == "x3_mcap":
+        command += [
+            "--x3-mcap-sensor-group", sensor_group,
+            "--x3-mcap-camera-order", options.camera_order,
+            "--x3-mcap-resize-ratio", str(options.resize_ratio),
+        ]
+    else:
+        command += [
+            "--cam-calib", str(data_path / "calibration.json"),
+            "--x3-cam-index", "-1",
+        ]
+    command += [
+        "--x3-downsample", str(options.downsample),
+        "--marg-data", "marg-data",
+        "--save-trajectory", "tum",
+        "--start-frame", str(options.start_frame),
+    ]
+    return command
 
 
 def build_mapper_command(
-    options: PipelineOptions, sensor_group: str, vio_run: Path
+    options: PipelineOptions, sensor_group: str, vio_run: Path,
+    config_path: Optional[Path] = None,
 ) -> List[str]:
-    return [
+    command = [
         str(options.binary("basalt_mapper")),
-        "--show-gui",
-        "false",
-        "--cam-calib",
-        str(vio_run / "calibration.json"),
-        "--marg-data",
-        str(vio_run / "marg-data"),
-        "--image-timestamps",
-        str(vio_run / "image_timestamps_ns.txt"),
-        "--config-path",
-        str(options.config_path),
-        "--x3-mcap-sensor-group",
-        sensor_group,
-        "--x3-mcap-camera-order",
-        options.camera_order,
-        "--map-output",
-        str(vio_run / "mapper_map.cereal"),
+        "--show-gui", "false",
+        "--cam-calib", str(vio_run / "calibration.json"),
+        "--marg-data", str(vio_run / "marg-data"),
+        "--image-timestamps", str(vio_run / "image_timestamps_ns.txt"),
+        "--config-path", str(config_path or options.config_path),
     ]
+    if dataset_type(options) == "x3_mcap":
+        command += [
+            "--x3-mcap-sensor-group", sensor_group,
+            "--x3-mcap-camera-order", options.camera_order,
+        ]
+    command += ["--map-output", str(vio_run / "mapper_map.cereal")]
+    return command
 
 
 def build_alignment_command(
@@ -406,6 +555,42 @@ def check_alignment_outputs(output_dir: Path) -> None:
         require_file(output_dir / filename, f"map alignment output {filename}")
 
 
+def write_session_manifest(
+    options: PipelineOptions, group: str, run_dir: Path, vio_run: Path,
+    image_dataset_path: Path, apriltag_cache: Path, effective_config: Path,
+) -> Path:
+    camera_order = (
+        ["back", "front"]
+        if dataset_type(options) == "x3_jpeg"
+        else options.camera_order.split(",")
+    )
+    document = {
+        "format": "basalt_x3_mapper_session_v1",
+        "sensor_group": group,
+        "source": {
+            "dataset_type": dataset_type(options),
+            "raw_path": str(options.dataset_path),
+            "image_dataset_path": str(image_dataset_path),
+        },
+        "camera_order": camera_order,
+        "T_imu_cam_direction": "camera_to_imu",
+        "apriltag_size_m": (
+            options.insv_tag_size_m if dataset_type(options) == "x3_jpeg" else None
+        ),
+        "paths": {
+            "calibration": str(vio_run / "calibration.json"),
+            "mapper_map": str(vio_run / "mapper_map.cereal"),
+            "trajectory": str(vio_run / "mapper_full_trajectory.txt"),
+            "image_timestamps": str(vio_run / "image_timestamps_ns.txt"),
+            "apriltag_cache": str(apriltag_cache),
+            "effective_config": str(effective_config),
+        },
+    }
+    output_path = run_dir / group / "session.json"
+    output_path.write_text(json.dumps(document, indent=2) + "\n", encoding="utf-8")
+    return output_path.resolve()
+
+
 StageRunner = Callable[..., object]
 
 
@@ -418,75 +603,119 @@ def run_pipeline(
     run_dir = create_run_directory(options.output_root, timestamp)
     recorder = PipelineRecorder(run_dir, options)
     runner = stage_runner or run_stage
-
     logs_dir = run_dir / "logs"
     logs_dir.mkdir()
-    cache_paths = {
-        group: default_apriltag_cache_path(options, group)
-        for group in ("left", "right")
-    }
-    vio_runs: Dict[str, Path] = {}
+    stage_index = 1
 
     try:
-        for index, group in enumerate(("left", "right"), start=1):
+        image_dataset_path = options.dataset_path
+        if dataset_type(options) == "x3_jpeg":
+            cache_path = default_export_cache_path(options)
+            if cache_path.exists() and not options.rebuild_export_cache:
+                validate_x3_jpeg_dataset(cache_path)
+                print(f"[x3_export] reusing cache: {cache_path}", flush=True)
+            else:
+                if cache_path.exists():
+                    shutil.rmtree(cache_path)
+                temporary = cache_path.parent / (
+                    cache_path.name + f".tmp-{os.getpid()}"
+                )
+                if temporary.exists():
+                    shutil.rmtree(temporary)
+                temporary.parent.mkdir(parents=True, exist_ok=True)
+                runner(
+                    recorder, "x3_export", build_export_command(options, temporary),
+                    logs_dir / f"{stage_index:02d}_x3_export.log", options.repo_root,
+                    postcheck=lambda path=temporary: validate_x3_jpeg_dataset(path),
+                )
+                validate_x3_jpeg_dataset(temporary)
+                temporary.replace(cache_path)
+                stage_index += 1
+            image_dataset_path = cache_path
+            recorder.set_output("x3_export_cache", cache_path)
+
+        groups = selected_groups(options)
+        effective_configs = {
+            group: write_effective_config(options, group, run_dir) for group in groups
+        }
+        cache_paths = {
+            group: default_apriltag_cache_path(options, group, image_dataset_path)
+            for group in groups
+        }
+        vio_runs: Dict[str, Path] = {}
+
+        for group in groups:
             cache_path = cache_paths[group]
             runner(
-                recorder,
-                f"apriltag_{group}",
-                build_apriltag_command(options, group, cache_path),
-                logs_dir / f"{index:02d}_apriltag_{group}.log",
+                recorder, f"apriltag_{group}",
+                build_apriltag_command(
+                    options, group, cache_path, image_dataset_path,
+                    effective_configs[group],
+                ),
+                logs_dir / f"{stage_index:02d}_apriltag_{group}.log",
                 options.repo_root,
-                postcheck=lambda path=cache_path: require_file(
-                    path, f"{group} AprilTag cache"
+                postcheck=lambda path=cache_path, side=group: require_file(
+                    path, f"{side} AprilTag cache"
                 ),
             )
+            stage_index += 1
             recorder.set_output(f"apriltag_{group}", cache_path)
 
-        for index, group in enumerate(("left", "right"), start=3):
+        for group in groups:
             output_base = (run_dir / group / "vio").resolve()
             vio_run = runner(
-                recorder,
-                f"vio_{group}",
+                recorder, f"vio_{group}",
                 build_vio_command(
-                    options, group, cache_paths[group], output_base
+                    options, group, cache_paths[group], output_base,
+                    image_dataset_path, effective_configs[group],
                 ),
-                logs_dir / f"{index:02d}_vio_{group}.log",
+                logs_dir / f"{stage_index:02d}_vio_{group}.log",
                 options.repo_root,
                 postcheck=lambda path=output_base: find_vio_run(path),
             )
+            stage_index += 1
             if not isinstance(vio_run, Path):
-                raise PipelineError(f"stage vio_{group} did not return its run directory")
+                raise PipelineError(
+                    f"stage vio_{group} did not return its run directory"
+                )
             vio_runs[group] = vio_run
             recorder.set_output(f"vio_{group}", vio_run)
 
-        for index, group in enumerate(("left", "right"), start=5):
+        for group in groups:
             vio_run = vio_runs[group]
             runner(
-                recorder,
-                f"mapper_{group}",
-                build_mapper_command(options, group, vio_run),
-                logs_dir / f"{index:02d}_mapper_{group}.log",
+                recorder, f"mapper_{group}",
+                build_mapper_command(
+                    options, group, vio_run, effective_configs[group]
+                ),
+                logs_dir / f"{stage_index:02d}_mapper_{group}.log",
                 options.repo_root,
                 postcheck=lambda path=vio_run: check_mapper_outputs(path),
+            )
+            stage_index += 1
+            session_path = write_session_manifest(
+                options, group, run_dir, vio_run, image_dataset_path,
+                cache_paths[group], effective_configs[group],
             )
             recorder.set_output(f"mapper_map_{group}", vio_run / "mapper_map.cereal")
             recorder.set_output(
                 f"mapper_trajectory_{group}",
                 vio_run / "mapper_full_trajectory.txt",
             )
+            recorder.set_output(f"session_{group}", session_path)
 
-        alignment_dir = (run_dir / "map_alignment").resolve()
-        runner(
-            recorder,
-            "map_alignment",
-            build_alignment_command(
-                options, vio_runs["left"], vio_runs["right"], alignment_dir
-            ),
-            logs_dir / "07_map_alignment.log",
-            options.repo_root,
-            postcheck=lambda: check_alignment_outputs(alignment_dir),
-        )
-        recorder.set_output("map_alignment", alignment_dir)
+        if options.sensor_group == "both":
+            alignment_dir = (run_dir / "map_alignment").resolve()
+            runner(
+                recorder, "map_alignment",
+                build_alignment_command(
+                    options, vio_runs["left"], vio_runs["right"], alignment_dir
+                ),
+                logs_dir / f"{stage_index:02d}_map_alignment.log",
+                options.repo_root,
+                postcheck=lambda: check_alignment_outputs(alignment_dir),
+            )
+            recorder.set_output("map_alignment", alignment_dir)
     except KeyboardInterrupt:
         recorder.finish("interrupted", "interrupted by user")
         raise
@@ -502,7 +731,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     repo_root = Path(__file__).resolve().parents[1]
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
-        "--dataset-path", type=Path, required=True, help="Input X3 MCAP file"
+        "--dataset-path", type=Path, required=True, help="Input X3 .mcap or .insv file"
     )
     parser.add_argument(
         "--config-path",
@@ -514,21 +743,47 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--binary-dir",
         type=Path,
         default=default_binary_dir(repo_root),
-        help="Directory containing the four Basalt executables",
+        help="Directory containing the Basalt pipeline executables",
     )
     parser.add_argument(
         "--output-root",
         type=Path,
-        help="Parent of the timestamped run directory; defaults to <MCAP directory>/result",
+        help=(
+            "Parent of the timestamped run directory; defaults to "
+            "<dataset directory>/result"
+        ),
     )
     parser.add_argument(
         "--x3-mcap-camera-order",
         type=parse_camera_order,
         default="back,front",
     )
-    parser.add_argument("--x3-mcap-resize-ratio", type=float, default=0.375)
+    parser.add_argument(
+        "--sensor-group", choices=("left", "right", "both"),
+        help="Side to process; required as left or right for INSV (MCAP default: both)",
+    )
+    parser.add_argument(
+        "--x3-resize-ratio", "--x3-mcap-resize-ratio",
+        dest="x3_resize_ratio", type=float, default=0.375,
+    )
     parser.add_argument("--x3-downsample", type=int, default=2)
-    parser.add_argument("--start-frame", type=int, default=100)
+    parser.add_argument(
+        "--x3-export-cache-root", type=Path,
+        help="Persistent INSV JPEG export cache root",
+    )
+    parser.add_argument(
+        "--rebuild-export-cache", action="store_true",
+        help="Rebuild the selected INSV export cache entry",
+    )
+    parser.add_argument(
+        "--x3-time-reference", choices=("exposure_center", "frame_pts"),
+        default="exposure_center",
+    )
+    parser.add_argument(
+        "--insv-tag-size-m", type=float, default=0.5,
+        help="INSV AprilTag square side length in meters (default: 0.5)",
+    )
+    parser.add_argument("--start-frame", type=int, default=800)
     return parser
 
 
@@ -546,9 +801,21 @@ def options_from_args(args: argparse.Namespace) -> PipelineOptions:
         output_root=output_root,
         repo_root=Path(__file__).resolve().parents[1],
         camera_order=args.x3_mcap_camera_order,
-        resize_ratio=args.x3_mcap_resize_ratio,
+        resize_ratio=args.x3_resize_ratio,
         downsample=args.x3_downsample,
         start_frame=args.start_frame,
+        sensor_group=(
+            args.sensor_group
+            if args.sensor_group is not None
+            else ("both" if dataset_path.suffix.lower() == ".mcap" else "")
+        ),
+        export_cache_root=(
+            args.x3_export_cache_root.expanduser().resolve()
+            if args.x3_export_cache_root is not None else None
+        ),
+        rebuild_export_cache=args.rebuild_export_cache,
+        time_reference=args.x3_time_reference,
+        insv_tag_size_m=args.insv_tag_size_m,
     )
 
 

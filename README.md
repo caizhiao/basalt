@@ -94,7 +94,7 @@ basalt_apriltag_cache \
 
 The cache is written next to the MCAP with a parameterized filename. `basalt_vio` derives and validates the same path automatically. Use `--output-path` in the cache tool and `--apriltag-cache-path` in VIO only when an explicit override is needed.
 
-### X3 MCAP dual-sensor mapping pipeline
+### X3 MCAP / single-INSV mapping pipeline
 
 Run AprilTag detection, VIO, mapper, and final left/right map alignment as one
 fail-fast serial pipeline:
@@ -102,6 +102,34 @@ fail-fast serial pipeline:
 ```bash
 python3 scripts/run_x3_mcap_dual_pipeline.py \
   --dataset-path /path/to/recording.mcap
+```
+
+MCAP can also run only one side with `--sensor-group left` or
+`--sensor-group right`. A single INSV requires the side explicitly:
+
+```bash
+python3 scripts/run_x3_mcap_dual_pipeline.py \
+  --dataset-path /path/to/recording.insv \
+  --sensor-group left
+```
+
+For INSV, the exporter uses the same centered calibration crop, KB4 fitting
+parameters, physical camera order (`cam0=back`, `cam1=front`), IMU noise, and
+`T_imu_cam` camera-to-IMU convention as the MCAP path. INSV runs disable
+feature masks and override both VIO initialization and mapper AprilTag side
+lengths to 0.5 m; use `--insv-tag-size-m` only for a different recording setup. Decoded 720x720 JPEGs
+are kept in a fingerprinted `.basalt_x3_cache` entry next to the INSV and are
+reused on later runs. Use `--x3-export-cache-root` to relocate it or
+`--rebuild-export-cache` to regenerate it. Each completed side writes
+`<run>/<side>/session.json`; map alignment runs only when both MCAP sides are
+selected.
+
+Visualize a completed single session (mapper landmarks, trajectory, and the two
+synchronized JPEG cameras) with:
+
+```bash
+basalt_map_alignment_gui \
+  --session /path/to/result/YYYYMMDD-HHMMSS/left/session.json
 ```
 
 The defaults match the dual no-overlap setup: configuration
@@ -132,10 +160,10 @@ noise convention. The IMU update rate is still estimated from the MCAP
 timestamps at runtime. If the object is omitted, the calibration values are
 used unchanged.
 
-Each invocation creates `<MCAP directory>/result/YYYYMMDD-HHMMSS/` for the two
-native `basalt_vio-*` run directories, mapper maps and full-rate trajectories,
-the final `map_alignment` outputs, per-stage logs, and
-`pipeline_summary.json`. The summary records the external cache paths. Use
+Each invocation creates `<dataset directory>/result/YYYYMMDD-HHMMSS/` with the
+selected side run directories, mapper maps, full-rate trajectories, session
+manifests, per-stage logs, and `pipeline_summary.json`. A dual MCAP run also
+contains the final `map_alignment` outputs. The summary records cache paths. Use
 `--output-root` to change the parent directory while retaining the timestamped
 run directory.
 
@@ -176,7 +204,13 @@ not optimization variables and do not increase VIO or BA computation. Map poses
 and landmarks are not changed. Short trajectory segments, or
 `--disable-trajectory-smoothing`, use linear translation plus SO(3) geodesic
 interpolation. Samples outside trajectory support or across a source gap larger
-than `--trajectory-smoothing-max-dt-factor` are omitted and counted.
+than `--trajectory-smoothing-max-dt-factor` are omitted and counted. The
+image-rate output also drops an unstable startup prefix by finding the first
+one-second continuous window without a constant-velocity residual above 3 cm or
+3 degrees. Use `--disable-trajectory-startup-trimming` to retain the prefix,
+or the `--trajectory-startup-*` options to adjust the window and thresholds.
+Short trajectories and trajectories without a qualifying window are retained
+and reported explicitly instead of being emptied.
 
 `mapper_vio_rate_trajectory.txt` contains the smoothed mapper-corrected
 source-rate trajectory. `mapper_full_trajectory.txt` contains the image-rate trajectory and

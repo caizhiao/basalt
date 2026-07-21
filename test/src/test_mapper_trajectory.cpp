@@ -348,6 +348,98 @@ TEST(MapperTrajectoryTest, ResamplingSkipsOutsideRangeAndTimestampGaps) {
   EXPECT_NEAR(products.image_rate[3].T_w_i.translation().x(), 10.0, 1e-12);
 }
 
+TEST(MapperTrajectoryTest, ResamplingTrimsUnstableStartup) {
+  constexpr int64_t kDtNs = 100000000;
+  basalt::PoseTrajectory trajectory;
+  std::vector<int64_t> targets;
+  for (int i = 0; i < 30; ++i) {
+    trajectory.push_back(
+        pose(i * kDtNs,
+             Sophus::SE3d(Sophus::SO3d(), Eigen::Vector3d(0.1 * i, 0, 0))));
+    targets.push_back(i * kDtNs);
+  }
+  trajectory[1].T_w_i.translation().x() = 2.0;
+
+  const basalt::MapperTrajectoryProducts products =
+      basalt::buildMapperTrajectories(trajectory, trajectory, targets, false);
+
+  ASSERT_FALSE(products.image_rate.empty());
+  EXPECT_EQ(products.resampling.startup_trim_status, "trimmed");
+  EXPECT_TRUE(products.resampling.startup_stable_window_found);
+  EXPECT_EQ(products.resampling.startup_trimmed_pose_count, 3u);
+  EXPECT_EQ(products.image_rate.front().t_ns, 3 * kDtNs);
+  EXPECT_EQ(products.resampling.startup_original_start_t_ns, 0);
+  EXPECT_EQ(products.resampling.startup_kept_start_t_ns, 3 * kDtNs);
+  EXPECT_EQ(products.resampling.written_pose_count, 27u);
+  EXPECT_EQ(products.resampling.se3_interpolated_pose_count, 27u);
+}
+
+TEST(MapperTrajectoryTest, ResamplingKeepsStableStartup) {
+  constexpr int64_t kDtNs = 100000000;
+  basalt::PoseTrajectory trajectory;
+  std::vector<int64_t> targets;
+  for (int i = 0; i < 20; ++i) {
+    trajectory.push_back(
+        pose(i * kDtNs,
+             Sophus::SE3d(Sophus::SO3d(), Eigen::Vector3d(0.1 * i, 0, 0))));
+    targets.push_back(i * kDtNs);
+  }
+
+  const basalt::MapperTrajectoryProducts products =
+      basalt::buildMapperTrajectories(trajectory, trajectory, targets, false);
+
+  EXPECT_EQ(products.resampling.startup_trim_status, "stable_from_start");
+  EXPECT_TRUE(products.resampling.startup_stable_window_found);
+  EXPECT_EQ(products.resampling.startup_trimmed_pose_count, 0u);
+  EXPECT_EQ(products.image_rate.size(), trajectory.size());
+}
+
+TEST(MapperTrajectoryTest, StartupStableWindowDoesNotCrossGap) {
+  constexpr int64_t kDtNs = 100000000;
+  basalt::PoseTrajectory trajectory;
+  std::vector<int64_t> targets;
+  for (int i = 0; i < 6; ++i) {
+    trajectory.push_back(
+        pose(i * kDtNs,
+             Sophus::SE3d(Sophus::SO3d(), Eigen::Vector3d(0.1 * i, 0, 0))));
+  }
+  for (int i = 0; i < 16; ++i) {
+    trajectory.push_back(pose(
+        2000000000LL + i * kDtNs,
+        Sophus::SE3d(Sophus::SO3d(), Eigen::Vector3d(0.6 + 0.1 * i, 0, 0))));
+  }
+  for (const auto& value : trajectory) targets.push_back(value.t_ns);
+
+  const basalt::MapperTrajectoryProducts products =
+      basalt::buildMapperTrajectories(trajectory, trajectory, targets, false);
+
+  EXPECT_EQ(products.resampling.startup_trim_status, "trimmed");
+  EXPECT_EQ(products.resampling.startup_trimmed_pose_count, 6u);
+  ASSERT_FALSE(products.image_rate.empty());
+  EXPECT_EQ(products.image_rate.front().t_ns, 2000000000LL);
+}
+
+TEST(MapperTrajectoryTest, ResamplingKeepsTrajectoryWithoutStableWindow) {
+  constexpr int64_t kDtNs = 100000000;
+  basalt::PoseTrajectory trajectory;
+  std::vector<int64_t> targets;
+  for (int i = 0; i < 20; ++i) {
+    trajectory.push_back(
+        pose(i * kDtNs,
+             Sophus::SE3d(Sophus::SO3d(),
+                          Eigen::Vector3d(i % 2 == 0 ? 0.0 : 1.0, 0, 0))));
+    targets.push_back(i * kDtNs);
+  }
+
+  const basalt::MapperTrajectoryProducts products =
+      basalt::buildMapperTrajectories(trajectory, trajectory, targets, false);
+
+  EXPECT_EQ(products.resampling.startup_trim_status, "no_stable_window");
+  EXPECT_FALSE(products.resampling.startup_stable_window_found);
+  EXPECT_EQ(products.resampling.startup_trimmed_pose_count, 0u);
+  EXPECT_EQ(products.image_rate.size(), trajectory.size());
+}
+
 TEST(MapperTrajectoryTest, SplineSamplesOriginalAndIntermediateTimestamps) {
   basalt::PoseTrajectory trajectory;
   std::vector<int64_t> targets;

@@ -39,6 +39,36 @@ class X3McapDualPipelineTest(unittest.TestCase):
             start_frame=100,
         )
 
+    def make_insv_options(self, root: Path) -> pipeline.PipelineOptions:
+        dataset = root / "recording.insv"
+        config = root / "config.json"
+        binary_dir = root / "bin"
+        dataset.touch()
+        config.write_text("{}\n", encoding="utf-8")
+        binary_dir.mkdir()
+        for name in (
+            "basalt_x3_export",
+            "basalt_apriltag_cache",
+            "basalt_vio",
+            "basalt_mapper",
+        ):
+            binary = binary_dir / name
+            binary.touch()
+            binary.chmod(binary.stat().st_mode | stat.S_IXUSR)
+        return pipeline.PipelineOptions(
+            dataset_path=dataset.resolve(),
+            config_path=config.resolve(),
+            binary_dir=binary_dir.resolve(),
+            output_root=(root / "result").resolve(),
+            repo_root=root.resolve(),
+            camera_order="back,front",
+            resize_ratio=0.375,
+            downsample=2,
+            start_frame=100,
+            sensor_group="left",
+            export_cache_root=(root / "cache").resolve(),
+        )
+
     def test_default_binary_dir_prefers_complete_packaged_bin(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -176,7 +206,7 @@ class X3McapDualPipelineTest(unittest.TestCase):
             options = self.make_options(Path(directory))
             options.dataset_path.unlink()
 
-            with self.assertRaisesRegex(pipeline.PipelineError, "MCAP dataset"):
+            with self.assertRaisesRegex(pipeline.PipelineError, "X3 dataset"):
                 pipeline.validate_options(options)
 
     def test_missing_stage_artifact_marks_stage_failed(self):
@@ -239,6 +269,79 @@ class X3McapDualPipelineTest(unittest.TestCase):
                 (run_dir / "pipeline_summary.json").read_text(encoding="utf-8")
             )
             self.assertEqual(summary["status"], "succeeded")
+
+    def test_insv_requires_explicit_single_side(self):
+        with tempfile.TemporaryDirectory() as directory:
+            options = self.make_insv_options(Path(directory))
+            object.__setattr__(options, "sensor_group", "both")
+            with self.assertRaisesRegex(pipeline.PipelineError, "exactly one"):
+                pipeline.validate_options(options)
+
+    def test_insv_single_side_writes_session_and_reuses_export_cache(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            options = self.make_insv_options(root)
+            stage_names = []
+
+            def fake_runner(recorder, name, command, log_path, cwd, postcheck=None):
+                del recorder, log_path, cwd, postcheck
+                stage_names.append(name)
+                if name == "x3_export":
+                    output = Path(command[command.index("--output-path") + 1])
+                    for relative in (
+                        "cam0/data.csv",
+                        "cam1/data.csv",
+                        "imu0/data.csv",
+                        "calibration.json",
+                        "x3_v3_offset.txt",
+                    ):
+                        path = output / relative
+                        path.parent.mkdir(parents=True, exist_ok=True)
+                        path.touch()
+                    (output / "dataset.json").write_text(
+                        json.dumps(
+                            {
+                                "dataset_type": "x3_jpeg",
+                                "calibration_profile": "x3_mcap_compatible",
+                                "camera_order": ["back", "front"],
+                            }
+                        ),
+                        encoding="utf-8",
+                    )
+                if name == "vio_left":
+                    return root / "vio_left_run"
+                return None
+
+            first = pipeline.run_pipeline(
+                options, timestamp="20260719-010101", stage_runner=fake_runner
+            )
+            self.assertEqual(
+                stage_names,
+                ["x3_export", "apriltag_left", "vio_left", "mapper_left"],
+            )
+            session = json.loads(
+                (first / "left" / "session.json").read_text(encoding="utf-8")
+            )
+            self.assertEqual(session["sensor_group"], "left")
+            self.assertEqual(session["source"]["dataset_type"], "x3_jpeg")
+            self.assertEqual(session["camera_order"], ["back", "front"])
+            self.assertEqual(session["apriltag_size_m"], 0.5)
+            effective = json.loads(
+                (first / "left" / "effective_config.json").read_text(
+                    encoding="utf-8"
+                )
+            )
+            self.assertEqual(effective["config.feature_exclusion_mask_paths"], [])
+            self.assertEqual(effective["config.vio_init_apriltag_size_m"], 0.5)
+            self.assertEqual(effective["config.mapper_apriltag_size_m"], 0.5)
+
+            stage_names.clear()
+            pipeline.run_pipeline(
+                options, timestamp="20260719-010102", stage_runner=fake_runner
+            )
+            self.assertEqual(
+                stage_names, ["apriltag_left", "vio_left", "mapper_left"]
+            )
 
     def test_alignment_output_check_requires_evaluation_reports(self):
         filenames = (

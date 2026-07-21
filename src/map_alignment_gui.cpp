@@ -14,6 +14,7 @@ https://gitlab.com/VladyslavUsenko/basalt.git
 #include <fmt/format.h>
 #include <nlohmann/json.hpp>
 
+#include <opencv2/imgcodecs.hpp>
 #include <opencv2/imgproc.hpp>
 #include <opencv2/videoio.hpp>
 
@@ -23,6 +24,7 @@ https://gitlab.com/VladyslavUsenko/basalt.git
 #include <pangolin/pangolin.h>
 
 #include <basalt/io/dataset_io_x3.h>
+#include <basalt/io/mapper_map_io.h>
 #include <basalt/utils/filesystem.h>
 #include <basalt/utils/mapper_trajectory.h>
 #include <basalt/utils/time_sync.h>
@@ -89,6 +91,7 @@ const std::array<size_t, kNumCameras> kDisplayOrder = {kLeftFront, kRightFront,
                                                        kLeftBack, kRightBack};
 
 struct Options {
+  std::string session_path;
   std::string alignment_dir;
   std::string trajectory_path;
   std::string mcap_path;
@@ -813,6 +816,96 @@ AlignmentData loadAlignment(const fs::path& directory) {
   return data;
 }
 
+struct SessionData {
+  std::string dataset_type;
+  fs::path raw_path;
+  basalt::PoseTrajectory trajectory;
+  std::vector<int64_t> image_timestamps;
+  std::array<std::vector<fs::path>, 2> image_paths;
+  std::vector<MapPoint> map_points;
+  std::vector<basalt::MapperMapApriltag> apriltags;
+  std::string sensor_group;
+};
+
+fs::path sessionPath(const fs::path& directory, const std::string& value) {
+  fs::path path(value);
+  return path.is_absolute() ? path : directory / path;
+}
+
+void loadJpegCameraCsv(const fs::path& dataset, size_t camera,
+                       std::vector<int64_t>& timestamps,
+                       std::vector<fs::path>& paths) {
+  const fs::path camera_dir = dataset / ("cam" + std::to_string(camera));
+  std::ifstream stream(camera_dir / "data.csv");
+  if (!stream.is_open()) {
+    throw std::runtime_error("unable to open JPEG camera CSV: " +
+                             (camera_dir / "data.csv").string());
+  }
+  std::string line;
+  while (std::getline(stream, line)) {
+    if (line.empty() || line.front() == '#') continue;
+    const size_t comma = line.find(',');
+    if (comma == std::string::npos) {
+      throw std::runtime_error("invalid JPEG camera CSV row");
+    }
+    timestamps.push_back(std::stoll(line.substr(0, comma)));
+    paths.emplace_back(camera_dir / "data" / line.substr(comma + 1));
+  }
+  if (timestamps.empty()) throw std::runtime_error("JPEG camera CSV is empty");
+}
+
+SessionData loadSession(const fs::path& manifest_path) {
+  std::ifstream stream(manifest_path);
+  if (!stream.is_open()) {
+    throw std::runtime_error("unable to open session manifest: " +
+                             manifest_path.string());
+  }
+  const nlohmann::json document = nlohmann::json::parse(stream);
+  if (document.value("format", "") != "basalt_x3_mapper_session_v1") {
+    throw std::runtime_error("unsupported session manifest format");
+  }
+  const auto& source = document.at("source");
+  const fs::path directory = manifest_path.parent_path();
+  const std::string dataset_type =
+      source.at("dataset_type").get<std::string>();
+  if (dataset_type != "x3_jpeg" && dataset_type != "x3_mcap") {
+    throw std::runtime_error("unsupported session dataset type: " +
+                             dataset_type);
+  }
+  const fs::path trajectory_path = sessionPath(
+      directory, document.at("paths").at("trajectory").get<std::string>());
+  const fs::path map_path = sessionPath(
+      directory, document.at("paths").at("mapper_map").get<std::string>());
+
+  SessionData session;
+  session.dataset_type = dataset_type;
+  session.raw_path = sessionPath(
+      directory, source.at("raw_path").get<std::string>());
+  session.sensor_group = document.at("sensor_group").get<std::string>();
+  session.trajectory = basalt::loadTumTrajectory(trajectory_path.string());
+  if (dataset_type == "x3_jpeg") {
+    const fs::path dataset = sessionPath(
+        directory, source.at("image_dataset_path").get<std::string>());
+    std::array<std::vector<int64_t>, 2> timestamps;
+    // The trajectory GUI slots are front,back; exported physical cameras are
+    // cam0=back and cam1=front. Timestamps must remain identical.
+    loadJpegCameraCsv(dataset, 1, timestamps[0], session.image_paths[0]);
+    loadJpegCameraCsv(dataset, 0, timestamps[1], session.image_paths[1]);
+    if (timestamps[0] != timestamps[1]) {
+      throw std::runtime_error("x3_jpeg cam0/cam1 timestamps differ");
+    }
+    session.image_timestamps = std::move(timestamps[0]);
+  }
+  const basalt::MapperMap map = basalt::loadMapperMap(map_path.string());
+  session.map_points.reserve(map.landmarks.size());
+  session.apriltags = map.apriltags;
+  for (const auto& landmark : map.landmarks) {
+    if (!landmark.p_w.allFinite()) continue;
+    session.map_points.push_back({landmark.p_w, {80, 190, 255}});
+  }
+  return session;
+}
+
 basalt::TimeSyncModel selectTimeSyncModel(const Options& options,
                                           AlignmentData& alignment) {
   if (options.sync_json_path.empty()) return alignment.report_sync;
@@ -1450,6 +1543,59 @@ class VioDecodeWorker {
   std::thread thread_;
 };
 
+class JpegVioDecodeWorker {
+ public:
+  JpegVioDecodeWorker(const std::array<std::vector<fs::path>, 2>& paths,
+                      const std::vector<int64_t>& timestamps,
+                      std::vector<size_t> timeline, double scale)
+      : paths_(paths), timestamps_(timestamps),
+        timeline_(std::move(timeline)), scale_(scale) {}
+
+  void request(size_t timeline_index) {
+    loading_ = true;
+    error_.clear();
+    try {
+      auto frames = std::make_shared<VioFrameSet>();
+      frames->timeline_index =
+          std::min(timeline_index, timeline_.size() - 1);
+      frames->image_index = timeline_[frames->timeline_index];
+      frames->t_ns = timestamps_[frames->image_index];
+      for (size_t slot = 0; slot < 2; ++slot) {
+        cv::Mat bgr = cv::imread(paths_[slot][frames->image_index].string(),
+                                cv::IMREAD_COLOR);
+        if (bgr.empty()) {
+          throw std::runtime_error("unable to decode JPEG: " +
+                                   paths_[slot][frames->image_index].string());
+        }
+        cv::Mat resized;
+        if (std::abs(scale_ - 1.0) > 1e-12) {
+          cv::resize(bgr, resized, cv::Size(), scale_, scale_, cv::INTER_AREA);
+        } else {
+          resized = bgr;
+        }
+        cv::cvtColor(resized, frames->images[slot], cv::COLOR_BGR2RGB);
+      }
+      latest_ = std::move(frames);
+    } catch (const std::exception& error) {
+      error_ = error.what();
+    }
+    loading_ = false;
+  }
+
+  std::shared_ptr<const VioFrameSet> latest() const { return latest_; }
+  bool loading() const { return loading_; }
+  std::string error() const { return error_; }
+
+ private:
+  const std::array<std::vector<fs::path>, 2>& paths_;
+  const std::vector<int64_t>& timestamps_;
+  std::vector<size_t> timeline_;
+  double scale_ = 1.0;
+  bool loading_ = false;
+  std::shared_ptr<VioFrameSet> latest_;
+  std::string error_;
+};
+
 void drawTrajectoryHistory(const basalt::PoseTrajectory& trajectory, size_t end,
                            size_t history_length,
                            const std::array<uint8_t, 3>& color, float width) {
@@ -1920,14 +2066,10 @@ void drawVioTrajectory(
   render_camera(current.matrix(), 2.0f, current_color.data(), 0.08f);
 }
 
-void validateVioDecode(
-    PlaybackCache& cache, const basalt::PoseTrajectory& trajectory,
-    const std::array<size_t, 2>& cameras,
-    const std::vector<size_t>& timeline, double scale, size_t cache_size,
-    double max_image_delta_ms) {
-  VioDecodeWorker worker(cache.streamPaths(), cache.timestamps(), cameras,
-                         timeline, scale, cache_size,
-                         cache.dualFisheyeGroups());
+template <class Worker>
+void validateVioWorker(
+    Worker& worker, const basalt::PoseTrajectory& trajectory,
+    const std::vector<size_t>& timeline, double max_image_delta_ms) {
   const size_t count = std::min<size_t>(60, timeline.size());
   std::array<cv::Mat, 2> first_images;
   std::array<bool, 2> changed{};
@@ -1979,15 +2121,25 @@ void validateVioDecode(
             << std::endl;
 }
 
+void validateVioDecode(
+    PlaybackCache& cache, const basalt::PoseTrajectory& trajectory,
+    const std::array<size_t, 2>& cameras,
+    const std::vector<size_t>& timeline, double scale, size_t cache_size,
+    double max_image_delta_ms) {
+  VioDecodeWorker worker(cache.streamPaths(), cache.timestamps(), cameras,
+                         timeline, scale, cache_size,
+                         cache.dualFisheyeGroups());
+  validateVioWorker(worker, trajectory, timeline, max_image_delta_ms);
+}
+
+template <class Worker>
 int runVioTrajectoryGui(
     const Options& options, const basalt::PoseTrajectory& trajectory,
     const basalt::TrajectorySmoothnessSeries& smoothness,
-    PlaybackCache& cache, const std::array<size_t, 2>& cameras,
-    const std::vector<size_t>& timeline) {
-  const auto& image_timestamps = cache.timestamps()[cameras[0]];
-  VioDecodeWorker worker(cache.streamPaths(), cache.timestamps(), cameras,
-                         timeline, options.image_scale,
-                         options.frame_cache_size, cache.dualFisheyeGroups());
+    const std::vector<int64_t>& image_timestamps, Worker& worker,
+    const std::vector<size_t>& timeline,
+    const std::vector<MapPoint>* map_points = nullptr,
+    const std::vector<basalt::MapperMapApriltag>* apriltags = nullptr) {
   worker.request(0);
 
   pangolin::DataLog translation_log;
@@ -2037,6 +2189,10 @@ int runVioTrajectoryGui(
   pangolin::Var<double> line_width("ui.line_width", 3.0, 1.0, 8.0);
   pangolin::Var<bool> follow_pose("ui.follow_pose", false, true);
   pangolin::Var<bool> show_origin("ui.show_origin", true, true);
+  pangolin::Var<bool> show_points("ui.show_map_points", map_points != nullptr, true);
+  pangolin::Var<bool> show_session_tags(
+      "ui.show_apriltags", apriltags != nullptr, true);
+  pangolin::Var<double> point_size("ui.point_size", 2.0, 1.0, 8.0);
   pangolin::Var<std::string> timestamp_text("ui.timestamp", "loading");
   pangolin::Var<std::string> residual_text("ui.residual", "loading");
   pangolin::Var<std::string> jump_text("ui.jump", "loading");
@@ -2270,6 +2426,15 @@ int runVioTrajectoryGui(
         static_cast<size_t>(int(history_frames)),
         double(translation_threshold), double(rotation_threshold),
         static_cast<float>(double(line_width)));
+    if (map_points && show_points) {
+      drawMapPoints(*map_points, static_cast<float>(double(point_size)));
+    }
+    if (apriltags && show_session_tags) {
+      for (const auto& tag : *apriltags) {
+        drawApriltagSquare(tag.T_w_tag, tag.size_m, {40, 220, 80},
+                           static_cast<float>(double(line_width)));
+      }
+    }
     if (show_origin) pangolin::glDrawAxis(Sophus::SE3d().matrix(), 0.5);
     pangolin::FinishFrame();
   }
@@ -3036,14 +3201,75 @@ int runGui(
   return 0;
 }
 
+int runSessionMode(const Options& options) {
+  SessionData session = loadSession(fs::path(options.session_path));
+  Options session_options = options;
+  session_options.sensor_group = session.sensor_group;
+  const auto smoothness = basalt::analyzeTrajectorySmoothness(
+      session.trajectory, options.max_dt_factor);
+
+  if (session.dataset_type == "x3_jpeg") {
+    const std::vector<size_t> timeline =
+        buildVioTimeline(session.trajectory, session.image_timestamps);
+    std::cout << "Session: type=x3_jpeg side=" << session.sensor_group
+              << " poses=" << session.trajectory.size()
+              << " map_points=" << session.map_points.size()
+              << " tags=" << session.apriltags.size()
+              << " frames=" << timeline.size() << std::endl;
+    JpegVioDecodeWorker worker(session.image_paths, session.image_timestamps,
+                               timeline, options.image_scale);
+    if (options.validate_only) {
+      validateVioWorker(worker, session.trajectory, timeline,
+                        options.max_sync_delta_ms);
+      std::cout << "Map session GUI validation succeeded" << std::endl;
+      return 0;
+    }
+    return runVioTrajectoryGui(
+        session_options, session.trajectory, smoothness,
+        session.image_timestamps, worker, timeline, &session.map_points,
+        &session.apriltags);
+  }
+
+  const std::array<size_t, 2> cameras =
+      vioGroupCameras(session.sensor_group);
+  PlaybackCache cache(options.cache_dir, session.raw_path);
+  cache.prepare();
+  if (cache.timestamps()[cameras[0]] != cache.timestamps()[cameras[1]]) {
+    throw std::runtime_error(session.sensor_group +
+                             " front/back timestamps are not identical");
+  }
+  const auto& image_timestamps = cache.timestamps()[cameras[0]];
+  const std::vector<size_t> timeline =
+      buildVioTimeline(session.trajectory, image_timestamps);
+  std::cout << "Session: type=x3_mcap side=" << session.sensor_group
+            << " poses=" << session.trajectory.size()
+            << " map_points=" << session.map_points.size()
+            << " frames=" << timeline.size() << std::endl;
+  if (options.validate_only) {
+    validateVioDecode(cache, session.trajectory, cameras, timeline,
+                      options.image_scale, options.frame_cache_size,
+                      options.max_sync_delta_ms);
+    std::cout << "Map session GUI validation succeeded" << std::endl;
+    return 0;
+  }
+  VioDecodeWorker worker(cache.streamPaths(), cache.timestamps(), cameras,
+                         timeline, options.image_scale,
+                         options.frame_cache_size, cache.dualFisheyeGroups());
+  return runVioTrajectoryGui(
+      session_options, session.trajectory, smoothness, image_timestamps,
+      worker, timeline, &session.map_points, &session.apriltags);
+}
+
 }  // namespace
 
 int alignmentMain(int argc, char** argv) {
   Options options;
   CLI::App app{
-      "Visualize aligned Basalt trajectories, map points, and four X3 cameras"};
-  app.add_option("--alignment-dir", options.alignment_dir)->required();
-  app.add_option("--mcap", options.mcap_path)->required();
+      "Visualize an aligned dual map or one Basalt mapper session"};
+  app.add_option("--session", options.session_path,
+                 "Single-session manifest generated by the X3 pipeline");
+  app.add_option("--alignment-dir", options.alignment_dir);
+  app.add_option("--mcap", options.mcap_path);
   app.add_option("--sync-json", options.sync_json_path,
                  "Right/target to left/reference time synchronization JSON");
   app.add_option("--cache-dir", options.cache_dir);
@@ -3053,6 +3279,14 @@ int alignmentMain(int argc, char** argv) {
       ->check(CLI::Range(size_t(1), size_t(512)));
   app.add_option("--max-sync-delta-ms", options.max_sync_delta_ms)
       ->check(CLI::PositiveNumber);
+  app.add_option("--translation-jump-threshold-m",
+                 options.translation_jump_threshold_m)
+      ->check(CLI::PositiveNumber);
+  app.add_option("--rotation-jump-threshold-deg",
+                 options.rotation_jump_threshold_deg)
+      ->check(CLI::PositiveNumber);
+  app.add_option("--max-dt-factor", options.max_dt_factor)
+      ->check(CLI::Range(1.000001, 100.0));
   app.add_option("--video-output", options.video_output_path,
                  "MP4 output path; defaults to <alignment-dir>/map_alignment.mp4");
   app.add_option("--view-tag-ids", options.view_tag_ids,
@@ -3069,6 +3303,17 @@ int alignmentMain(int argc, char** argv) {
   }
 
   try {
+    if (!options.session_path.empty()) {
+      if (!options.alignment_dir.empty() || !options.mcap_path.empty()) {
+        throw std::runtime_error(
+            "--session cannot be combined with --alignment-dir or --mcap");
+      }
+      return runSessionMode(options);
+    }
+    if (options.alignment_dir.empty() || options.mcap_path.empty()) {
+      throw std::runtime_error(
+          "provide --session, or both --alignment-dir and --mcap");
+    }
     validateHandSkeleton();
     AlignmentData alignment = loadAlignment(fs::path(options.alignment_dir));
     const basalt::TimeSyncModel sync =
@@ -3211,8 +3456,11 @@ int vioTrajectoryMain(int argc, char** argv) {
       std::cout << "VIO trajectory GUI validation succeeded" << std::endl;
       return 0;
     }
-    return runVioTrajectoryGui(options, trajectory, smoothness, cache, cameras,
-                               timeline);
+    VioDecodeWorker worker(cache.streamPaths(), cache.timestamps(), cameras,
+                           timeline, options.image_scale,
+                           options.frame_cache_size, cache.dualFisheyeGroups());
+    return runVioTrajectoryGui(options, trajectory, smoothness,
+                               cache.timestamps()[cameras[0]], worker, timeline);
   } catch (const std::exception& error) {
     std::cerr << "VIO trajectory GUI failed: " << error.what() << std::endl;
     return 1;

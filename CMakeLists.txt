@@ -32,8 +32,13 @@ option(BASALT_BUILD_TESTS "Build the full test suite" OFF)
 option(BASALT_BUILD_X3_TESTS "Build X3-specific tests" ON)
 option(BASALT_BUILD_REALSENSE "Build RealSense T265 tools when realsense2 is available" OFF)
 
-if(NOT CXX_MARCH)
-  set(CXX_MARCH native)
+set(CXX_MARCH "x86-64" CACHE STRING "CPU architecture passed to -march")
+
+if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|amd64|AMD64)$" AND
+   NOT CXX_MARCH STREQUAL "x86-64")
+  message(FATAL_ERROR
+    "x86 builds require CXX_MARCH=x86-64 so Basalt and Eigen-based static "
+    "dependencies such as OpenGV use the same SIMD ABI (got ${CXX_MARCH}).")
 endif()
 
 if(NOT APPLE OR NOT CMAKE_SYSTEM_PROCESSOR STREQUAL "arm64")
@@ -225,6 +230,22 @@ find_package(CLI11 CONFIG REQUIRED)
 find_package(magic_enum CONFIG REQUIRED)
 find_package(nlohmann_json CONFIG REQUIRED)
 find_package(opengv CONFIG REQUIRED)
+get_filename_component(BASALT_OPENGV_INSTALL_PREFIX
+  "${opengv_DIR}/../../.." ABSOLUTE)
+set(BASALT_OPENGV_BUILD_INFO
+  "${BASALT_OPENGV_INSTALL_PREFIX}/share/basalt/opengv-build-info.txt")
+if(EXISTS "${BASALT_OPENGV_BUILD_INFO}")
+  file(STRINGS "${BASALT_OPENGV_BUILD_INFO}" BASALT_OPENGV_CPU_TARGET_LINE
+    REGEX "^cpu_target=")
+  string(REGEX REPLACE "^cpu_target=" "" BASALT_OPENGV_CPU_TARGET
+    "${BASALT_OPENGV_CPU_TARGET_LINE}")
+  if(BASALT_OPENGV_CPU_TARGET AND
+     NOT BASALT_OPENGV_CPU_TARGET STREQUAL CXX_MARCH)
+    message(FATAL_ERROR
+      "OpenGV was built for ${BASALT_OPENGV_CPU_TARGET}, but Basalt is "
+      "configured for ${CXX_MARCH}. Rebuild both with the same CPU target.")
+  endif()
+endif()
 if(NOT BASALT_X3_ONLY)
   find_package(rosbag CONFIG REQUIRED)
 endif()
@@ -676,6 +697,7 @@ install(DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/data/udev"
 if(BASALT_BUILD_MAPPER)
   set(BASALT_X3_PIPELINE_RUNTIME_TARGETS
     basalt
+    basalt_x3_export
     basalt_apriltag_cache
     basalt_vio
     basalt_mapper

@@ -264,6 +264,7 @@ int main(int argc, char** argv) {
     if (dataset_type == "x3_jpeg") {
       basalt::X3JpegIO::Options options;
       if (x3_cam_index >= 0) options.cam_indices.emplace_back(x3_cam_index);
+      options.downsample = x3_downsample;
       basalt::X3JpegIO::setOptions(options);
     } else if (dataset_type == "x3_mcap") {
       basalt::X3McapIO::Options options;

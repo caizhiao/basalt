@@ -195,6 +195,7 @@ class FrameToFrameOpticalFlow : public OpticalFlowBase {
           transform_map_1,
       Eigen::aligned_map<KeypointId, Eigen::AffineCompact2f>& transform_map_2,
       size_t target_cam_id) const {
+    static_cast<void>(target_cam_id);
     size_t num_points = transform_map_1.size();
 
     std::vector<KeypointId> ids;
@@ -234,11 +235,7 @@ class FrameToFrameOpticalFlow : public OpticalFlowBase {
                             transform_1_recovered.translation())
                                .squaredNorm();
 
-            if (dist2 < config.optical_flow_max_recovered_dist2 &&
-                !feature_mask.excludes(target_cam_id,
-                                       transform_2.translation().x(),
-                                       transform_2.translation().y(),
-                                       pyr_2.lvl(0).w, pyr_2.lvl(0).h)) {
+            if (dist2 < config.optical_flow_max_recovered_dist2) {
               result[id] = transform_2;
             }
           }

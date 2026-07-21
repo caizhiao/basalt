@@ -728,7 +728,7 @@ SegmentFitResult fitSegment(
 }
 
 void validateSmoothingOptions(const MapperTrajectorySmoothingOptions& options) {
-  const std::array<double, 9> positive_values = {
+  const std::array<double, 11> positive_values = {
       options.position_std_dev_m,
       options.rotation_std_dev_rad,
       options.keyframe_position_std_dev_m,
@@ -737,11 +737,13 @@ void validateSmoothingOptions(const MapperTrajectorySmoothingOptions& options) {
       options.angular_accel_std_dev_radps2,
       options.pose_huber_delta,
       options.accel_huber_delta,
-      options.max_dt_factor};
-  if (options.knot_interval_ns <= 0 || options.max_iterations <= 0) {
+      options.max_dt_factor,
+      options.startup_translation_jump_threshold_m,
+      options.startup_rotation_jump_threshold_deg};
+  if (options.knot_interval_ns <= 0 || options.max_iterations <= 0 ||
+      options.startup_stable_window_ns <= 0) {
     throw std::invalid_argument(
-        "Trajectory smoothing knot interval and iteration count must be "
-        "positive");
+        "Trajectory smoothing intervals and iteration count must be positive");
   }
   for (double value : positive_values) {
     if (!(value > 0.0) || !std::isfinite(value)) {
@@ -753,6 +755,65 @@ void validateSmoothingOptions(const MapperTrajectorySmoothingOptions& options) {
     throw std::invalid_argument(
         "Trajectory smoothing max_dt_factor must be greater than one");
   }
+}
+
+size_t stableStartupIndex(const PoseTrajectory& trajectory,
+                          const MapperTrajectorySmoothingOptions& options,
+                          MapperTrajectoryResamplingDiagnostics& diagnostics) {
+  diagnostics.startup_original_start_t_ns = trajectory.front().t_ns;
+  diagnostics.startup_kept_start_t_ns = trajectory.front().t_ns;
+  if (!options.startup_trimming_enabled) {
+    diagnostics.startup_trim_status = "disabled";
+    return 0;
+  }
+  if (trajectory.size() < 4 ||
+      trajectory.back().t_ns - trajectory.front().t_ns <
+          options.startup_stable_window_ns) {
+    diagnostics.startup_trim_status = "insufficient_duration";
+    return 0;
+  }
+
+  const TrajectorySmoothnessSeries smoothness =
+      analyzeTrajectorySmoothness(trajectory, options.max_dt_factor);
+  const int64_t max_gap_ns = static_cast<int64_t>(
+      std::llround(options.max_dt_factor * smoothness.nominal_dt_s * 1e9));
+  std::vector<size_t> issue_prefix(trajectory.size() + 1, 0);
+  for (size_t i = 0; i < trajectory.size(); ++i) {
+    const bool gap = i + 1 < trajectory.size() &&
+                     trajectory[i + 1].t_ns - trajectory[i].t_ns > max_gap_ns;
+    const bool jump = smoothness.valid[i] &&
+                      (smoothness.translation_residual_m[i] >
+                           options.startup_translation_jump_threshold_m ||
+                       smoothness.rotation_residual_deg[i] >
+                           options.startup_rotation_jump_threshold_deg);
+    issue_prefix[i + 1] = issue_prefix[i] + (gap || jump ? 1 : 0);
+  }
+
+  for (size_t start = 0; start < trajectory.size(); ++start) {
+    if (trajectory[start].t_ns > std::numeric_limits<int64_t>::max() -
+                                     options.startup_stable_window_ns) {
+      break;
+    }
+    const int64_t window_end_t_ns =
+        trajectory[start].t_ns + options.startup_stable_window_ns;
+    const auto window_end = std::lower_bound(
+        trajectory.begin() + static_cast<std::ptrdiff_t>(start),
+        trajectory.end(), window_end_t_ns,
+        [](const TimedPose& pose, int64_t t_ns) { return pose.t_ns < t_ns; });
+    if (window_end == trajectory.end()) break;
+    const size_t end = static_cast<size_t>(window_end - trajectory.begin());
+    if (issue_prefix[end] == issue_prefix[start]) {
+      diagnostics.startup_stable_window_found = true;
+      diagnostics.startup_trimmed_pose_count = start;
+      diagnostics.startup_kept_start_t_ns = trajectory[start].t_ns;
+      diagnostics.startup_trim_status =
+          start == 0 ? "stable_from_start" : "trimmed";
+      return start;
+    }
+  }
+
+  diagnostics.startup_trim_status = "no_stable_window";
+  return 0;
 }
 
 double medianTimeStepSeconds(const PoseTrajectory& trajectory) {
@@ -933,11 +994,18 @@ MapperTrajectoryProducts buildMapperTrajectories(
     products.image_rate = products.vio_rate;
     products.resampling.method = "source_rate";
     products.resampling.written_pose_count = products.image_rate.size();
+    products.resampling.startup_trim_status = "not_applicable_source_rate";
+    products.resampling.startup_original_start_t_ns =
+        products.image_rate.front().t_ns;
+    products.resampling.startup_kept_start_t_ns =
+        products.image_rate.front().t_ns;
     return products;
   }
 
   size_t segment_index = 0;
   products.image_rate.reserve(target_timestamps.size());
+  std::vector<bool> spline_sampled;
+  spline_sampled.reserve(target_timestamps.size());
   for (const int64_t t_ns : target_timestamps) {
     if (t_ns < recovered_trajectory.front().t_ns) {
       ++products.resampling.skipped_before_range;
@@ -968,10 +1036,12 @@ MapperTrajectoryProducts buildMapperTrajectories(
       pose.T_w_i = Sophus::SE3d(segment.spline->orientation.evaluate(t_ns),
                                 segment.spline->position.evaluate(t_ns));
       ++products.resampling.spline_sampled_pose_count;
+      spline_sampled.push_back(true);
     } else {
       pose.T_w_i = interpolateTrajectoryPose(products.vio_rate, segment.begin,
                                              segment.end, t_ns);
       ++products.resampling.se3_interpolated_pose_count;
+      spline_sampled.push_back(false);
     }
     products.image_rate.emplace_back(std::move(pose));
   }
@@ -982,6 +1052,23 @@ MapperTrajectoryProducts buildMapperTrajectories(
         "segments");
   }
   validateTrajectory(products.image_rate, "mapper image-rate trajectory");
+
+  const size_t startup_trim_count =
+      stableStartupIndex(products.image_rate, options, products.resampling);
+  if (startup_trim_count > 0) {
+    const size_t trimmed_spline_count = static_cast<size_t>(
+        std::count(spline_sampled.begin(),
+                   spline_sampled.begin() +
+                       static_cast<std::ptrdiff_t>(startup_trim_count),
+                   true));
+    products.resampling.spline_sampled_pose_count -= trimmed_spline_count;
+    products.resampling.se3_interpolated_pose_count -=
+        startup_trim_count - trimmed_spline_count;
+    products.image_rate.erase(
+        products.image_rate.begin(),
+        products.image_rate.begin() +
+            static_cast<std::ptrdiff_t>(startup_trim_count));
+  }
   products.resampling.written_pose_count = products.image_rate.size();
   if (products.resampling.spline_sampled_pose_count > 0 &&
       products.resampling.se3_interpolated_pose_count > 0) {
