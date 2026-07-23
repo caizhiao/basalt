@@ -399,6 +399,8 @@ RUN set -euxo pipefail \
 
 RUN pip install scipy py-ubjson matplotlib --no-cache-dir
 
+RUN npm install -g @openai/codex
+
 USER ${USERNAME}
 
 ENV HOME=/home/${USERNAME}

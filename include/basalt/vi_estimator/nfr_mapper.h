@@ -62,6 +62,7 @@ struct MapperApriltagObservation {
   int64_t t_ns = 0;
   size_t cam_id = 0;
   int tag_id = -1;
+  double tag_size_m = 0.0;
   std::array<Eigen::Vector2d, 4> corners_px;
   Sophus::SE3d T_c_tag;
   double init_reproj_rmse_px = 0.0;
@@ -71,6 +72,7 @@ struct MapperApriltagObservation {
 };
 
 struct MapperApriltagState {
+  double size_m = 0.0;
   Sophus::SE3d T_w_tag;
   Sophus::SE3d backup_T_w_tag;
   size_t observation_count = 0;
@@ -241,6 +243,7 @@ class NfrMapper : public ScBundleAdjustmentBase<double> {
   bool retain_raw_matches = true;
 
   Eigen::aligned_vector<MapperApriltagObservation> apriltag_observations;
+  size_t apriltag_unmapped_detection_count = 0;
   Eigen::aligned_map<int, MapperApriltagState> apriltag_states;
 
   std::shared_ptr<HashBow<256>> hash_bow_database;

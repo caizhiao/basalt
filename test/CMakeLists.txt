@@ -32,6 +32,14 @@ if(BASALT_BUILD_TESTS)
 endif()
 
 if(BASALT_BUILD_TESTS OR BASALT_BUILD_X3_TESTS)
+  add_executable(test_apriltag_size_manifest
+    src/test_apriltag_size_manifest.cpp)
+  target_link_libraries(test_apriltag_size_manifest
+    GTest::gtest GTest::gtest_main basalt apriltag)
+  target_include_directories(test_apriltag_size_manifest
+    PRIVATE ${BASALT_TEST_INCLUDE_DIRS})
+  gtest_add_tests(TARGET test_apriltag_size_manifest AUTO)
+
   add_executable(test_mapper_trajectory src/test_mapper_trajectory.cpp)
   target_link_libraries(test_mapper_trajectory
     GTest::gtest GTest::gtest_main basalt)

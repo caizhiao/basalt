@@ -3,6 +3,7 @@ import stat
 import sys
 import tempfile
 import unittest
+from dataclasses import replace
 from pathlib import Path
 
 
@@ -164,6 +165,46 @@ class X3McapDualPipelineTest(unittest.TestCase):
                 left_mapper[left_mapper_timestamps + 1],
                 str(options.output_root / "left" / "vio" / "image_timestamps_ns.txt"),
             )
+
+    def test_mixed_tag_sizes_are_shared_by_all_apriltag_stages(self):
+        with tempfile.TemporaryDirectory() as directory:
+            options = replace(
+                self.make_options(Path(directory)),
+                apriltag_tag_sizes=("100:0.25", "102:0.45"),
+            )
+            cache = pipeline.default_apriltag_cache_path(options, "left")
+            manifest = pipeline.default_apriltag_size_manifest_path(cache)
+
+            cache_command = pipeline.build_apriltag_command(
+                options, "left", cache
+            )
+            vio_command = pipeline.build_vio_command(
+                options, "left", cache, options.output_root / "left" / "vio"
+            )
+            mapper_command = pipeline.build_mapper_command(
+                options,
+                "left",
+                options.output_root / "left" / "vio",
+                apriltag_size_manifest=manifest,
+            )
+
+            self.assertEqual(cache_command.count("--tag-size"), 2)
+            self.assertIn("100:0.25", cache_command)
+            self.assertIn("102:0.45", cache_command)
+            cache_flag = cache_command.index("--tag-size-manifest")
+            self.assertEqual(cache_command[cache_flag + 1], str(manifest))
+            for command in (vio_command, mapper_command):
+                flag = command.index("--apriltag-size-manifest")
+                self.assertEqual(command[flag + 1], str(manifest))
+
+    def test_validation_rejects_duplicate_tag_size_ids(self):
+        with tempfile.TemporaryDirectory() as directory:
+            options = replace(
+                self.make_options(Path(directory)),
+                apriltag_tag_sizes=("100:0.25", "100:0.45"),
+            )
+            with self.assertRaisesRegex(pipeline.PipelineError, "duplicate IDs"):
+                pipeline.validate_options(options)
 
     def test_mapper_output_check_requires_both_trajectory_rates(self):
         filenames = (

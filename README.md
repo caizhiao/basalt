@@ -94,6 +94,20 @@ basalt_apriltag_cache \
 
 The cache is written next to the MCAP with a parameterized filename. `basalt_vio` derives and validates the same path automatically. Use `--output-path` in the cache tool and `--apriltag-cache-path` in VIO only when an explicit override is needed.
 
+For recordings containing different physical tag sizes, declare every usable tag ID explicitly:
+
+```bash
+basalt_apriltag_cache \
+  --dataset-type x3_mcap \
+  --dataset-path /path/to/recording.mcap \
+  --config-path /path/to/vio_config.json \
+  --x3-mcap-sensor-group left \
+  --tag-size 100:0.25 \
+  --tag-size 102:0.45
+```
+
+This creates `<cache>.tag_sizes.json`. The cache stage compares same-frame corner-perimeter ratios with the configured physical-size ratio and fails on a well-observed mismatch. VIO and Mapper load that manifest and use the matching side length for each ID. Once a manifest is active, detected IDs absent from it are ignored; the legacy single `vio_init_apriltag_size_m` value is used only when no manifest is supplied.
+
 ### X3 MCAP / single-INSV mapping pipeline
 
 Run AprilTag detection, VIO, mapper, and final left/right map alignment as one
@@ -101,7 +115,9 @@ fail-fast serial pipeline:
 
 ```bash
 python3 scripts/run_x3_mcap_dual_pipeline.py \
-  --dataset-path /path/to/recording.mcap
+  --dataset-path /path/to/recording.mcap \
+  --apriltag-tag-size 100:0.25 \
+  --apriltag-tag-size 102:0.45
 ```
 
 MCAP can also run only one side with `--sensor-group left` or

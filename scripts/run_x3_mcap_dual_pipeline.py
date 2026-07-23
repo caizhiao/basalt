@@ -7,6 +7,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import math
 import os
 import shlex
 import shutil
@@ -16,7 +17,7 @@ import time
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
-from typing import Callable, Dict, List, Optional, Sequence, TypeVar
+from typing import Callable, Dict, List, Optional, Sequence, Tuple, TypeVar
 
 
 T = TypeVar("T")
@@ -49,6 +50,7 @@ class PipelineOptions:
     rebuild_export_cache: bool = False
     time_reference: str = "exposure_center"
     insv_tag_size_m: float = 0.5
+    apriltag_tag_sizes: Tuple[str, ...] = ()
 
     def binary(self, name: str) -> Path:
         return self.binary_dir / name
@@ -78,6 +80,7 @@ class PipelineRecorder:
                 "dataset_type": dataset_type(options),
                 "time_reference": options.time_reference,
                 "insv_tag_size_m": options.insv_tag_size_m,
+                "apriltag_tag_sizes": list(options.apriltag_tag_sizes),
             },
             "stages": [],
             "outputs": {},
@@ -148,6 +151,24 @@ def parse_camera_order(value: str) -> str:
             "camera order must be front,back or back,front"
         )
     return ",".join(cameras)
+
+
+def parse_apriltag_tag_size(value: str) -> str:
+    parts = value.split(":")
+    if len(parts) != 2:
+        raise argparse.ArgumentTypeError("tag size must use ID:METERS")
+    try:
+        tag_id = int(parts[0])
+        size_m = float(parts[1])
+    except ValueError as error:
+        raise argparse.ArgumentTypeError(
+            "tag size must use numeric ID:METERS"
+        ) from error
+    if tag_id < 0 or not math.isfinite(size_m) or size_m <= 0.0:
+        raise argparse.ArgumentTypeError(
+            "tag ID must be non-negative and METERS must be finite and positive"
+        )
+    return f"{tag_id}:{size_m:.12g}"
 
 
 def dataset_type(options: PipelineOptions) -> str:
@@ -239,6 +260,17 @@ def require_file(path: Path, description: str) -> Path:
     return path
 
 
+def check_apriltag_outputs(
+    cache_path: Path, size_manifest_path: Optional[Path], sensor_group: str
+) -> Path:
+    require_file(cache_path, f"{sensor_group} AprilTag cache")
+    if size_manifest_path is not None:
+        require_file(
+            size_manifest_path, f"{sensor_group} AprilTag size manifest"
+        )
+    return cache_path
+
+
 def require_directory(path: Path, description: str) -> Path:
     if not path.is_dir():
         raise PipelineError(f"missing {description}: {path}")
@@ -287,6 +319,15 @@ def validate_options(options: PipelineOptions) -> None:
         raise PipelineError("--x3-time-reference must be exposure_center or frame_pts")
     if input_type == "x3_jpeg" and options.insv_tag_size_m <= 0.0:
         raise PipelineError("--insv-tag-size-m must be positive")
+    tag_ids = []
+    for spec in options.apriltag_tag_sizes:
+        try:
+            normalized = parse_apriltag_tag_size(spec)
+        except argparse.ArgumentTypeError as error:
+            raise PipelineError(str(error)) from error
+        tag_ids.append(int(normalized.split(":", 1)[0]))
+    if len(tag_ids) != len(set(tag_ids)):
+        raise PipelineError("--apriltag-tag-size contains duplicate IDs")
 
 
 def run_stage(
@@ -429,6 +470,10 @@ def default_apriltag_cache_path(
     return (options.dataset_path.parent / filename).resolve()
 
 
+def default_apriltag_size_manifest_path(cache_path: Path) -> Path:
+    return cache_path.with_suffix(".tag_sizes.json").resolve()
+
+
 def build_apriltag_command(
     options: PipelineOptions, sensor_group: str, output_path: Path,
     dataset_path: Optional[Path] = None, config_path: Optional[Path] = None,
@@ -450,6 +495,11 @@ def build_apriltag_command(
     else:
         command += ["--x3-cam-index", "-1"]
     command += ["--x3-downsample", str(options.downsample)]
+    if options.apriltag_tag_sizes:
+        manifest_path = default_apriltag_size_manifest_path(output_path)
+        for spec in options.apriltag_tag_sizes:
+            command += ["--tag-size", spec]
+        command += ["--tag-size-manifest", str(manifest_path)]
     return command
 
 
@@ -457,6 +507,7 @@ def build_vio_command(
     options: PipelineOptions, sensor_group: str, apriltag_cache: Path,
     output_base: Path, dataset_path: Optional[Path] = None,
     config_path: Optional[Path] = None,
+    apriltag_size_manifest: Optional[Path] = None,
 ) -> List[str]:
     input_type = dataset_type(options)
     data_path = dataset_path or options.dataset_path
@@ -487,12 +538,21 @@ def build_vio_command(
         "--save-trajectory", "tum",
         "--start-frame", str(options.start_frame),
     ]
+    if apriltag_size_manifest is None and options.apriltag_tag_sizes:
+        apriltag_size_manifest = default_apriltag_size_manifest_path(
+            apriltag_cache
+        )
+    if apriltag_size_manifest is not None:
+        command += [
+            "--apriltag-size-manifest", str(apriltag_size_manifest)
+        ]
     return command
 
 
 def build_mapper_command(
     options: PipelineOptions, sensor_group: str, vio_run: Path,
     config_path: Optional[Path] = None,
+    apriltag_size_manifest: Optional[Path] = None,
 ) -> List[str]:
     command = [
         str(options.binary("basalt_mapper")),
@@ -508,6 +568,10 @@ def build_mapper_command(
             "--x3-mcap-camera-order", options.camera_order,
         ]
     command += ["--map-output", str(vio_run / "mapper_map.cereal")]
+    if apriltag_size_manifest is not None:
+        command += [
+            "--apriltag-size-manifest", str(apriltag_size_manifest)
+        ]
     return command
 
 
@@ -558,6 +622,7 @@ def check_alignment_outputs(output_dir: Path) -> None:
 def write_session_manifest(
     options: PipelineOptions, group: str, run_dir: Path, vio_run: Path,
     image_dataset_path: Path, apriltag_cache: Path, effective_config: Path,
+    apriltag_size_manifest: Optional[Path] = None,
 ) -> Path:
     camera_order = (
         ["back", "front"]
@@ -583,6 +648,10 @@ def write_session_manifest(
             "trajectory": str(vio_run / "mapper_full_trajectory.txt"),
             "image_timestamps": str(vio_run / "image_timestamps_ns.txt"),
             "apriltag_cache": str(apriltag_cache),
+            "apriltag_size_manifest": (
+                str(apriltag_size_manifest)
+                if apriltag_size_manifest is not None else None
+            ),
             "effective_config": str(effective_config),
         },
     }
@@ -642,6 +711,13 @@ def run_pipeline(
             group: default_apriltag_cache_path(options, group, image_dataset_path)
             for group in groups
         }
+        size_manifest_paths: Dict[str, Optional[Path]] = {
+            group: (
+                default_apriltag_size_manifest_path(cache_paths[group])
+                if options.apriltag_tag_sizes else None
+            )
+            for group in groups
+        }
         vio_runs: Dict[str, Path] = {}
 
         for group in groups:
@@ -654,12 +730,17 @@ def run_pipeline(
                 ),
                 logs_dir / f"{stage_index:02d}_apriltag_{group}.log",
                 options.repo_root,
-                postcheck=lambda path=cache_path, side=group: require_file(
-                    path, f"{side} AprilTag cache"
+                postcheck=lambda path=cache_path, manifest=size_manifest_paths[group], side=group: check_apriltag_outputs(
+                    path, manifest, side
                 ),
             )
             stage_index += 1
             recorder.set_output(f"apriltag_{group}", cache_path)
+            if size_manifest_paths[group] is not None:
+                recorder.set_output(
+                    f"apriltag_size_manifest_{group}",
+                    size_manifest_paths[group],
+                )
 
         for group in groups:
             output_base = (run_dir / group / "vio").resolve()
@@ -668,6 +749,7 @@ def run_pipeline(
                 build_vio_command(
                     options, group, cache_paths[group], output_base,
                     image_dataset_path, effective_configs[group],
+                    size_manifest_paths[group],
                 ),
                 logs_dir / f"{stage_index:02d}_vio_{group}.log",
                 options.repo_root,
@@ -686,7 +768,8 @@ def run_pipeline(
             runner(
                 recorder, f"mapper_{group}",
                 build_mapper_command(
-                    options, group, vio_run, effective_configs[group]
+                    options, group, vio_run, effective_configs[group],
+                    size_manifest_paths[group],
                 ),
                 logs_dir / f"{stage_index:02d}_mapper_{group}.log",
                 options.repo_root,
@@ -696,6 +779,7 @@ def run_pipeline(
             session_path = write_session_manifest(
                 options, group, run_dir, vio_run, image_dataset_path,
                 cache_paths[group], effective_configs[group],
+                size_manifest_paths[group],
             )
             recorder.set_output(f"mapper_map_{group}", vio_run / "mapper_map.cereal")
             recorder.set_output(
@@ -783,6 +867,14 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--insv-tag-size-m", type=float, default=0.5,
         help="INSV AprilTag square side length in meters (default: 0.5)",
     )
+    parser.add_argument(
+        "--apriltag-tag-size", action="append", default=[],
+        type=parse_apriltag_tag_size, metavar="ID:METERS",
+        help=(
+            "Repeatable per-ID AprilTag side length; enables a shared "
+            "size manifest for cache, VIO, and Mapper"
+        ),
+    )
     parser.add_argument("--start-frame", type=int, default=800)
     return parser
 
@@ -816,6 +908,7 @@ def options_from_args(args: argparse.Namespace) -> PipelineOptions:
         rebuild_export_cache=args.rebuild_export_cache,
         time_reference=args.x3_time_reference,
         insv_tag_size_m=args.insv_tag_size_m,
+        apriltag_tag_sizes=tuple(args.apriltag_tag_size),
     )
 
 

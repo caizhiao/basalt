@@ -39,6 +39,7 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 #include <vector>
 
 #include <basalt/utils/feature_mask.h>
+#include <basalt/utils/apriltag_size_manifest.h>
 
 namespace basalt {
 
@@ -172,6 +173,8 @@ struct VioConfig {
   bool vio_init_apriltag_enabled;
   std::string vio_init_apriltag_family;
   double vio_init_apriltag_size_m;
+  // Runtime-only per-ID sizes loaded by the executable; not serialized.
+  ApriltagSizeMap apriltag_sizes_m;
   int vio_init_apriltag_min_frames;
   int vio_init_apriltag_min_obs_per_tag;
   double vio_init_apriltag_max_reproj_error_px;

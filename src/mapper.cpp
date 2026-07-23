@@ -70,6 +70,7 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 #include <basalt/utils/filesystem.h>
 #include <basalt/utils/imu_types.h>
 #include <basalt/utils/mapper_trajectory.h>
+#include <basalt/utils/apriltag_size_manifest.h>
 #include <basalt/utils/nfr.h>
 #include <basalt/utils/vis_utils.h>
 #include <basalt/vi_estimator/nfr_mapper.h>
@@ -223,6 +224,7 @@ int main(int argc, char** argv) {
   std::string cam_calib_path;
   std::string result_path;
   std::string config_path;
+  std::string apriltag_size_manifest_path;
   std::string x3_mcap_sensor_group;
   std::string x3_mcap_camera_order = "front,back";
   double trajectory_smoothing_knot_interval_ms = 50.0;
@@ -244,6 +246,8 @@ int main(int argc, char** argv) {
                  "defaults to image_timestamps_ns.txt beside --marg-data.");
 
   app.add_option("--config-path", config_path, "Path to config file.");
+  app.add_option("--apriltag-size-manifest", apriltag_size_manifest_path,
+                 "Optional per-ID AprilTag physical-size JSON.");
   app.add_option("--x3-mcap-sensor-group", x3_mcap_sensor_group,
                  "Optional X3 feature-mask sensor group: left or right.");
   app.add_option("--x3-mcap-camera-order", x3_mcap_camera_order,
@@ -384,6 +388,24 @@ int main(int argc, char** argv) {
 
   if (!config_path.empty()) {
     vio_config.load(config_path);
+  }
+
+  if (!apriltag_size_manifest_path.empty()) {
+    try {
+      const basalt::ApriltagSizeManifest manifest =
+          basalt::loadApriltagSizeManifest(apriltag_size_manifest_path);
+      vio_config.apriltag_sizes_m = manifest.tag_sizes_m;
+      std::cout << "Mapper: using per-ID AprilTag sizes from "
+                << apriltag_size_manifest_path << ":";
+      for (const auto& [id, size_m] : vio_config.apriltag_sizes_m) {
+        std::cout << " " << id << "=" << size_m << "m";
+      }
+      std::cout << std::endl;
+    } catch (const std::exception& e) {
+      std::cerr << "Mapper: unable to load AprilTag size manifest: "
+                << e.what() << std::endl;
+      return 1;
+    }
   }
 
   if (!x3_mcap_sensor_group.empty()) {

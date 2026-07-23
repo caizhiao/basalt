@@ -98,7 +98,7 @@ MapperMap createMapperMap(const std::string& session_name, NfrMapper& mapper) {
   for (const auto& [tag_id, state] : mapper.apriltag_states) {
     MapperMapApriltag tag;
     tag.id = tag_id;
-    tag.size_m = mapper.config.mapper_apriltag_size_m;
+    tag.size_m = state.size_m;
     tag.T_w_tag = state.T_w_tag;
     tag.observation_count = static_cast<uint32_t>(state.observation_count);
     tag.frame_count = static_cast<uint32_t>(state.frame_count);

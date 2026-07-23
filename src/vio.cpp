@@ -89,6 +89,7 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 #include <basalt/utils/system_utils.h>
 #include <basalt/utils/vis_utils.h>
 #include <basalt/utils/apriltag_cache.h>
+#include <basalt/utils/apriltag_size_manifest.h>
 #include <basalt/utils/filesystem.h>
 #include <basalt/utils/format.hpp>
 #include <basalt/utils/time_utils.hpp>
@@ -650,6 +651,7 @@ int main(int argc, char** argv) {
   std::string dataset_type;
   std::string config_path;
   std::string apriltag_cache_path;
+  std::string apriltag_size_manifest_path;
   std::string output_path = ".";
   std::string result_path;
   std::string trajectory_fmt;
@@ -704,6 +706,8 @@ int main(int argc, char** argv) {
   app.add_option("--apriltag-cache-path", apriltag_cache_path,
                  "Optional AprilTag detection CSV override; by default it is "
                  "derived from the dataset path and image layout.");
+  app.add_option("--apriltag-size-manifest", apriltag_size_manifest_path,
+                 "Optional per-ID AprilTag physical-size JSON.");
   app.add_option("--output-path", output_path,
                  "Base output directory for this run. A timestamped basalt_vio-* directory will be created inside it.");
   app.add_option("--result-path", result_path,
@@ -868,6 +872,24 @@ int main(int argc, char** argv) {
       vio_config.vio_init_apriltag_cache_path = discovered;
       std::cout << "Using AprilTag detection cache: " << discovered
                 << std::endl;
+    }
+  }
+
+  if (!apriltag_size_manifest_path.empty()) {
+    try {
+      const basalt::ApriltagSizeManifest manifest =
+          basalt::loadApriltagSizeManifest(apriltag_size_manifest_path);
+      vio_config.apriltag_sizes_m = manifest.tag_sizes_m;
+      std::cout << "Using per-ID AprilTag sizes from "
+                << apriltag_size_manifest_path << ":";
+      for (const auto& [id, size_m] : vio_config.apriltag_sizes_m) {
+        std::cout << " " << id << "=" << size_m << "m";
+      }
+      std::cout << std::endl;
+    } catch (const std::exception& e) {
+      std::cerr << "Unable to load AprilTag size manifest: " << e.what()
+                << std::endl;
+      return 1;
     }
   }
 

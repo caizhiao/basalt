@@ -130,6 +130,7 @@ VioConfig::VioConfig() {
   vio_init_apriltag_enabled = false;
   vio_init_apriltag_family = "tag36h11";
   vio_init_apriltag_size_m = 0.16;
+  apriltag_sizes_m.clear();
   vio_init_apriltag_min_frames = 3;
   vio_init_apriltag_min_obs_per_tag = 3;
   vio_init_apriltag_max_reproj_error_px = 3.0;

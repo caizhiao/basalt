@@ -12,6 +12,7 @@ https://gitlab.com/VladyslavUsenko/basalt.git
 #include <basalt/io/dataset_io_x3.h>
 #include <basalt/utils/apriltag.h>
 #include <basalt/utils/apriltag_cache.h>
+#include <basalt/utils/apriltag_size_manifest.h>
 #include <basalt/utils/filesystem.h>
 #include <basalt/utils/vio_config.h>
 #include <basalt/serialization/headers_serialization.h>
@@ -79,6 +80,8 @@ int main(int argc, char** argv) {
   std::string dataset_path;
   std::string dataset_type = "x3_jpeg";
   std::string output_path;
+  std::string tag_size_manifest_path;
+  std::vector<std::string> tag_size_specs;
   std::string config_path;
   std::string cam_calib_path;
   std::string x3_mcap_sensor_group;
@@ -103,6 +106,10 @@ int main(int argc, char** argv) {
       ->default_val(dataset_type);
   app.add_option("--output-path", output_path,
                  "Output CSV path. Defaults to a dataset-derived path.");
+  app.add_option("--tag-size", tag_size_specs,
+                 "Repeatable AprilTag physical size mapping ID:METERS.");
+  app.add_option("--tag-size-manifest", tag_size_manifest_path,
+                 "Output tag-size JSON; defaults beside the detection CSV.");
   app.add_option("--config-path", config_path,
                  "VIO config used for X3 MCAP automatic calibration.");
   app.add_option("--cam-calib", cam_calib_path,
@@ -149,6 +156,19 @@ int main(int argc, char** argv) {
     app.parse(argc, argv);
   } catch (const CLI::ParseError& e) {
     return app.exit(e);
+  }
+
+  basalt::ApriltagSizeMap tag_sizes_m;
+  try {
+    tag_sizes_m = basalt::parseApriltagSizeSpecs(tag_size_specs);
+  } catch (const std::exception& e) {
+    std::cerr << e.what() << std::endl;
+    return 1;
+  }
+  if (tag_sizes_m.empty() && !tag_size_manifest_path.empty()) {
+    std::cerr << "--tag-size-manifest requires at least one --tag-size"
+              << std::endl;
+    return 1;
   }
 
   if (stride == 0) {
@@ -222,6 +242,10 @@ int main(int argc, char** argv) {
                 << std::endl;
       return 1;
     }
+  }
+  if (!tag_sizes_m.empty() && tag_size_manifest_path.empty()) {
+    tag_size_manifest_path =
+        basalt::defaultApriltagSizeManifestPath(output_path);
   }
   const bool output_exists = basalt::fs::exists(output_path);
   if (output_exists && overwrite) {
@@ -563,6 +587,27 @@ int main(int argc, char** argv) {
     std::cout << "Wrote " << cache.observationCount()
               << " AprilTag detections across " << cache.frameCameraCount()
               << " frame-camera entries to " << output_path << std::endl;
+    if (!tag_sizes_m.empty()) {
+      const basalt::ApriltagSizeManifest manifest =
+          basalt::buildApriltagSizeManifest(cache, tag_sizes_m, output_path);
+      basalt::writeApriltagSizeManifest(tag_size_manifest_path, manifest);
+      for (const auto& validation : manifest.pair_validations) {
+        std::cout << "AprilTag size validation: IDs "
+                  << validation.small_tag_id << "/"
+                  << validation.large_tag_id << " shared="
+                  << validation.shared_observation_count << " expected="
+                  << validation.expected_perimeter_ratio << " observed="
+                  << validation.median_perimeter_ratio << " status="
+                  << validation.status << std::endl;
+      }
+      for (const auto& [id, count] :
+           manifest.unmapped_observation_counts) {
+        std::cout << "AprilTag size manifest: unmapped ID " << id
+                  << " detections=" << count << std::endl;
+      }
+      std::cout << "Wrote AprilTag size manifest to "
+                << tag_size_manifest_path << std::endl;
+    }
   } catch (const std::exception& e) {
     std::cerr << "Failed to build AprilTag cache: " << e.what() << std::endl;
     return 1;

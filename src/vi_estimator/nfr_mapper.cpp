@@ -35,6 +35,7 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 #include <basalt/optimization/accumulator.h>
 #include <basalt/utils/apriltag.h>
+#include <basalt/utils/apriltag_size_manifest.h>
 #include <basalt/utils/keypoints.h>
 #include <basalt/utils/nfr.h>
 #include <basalt/utils/system_utils.h>
@@ -48,6 +49,7 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 #include <cmath>
 #include <limits>
 #include <mutex>
+#include <optional>
 #include <tuple>
 
 #include <opencv2/calib3d.hpp>
@@ -485,13 +487,13 @@ void NfrMapper::optimize(int num_iterations) {
 
     double apriltag_error = 0.0;
     size_t apriltag_used = 0;
-    const auto tag_corners = makeApriltagCorners(config.mapper_apriltag_size_m);
     if (config.mapper_apriltag_enabled) {
       for (const auto& observation : apriltag_observations) {
         const auto tag_it = apriltag_states.find(observation.tag_id);
         const auto pose_it = frame_poses.find(observation.t_ns);
         if (tag_it == apriltag_states.end() || pose_it == frame_poses.end())
           continue;
+        const auto tag_corners = makeApriltagCorners(tag_it->second.size_m);
         const int pose_idx = aom.abs_order_map.at(observation.t_ns).first;
         const int tag_idx =
             static_cast<int>(apriltag_order.at(observation.tag_id));
@@ -731,6 +733,7 @@ void NfrMapper::computeRollPitch(double& roll_pitch_error) {
 void NfrMapper::reset_apriltag_detection() {
   apriltag_observations.clear();
   apriltag_states.clear();
+  apriltag_unmapped_detection_count = 0;
 }
 
 void NfrMapper::detect_apriltags_for_image(int64_t t_ns,
@@ -758,13 +761,21 @@ void NfrMapper::detect_apriltags_for_image(int64_t t_ns,
     std::vector<ApriltagDetection> detections;
     detector.detectTagQuads(*image, detections);
     for (const auto& detection : detections) {
+      const std::optional<double> tag_size_m = apriltagSizeForId(
+          config.apriltag_sizes_m, detection.id,
+          config.mapper_apriltag_size_m);
+      if (!tag_size_m) {
+        ++apriltag_unmapped_detection_count;
+        continue;
+      }
       MapperApriltagObservation observation;
       observation.t_ns = t_ns;
       observation.cam_id = cam_id;
       observation.tag_id = detection.id;
+      observation.tag_size_m = *tag_size_m;
       observation.corners_px = detection.corners;
       observation.observed_perimeter_px = detection.observed_perimeter;
-      if (!estimateApriltagPose(calib, cam_id, config.mapper_apriltag_size_m,
+      if (!estimateApriltagPose(calib, cam_id, observation.tag_size_m,
                                 observation.corners_px, observation.T_c_tag,
                                 observation.init_reproj_rmse_px) ||
           (config.mapper_apriltag_init_max_reproj_error_px > 0.0 &&
@@ -812,6 +823,7 @@ void NfrMapper::finalize_apriltag_detection() {
         });
 
     MapperApriltagState state;
+    state.size_m = best->tag_size_m;
     state.T_w_tag = frame_poses.at(best->t_ns).getPose() *
                     calib.T_i_c[best->cam_id] * best->T_c_tag;
     state.observation_count = observations.size();
@@ -820,13 +832,15 @@ void NfrMapper::finalize_apriltag_detection() {
   }
 
   std::cout << "AprilTag mapper streaming detection: accepted "
-            << apriltag_observations.size() << " active_tags "
+            << apriltag_observations.size() << " unmapped "
+            << apriltag_unmapped_detection_count << " active_tags "
             << apriltag_states.size() << std::endl;
 }
 
 void NfrMapper::detect_apriltags() {
   apriltag_observations.clear();
   apriltag_states.clear();
+  apriltag_unmapped_detection_count = 0;
   if (!config.mapper_apriltag_enabled) return;
   struct Job {
     int64_t t_ns;
@@ -835,6 +849,7 @@ void NfrMapper::detect_apriltags() {
   struct Result {
     std::vector<MapperApriltagObservation> observations;
     size_t raw = 0;
+    size_t unmapped = 0;
     size_t rejected = 0;
   };
   std::vector<Job> jobs;
@@ -877,14 +892,22 @@ void NfrMapper::detect_apriltags() {
             detector.detectTagQuads(*image, detections);
             results[i].raw = detections.size();
             for (const auto& detection : detections) {
+              const std::optional<double> tag_size_m = apriltagSizeForId(
+                  config.apriltag_sizes_m, detection.id,
+                  config.mapper_apriltag_size_m);
+              if (!tag_size_m) {
+                ++results[i].unmapped;
+                continue;
+              }
               MapperApriltagObservation obs;
               obs.t_ns = job.t_ns;
               obs.cam_id = job.cam_id;
               obs.tag_id = detection.id;
+              obs.tag_size_m = *tag_size_m;
               obs.corners_px = detection.corners;
               obs.observed_perimeter_px = detection.observed_perimeter;
               if (!estimateApriltagPose(
-                      calib, job.cam_id, config.mapper_apriltag_size_m,
+                      calib, job.cam_id, obs.tag_size_m,
                       obs.corners_px, obs.T_c_tag, obs.init_reproj_rmse_px) ||
                   (config.mapper_apriltag_init_max_reproj_error_px > 0.0 &&
                    obs.init_reproj_rmse_px >
@@ -904,10 +927,12 @@ void NfrMapper::detect_apriltags() {
   } else {
     work();
   }
-  size_t raw = 0, rejected = 0;
+  size_t raw = 0, unmapped = 0, rejected = 0;
+  apriltag_unmapped_detection_count = 0;
   std::vector<size_t> per_camera(calib.intrinsics.size(), 0);
   for (auto& result : results) {
     raw += result.raw;
+    unmapped += result.unmapped;
     rejected += result.rejected;
     for (auto& obs : result.observations) {
       ++per_camera[obs.cam_id];
@@ -936,12 +961,13 @@ void NfrMapper::detect_apriltags() {
           return a->observed_perimeter_px > b->observed_perimeter_px;
         });
     MapperApriltagState state;
+    state.size_m = best->tag_size_m;
     state.T_w_tag = frame_poses.at(best->t_ns).getPose() *
                     calib.T_i_c[best->cam_id] * best->T_c_tag;
     state.observation_count = tag_kv.second.size();
     state.frame_count = frames.size();
 
-    const auto tag_corners = makeApriltagCorners(config.mapper_apriltag_size_m);
+    const auto tag_corners = makeApriltagCorners(state.size_m);
     for (int iteration = 0; iteration < 5; ++iteration) {
       Sophus::Matrix6d H = Sophus::Matrix6d::Zero();
       Sophus::Vector6d b = Sophus::Vector6d::Zero();
@@ -976,13 +1002,14 @@ void NfrMapper::detect_apriltags() {
     }
     apriltag_states.emplace(tag_kv.first, std::move(state));
   }
+  apriltag_unmapped_detection_count = unmapped;
   const double elapsed = std::chrono::duration_cast<std::chrono::microseconds>(
                              std::chrono::high_resolution_clock::now() - start)
                              .count() *
                          1e-6;
   std::cout << "AprilTag mapper detection: jobs " << jobs.size() << " raw "
             << raw << " accepted " << apriltag_observations.size()
-            << " rejected " << rejected << " active_tags "
+            << " unmapped " << unmapped << " rejected " << rejected << " active_tags "
             << apriltag_states.size() << " time " << elapsed << "s";
   for (size_t cam = 0; cam < per_camera.size(); ++cam)
     std::cout << " cam" << cam << "=" << per_camera[cam];
@@ -992,13 +1019,13 @@ void NfrMapper::detect_apriltags() {
 double NfrMapper::computeApriltagError(size_t* used_observations) const {
   if (used_observations) *used_observations = 0;
   if (!config.mapper_apriltag_enabled || apriltag_states.empty()) return 0.0;
-  const auto corners_tag = makeApriltagCorners(config.mapper_apriltag_size_m);
   double error = 0.0;
   for (const auto& obs : apriltag_observations) {
     const auto tag_it = apriltag_states.find(obs.tag_id);
     const auto pose_it = frame_poses.find(obs.t_ns);
     if (tag_it == apriltag_states.end() || pose_it == frame_poses.end())
       continue;
+    const auto corners_tag = makeApriltagCorners(tag_it->second.size_m);
     std::array<Eigen::Vector2d, 4> residuals;
     bool valid = true;
     for (int corner = 0; corner < 4; ++corner) {

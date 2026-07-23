@@ -39,6 +39,7 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 #include <basalt/optimization/accumulator.h>
 #include <basalt/utils/apriltag.h>
 #include <basalt/utils/apriltag_cache.h>
+#include <basalt/utils/apriltag_size_manifest.h>
 #include <basalt/utils/assert.h>
 #include <basalt/utils/ba_utils.h>
 #include <basalt/utils/keypoints.h>
@@ -338,7 +339,8 @@ template <class Scalar_>
 void SqrtKeypointVioEstimator<Scalar_>::detectInitApriltags(
     const OpticalFlowResult::Ptr& frame) {
   if (!config.vio_init_apriltag_enabled || !frame || !frame->input_images ||
-      config.vio_init_apriltag_size_m <= 0.0 ||
+      (config.apriltag_sizes_m.empty() &&
+       config.vio_init_apriltag_size_m <= 0.0) ||
       config.vio_init_apriltag_family != "tag36h11") {
     return;
   }
@@ -390,6 +392,13 @@ void SqrtKeypointVioEstimator<Scalar_>::detectInitApriltags(
     local_stats.detections += detections.size();
 
     for (const ApriltagDetection& detection : detections) {
+      const std::optional<double> tag_size_m = basalt::apriltagSizeForId(
+          config.apriltag_sizes_m, detection.id,
+          config.vio_init_apriltag_size_m);
+      if (!tag_size_m) {
+        ++local_stats.unmapped;
+        continue;
+      }
       std::array<Vec2, 4> corners_px;
       bool unproject_ok = true;
       for (int i = 0; i < 4; ++i) {
@@ -409,8 +418,8 @@ void SqrtKeypointVioEstimator<Scalar_>::detectInitApriltags(
 
       SE3 T_c_tag;
       double rmse = 0.0;
-      if (!estimateApriltagT_c_tagFromCorners(cam_id, corners_px, T_c_tag,
-                                              rmse)) {
+      if (!estimateApriltagT_c_tagFromCorners(cam_id, *tag_size_m, corners_px,
+                                              T_c_tag, rmse)) {
         ++local_stats.pnp_failed;
         continue;
       }
@@ -423,6 +432,7 @@ void SqrtKeypointVioEstimator<Scalar_>::detectInitApriltags(
       obs.t_ns = frame->t_ns;
       obs.cam_id = cam_id;
       obs.tag_id = detection.id;
+      obs.tag_size_m = *tag_size_m;
       obs.T_c_tag = T_c_tag;
       obs.reprojection_rmse_px = rmse;
       obs.corners_px = corners_px;
@@ -435,6 +445,7 @@ void SqrtKeypointVioEstimator<Scalar_>::detectInitApriltags(
   auto& stats = init_apriltag_detection_stats;
   stats.cache_hits += local_stats.cache_hits;
   stats.detections += local_stats.detections;
+  stats.unmapped += local_stats.unmapped;
   stats.unproject_failed += local_stats.unproject_failed;
   stats.pnp_failed += local_stats.pnp_failed;
   stats.projection_failed += local_stats.projection_failed;
@@ -460,7 +471,8 @@ void SqrtKeypointVioEstimator<Scalar_>::detectInitApriltags(
     }
     std::cout << "AprilTag init diagnostics: t_ns " << frame->t_ns
               << " cache_hits " << stats.cache_hits << " detections "
-              << stats.detections << " unproject_failed "
+              << stats.detections << " unmapped " << stats.unmapped
+              << " unproject_failed "
               << stats.unproject_failed << " pnp_failed " << stats.pnp_failed
               << " projection_failed " << stats.projection_failed
               << " rmse_rejected " << stats.rmse_rejected << " accepted_total "
@@ -489,15 +501,16 @@ void SqrtKeypointVioEstimator<Scalar_>::buildApriltagLocalMap(
   apriltag_localmap_observations.clear();
   apriltag_localmap_pose_last_log_t_ns = 0;
 
-  if (!config.vio_apriltag_localmap_enabled || !apriltag_result.accepted ||
-      config.vio_init_apriltag_size_m <= 0.0) {
+  if (!config.vio_apriltag_localmap_enabled || !apriltag_result.accepted) {
     return;
   }
 
-  const auto object_points =
-      makeApriltagObjectPoints(config.vio_init_apriltag_size_m);
   for (const auto& kv : apriltag_result.T_w_tag_by_id) {
     const int tag_id = kv.first;
+    const std::optional<double> tag_size_m = basalt::apriltagSizeForId(
+        config.apriltag_sizes_m, tag_id, config.vio_init_apriltag_size_m);
+    if (!tag_size_m) continue;
+    const auto object_points = makeApriltagObjectPoints(*tag_size_m);
     const SE3& T_w_tag = kv.second;
     apriltag_localmap_tag_poses[tag_id] = T_w_tag;
     for (int corner_idx = 0; corner_idx < 4; corner_idx++) {
@@ -535,12 +548,17 @@ void SqrtKeypointVioEstimator<Scalar_>::writeApriltagLocalMapDebugCsv() const {
   std::ofstream os(path);
   if (!os.is_open()) return;
 
-  os << "tag_id,corner_idx,x_w,y_w,z_w\n";
+  os << "tag_id,tag_size_m,corner_idx,x_w,y_w,z_w\n";
   os << std::setprecision(17);
   for (const auto& kv : apriltag_localmap_corners) {
     const ApriltagLocalMapCorner& corner = kv.second;
-    os << corner.tag_id << ',' << corner.corner_idx << ',' << corner.p_w.x()
-       << ',' << corner.p_w.y() << ',' << corner.p_w.z() << "\n";
+    const std::optional<double> tag_size_m = basalt::apriltagSizeForId(
+        config.apriltag_sizes_m, corner.tag_id,
+        config.vio_init_apriltag_size_m);
+    if (!tag_size_m) continue;
+    os << corner.tag_id << ',' << *tag_size_m << ','
+       << corner.corner_idx << ',' << corner.p_w.x() << ','
+       << corner.p_w.y() << ',' << corner.p_w.z() << "\n";
   }
 }
 
@@ -587,12 +605,16 @@ void SqrtKeypointVioEstimator<Scalar_>::appendApriltagLocalMapObservations(
             detection.corners[corner_idx].template cast<Scalar>();
       }
       if (!has_localmap_corner) continue;
+      const std::optional<double> tag_size_m = basalt::apriltagSizeForId(
+          config.apriltag_sizes_m, detection.id,
+          config.vio_init_apriltag_size_m);
+      if (!tag_size_m) continue;
 
       if (pnp_rmse_gate_enabled) {
         SE3 T_c_tag_pnp;
         double pnp_rmse_px = 0.0;
-        if (!estimateApriltagT_c_tagFromCorners(cam_id, corners_px, T_c_tag_pnp,
-                                                pnp_rmse_px)) {
+        if (!estimateApriltagT_c_tagFromCorners(
+                cam_id, *tag_size_m, corners_px, T_c_tag_pnp, pnp_rmse_px)) {
           pnp_failed++;
           continue;
         }
@@ -912,19 +934,19 @@ SqrtKeypointVioEstimator<Scalar_>::computeApriltagLocalMapModelCostChange(
 
 template <class Scalar_>
 bool SqrtKeypointVioEstimator<Scalar_>::estimateApriltagT_c_tagFromCorners(
-    size_t cam_id, const std::array<Vec2, 4>& corners_px, SE3& T_c_tag,
+    size_t cam_id, double tag_size_m,
+    const std::array<Vec2, 4>& corners_px, SE3& T_c_tag,
     double& reprojection_rmse_px, double* normalized_rmse,
     int* solution_count, int* best_solution_idx) const {
   if (normalized_rmse) *normalized_rmse = 0.0;
   if (solution_count) *solution_count = 0;
   if (best_solution_idx) *best_solution_idx = -1;
-  if (cam_id >= calib.intrinsics.size() ||
-      config.vio_init_apriltag_size_m <= 0.0) {
+  if (cam_id >= calib.intrinsics.size() || !std::isfinite(tag_size_m) ||
+      !(tag_size_m > 0.0)) {
     return false;
   }
 
-  const auto object_points =
-      makeApriltagObjectPoints(config.vio_init_apriltag_size_m);
+  const auto object_points = makeApriltagObjectPoints(tag_size_m);
   std::vector<cv::Point3d> obj;
   std::vector<cv::Point2d> img;
   obj.reserve(4);
@@ -1095,13 +1117,20 @@ void SqrtKeypointVioEstimator<Scalar_>::updateApriltagLocalMapPoseDiagnostics(
         continue;
       }
 
+      const std::optional<double> tag_size_m = basalt::apriltagSizeForId(
+          config.apriltag_sizes_m, tag_id, config.vio_init_apriltag_size_m);
+      if (!tag_size_m) {
+        diag.pnp_failed++;
+        continue;
+      }
+
       SE3 T_c_tag_pnp;
       double pnp_rmse_px = 0.0;
       double pnp_norm_rmse = 0.0;
       int pnp_solution_count = 0;
       int pnp_best_solution_idx = -1;
       if (!estimateApriltagT_c_tagFromCorners(
-              cam_id, item.corners, T_c_tag_pnp, pnp_rmse_px,
+              cam_id, *tag_size_m, item.corners, T_c_tag_pnp, pnp_rmse_px,
               &pnp_norm_rmse, &pnp_solution_count, &pnp_best_solution_idx)) {
         diag.pnp_failed++;
         continue;

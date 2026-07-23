@@ -364,6 +364,7 @@ class SqrtKeypointVioEstimator : public VioEstimatorBase,
     int64_t t_ns = 0;
     size_t cam_id = 0;
     int tag_id = -1;
+    double tag_size_m = 0.0;
     std::array<Vec2, 4> corners_px;
     SE3 T_c_tag = SE3();
     double reprojection_rmse_px = 0.0;
@@ -385,6 +386,7 @@ class SqrtKeypointVioEstimator : public VioEstimatorBase,
   struct InitApriltagDetectionStats {
     size_t cache_hits = 0;
     size_t detections = 0;
+    size_t unmapped = 0;
     size_t unproject_failed = 0;
     size_t pnp_failed = 0;
     size_t projection_failed = 0;
@@ -487,7 +489,8 @@ class SqrtKeypointVioEstimator : public VioEstimatorBase,
   Scalar computeApriltagLocalMapModelCostChange(
       const ApriltagLocalMapLinearization& lin, const VecX& inc) const;
   bool estimateApriltagT_c_tagFromCorners(
-      size_t cam_id, const std::array<Vec2, 4>& corners_px, SE3& T_c_tag,
+      size_t cam_id, double tag_size_m,
+      const std::array<Vec2, 4>& corners_px, SE3& T_c_tag,
       double& reprojection_rmse_px, double* normalized_rmse = nullptr,
       int* solution_count = nullptr, int* best_solution_idx = nullptr) const;
   void computeApriltagCornerVisualization(
