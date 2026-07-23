@@ -656,6 +656,8 @@ int main(int argc, char** argv) {
   std::string result_path;
   std::string trajectory_fmt;
   bool trajectory_groundtruth = false;
+  std::string marg_image_format = "raw";
+  int marg_jpeg_quality = 95;
   int num_threads = 0;
   bool use_imu = true;
   bool use_double = false;
@@ -700,6 +702,10 @@ int main(int argc, char** argv) {
 
   app.add_option("--marg-data", marg_data_path,
                  "Path to folder where marginalization data will be stored.");
+  app.add_option("--marg-image-format", marg_image_format,
+                 "Marginalization image format: raw or jpeg.");
+  app.add_option("--marg-jpeg-quality", marg_jpeg_quality,
+                 "JPEG quality in [1, 100] for compressed marg-data images.");
 
   app.add_option("--print-queue", print_queue, "Print queue.");
   app.add_option("--config-path", config_path, "Path to config file.");
@@ -779,6 +785,14 @@ int main(int argc, char** argv) {
 
   if (x3_downsample < 1) {
     std::cerr << "--x3-downsample must be >= 1" << std::endl;
+    return 1;
+  }
+  if (marg_image_format != "raw" && marg_image_format != "jpeg") {
+    std::cerr << "--marg-image-format must be raw or jpeg" << std::endl;
+    return 1;
+  }
+  if (marg_jpeg_quality < 1 || marg_jpeg_quality > 100) {
+    std::cerr << "--marg-jpeg-quality must be in [1, 100]" << std::endl;
     return 1;
   }
 
@@ -1288,7 +1302,18 @@ int main(int argc, char** argv) {
   basalt::MargDataSaver::Ptr marg_data_saver;
 
   if (!marg_data_path.empty()) {
-    marg_data_saver.reset(new basalt::MargDataSaver(marg_data_path));
+    basalt::MargDataSaverOptions marg_data_options;
+    marg_data_options.image_encoding =
+        marg_image_format == "jpeg" ? basalt::MargDataImageEncoding::Jpeg
+                                    : basalt::MargDataImageEncoding::RawCereal;
+    marg_data_options.jpeg_quality = marg_jpeg_quality;
+    std::cout << "Marg-data image format: " << marg_image_format;
+    if (marg_image_format == "jpeg") {
+      std::cout << " quality=" << marg_jpeg_quality;
+    }
+    std::cout << std::endl;
+    marg_data_saver.reset(
+        new basalt::MargDataSaver(marg_data_path, marg_data_options));
     vio->out_marg_queue = &marg_data_saver->in_marg_queue;
 
     // Save gt.

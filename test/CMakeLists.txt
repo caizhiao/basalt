@@ -79,6 +79,14 @@ if(BASALT_BUILD_TESTS OR BASALT_BUILD_X3_TESTS)
     PRIVATE ${BASALT_TEST_INCLUDE_DIRS})
   gtest_add_tests(TARGET test_feature_mask AUTO)
 
+  add_executable(test_marg_data_io
+    src/test_marg_data_io.cpp)
+  target_link_libraries(test_marg_data_io
+    GTest::gtest GTest::gtest_main basalt)
+  target_include_directories(test_marg_data_io
+    PRIVATE ${BASALT_TEST_INCLUDE_DIRS})
+  gtest_add_tests(TARGET test_marg_data_io AUTO)
+
   add_executable(test_trajectory_smoothness src/test_trajectory_smoothness.cpp)
   target_link_libraries(test_trajectory_smoothness
     GTest::gtest GTest::gtest_main basalt)

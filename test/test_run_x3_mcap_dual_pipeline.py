@@ -145,6 +145,10 @@ class X3McapDualPipelineTest(unittest.TestCase):
             self.assertEqual(left[left_cache_arg + 1], str(left_cache))
             self.assertEqual(right[right_cache_arg + 1], str(right_cache))
             self.assertIn("100", left)
+            marg_format = left.index("--marg-image-format")
+            marg_quality = left.index("--marg-jpeg-quality")
+            self.assertEqual(left[marg_format + 1], "jpeg")
+            self.assertEqual(left[marg_quality + 1], "95")
 
             left_mapper = pipeline.build_mapper_command(
                 options, "left", options.output_root / "left" / "vio"
@@ -204,6 +208,14 @@ class X3McapDualPipelineTest(unittest.TestCase):
                 apriltag_tag_sizes=("100:0.25", "100:0.45"),
             )
             with self.assertRaisesRegex(pipeline.PipelineError, "duplicate IDs"):
+                pipeline.validate_options(options)
+
+    def test_validation_rejects_invalid_marg_jpeg_quality(self):
+        with tempfile.TemporaryDirectory() as directory:
+            options = replace(
+                self.make_options(Path(directory)), marg_jpeg_quality=101
+            )
+            with self.assertRaisesRegex(pipeline.PipelineError, "quality"):
                 pipeline.validate_options(options)
 
     def test_mapper_output_check_requires_both_trajectory_rates(self):
@@ -310,6 +322,8 @@ class X3McapDualPipelineTest(unittest.TestCase):
                 (run_dir / "pipeline_summary.json").read_text(encoding="utf-8")
             )
             self.assertEqual(summary["status"], "succeeded")
+            self.assertEqual(summary["parameters"]["marg_image_format"], "jpeg")
+            self.assertEqual(summary["parameters"]["marg_jpeg_quality"], 95)
 
     def test_insv_requires_explicit_single_side(self):
         with tempfile.TemporaryDirectory() as directory:

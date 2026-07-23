@@ -129,6 +129,14 @@ python3 scripts/run_x3_mcap_dual_pipeline.py \
   --sensor-group left
 ```
 
+The X3 pipeline stores the two keyframe images in each `marg-data/images/*.cereal`
+record as grayscale JPEG at quality 95 by default. Current mapper and feature-mask
+tools auto-detect both these versioned records and legacy raw cereal records. Use
+`--marg-image-format raw` to retain the legacy representation, or
+`--marg-jpeg-quality 1..100` to change the JPEG quality. Direct `basalt_vio`
+invocations continue to default to `raw` unless `--marg-image-format jpeg` is
+provided explicitly.
+
 For INSV, the exporter uses the same centered calibration crop, KB4 fitting
 parameters, physical camera order (`cam0=back`, `cam1=front`), IMU noise, and
 `T_imu_cam` camera-to-IMU convention as the MCAP path. INSV runs disable

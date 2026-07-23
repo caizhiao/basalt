@@ -41,11 +41,22 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 namespace basalt {
 
+enum class MargDataImageEncoding {
+  RawCereal,
+  Jpeg,
+};
+
+struct MargDataSaverOptions {
+  MargDataImageEncoding image_encoding = MargDataImageEncoding::RawCereal;
+  int jpeg_quality = 95;
+};
+
 class MargDataSaver {
  public:
   using Ptr = std::shared_ptr<MargDataSaver>;
 
   MargDataSaver(const std::string& path);
+  MargDataSaver(const std::string& path, const MargDataSaverOptions& options);
   ~MargDataSaver() {
     saving_thread->join();
     saving_img_thread->join();

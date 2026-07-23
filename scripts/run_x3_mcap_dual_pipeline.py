@@ -51,6 +51,8 @@ class PipelineOptions:
     time_reference: str = "exposure_center"
     insv_tag_size_m: float = 0.5
     apriltag_tag_sizes: Tuple[str, ...] = ()
+    marg_image_format: str = "jpeg"
+    marg_jpeg_quality: int = 95
 
     def binary(self, name: str) -> Path:
         return self.binary_dir / name
@@ -81,6 +83,8 @@ class PipelineRecorder:
                 "time_reference": options.time_reference,
                 "insv_tag_size_m": options.insv_tag_size_m,
                 "apriltag_tag_sizes": list(options.apriltag_tag_sizes),
+                "marg_image_format": options.marg_image_format,
+                "marg_jpeg_quality": options.marg_jpeg_quality,
             },
             "stages": [],
             "outputs": {},
@@ -315,6 +319,10 @@ def validate_options(options: PipelineOptions) -> None:
         raise PipelineError("--x3-downsample must be at least 1")
     if options.start_frame < 0:
         raise PipelineError("--start-frame must be non-negative")
+    if options.marg_image_format not in ("raw", "jpeg"):
+        raise PipelineError("--marg-image-format must be raw or jpeg")
+    if not 1 <= options.marg_jpeg_quality <= 100:
+        raise PipelineError("--marg-jpeg-quality must be in [1, 100]")
     if options.time_reference not in ("exposure_center", "frame_pts"):
         raise PipelineError("--x3-time-reference must be exposure_center or frame_pts")
     if input_type == "x3_jpeg" and options.insv_tag_size_m <= 0.0:
@@ -535,6 +543,8 @@ def build_vio_command(
     command += [
         "--x3-downsample", str(options.downsample),
         "--marg-data", "marg-data",
+        "--marg-image-format", options.marg_image_format,
+        "--marg-jpeg-quality", str(options.marg_jpeg_quality),
         "--save-trajectory", "tum",
         "--start-frame", str(options.start_frame),
     ]
@@ -852,6 +862,14 @@ def build_arg_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--x3-downsample", type=int, default=2)
     parser.add_argument(
+        "--marg-image-format", choices=("raw", "jpeg"), default="jpeg",
+        help="Marg-data keyframe image encoding (default: jpeg)",
+    )
+    parser.add_argument(
+        "--marg-jpeg-quality", type=int, default=95,
+        help="JPEG quality for compressed marg-data images (default: 95)",
+    )
+    parser.add_argument(
         "--x3-export-cache-root", type=Path,
         help="Persistent INSV JPEG export cache root",
     )
@@ -909,6 +927,8 @@ def options_from_args(args: argparse.Namespace) -> PipelineOptions:
         time_reference=args.x3_time_reference,
         insv_tag_size_m=args.insv_tag_size_m,
         apriltag_tag_sizes=tuple(args.apriltag_tag_size),
+        marg_image_format=args.marg_image_format,
+        marg_jpeg_quality=args.marg_jpeg_quality,
     )
 
 

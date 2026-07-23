@@ -35,12 +35,156 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 #include <basalt/io/marg_data_io.h>
 
+#include <array>
+#include <limits>
+#include <stdexcept>
+
 #include <basalt/serialization/headers_serialization.h>
 #include <basalt/utils/filesystem.h>
 
+#include <opencv2/imgcodecs.hpp>
+
 namespace basalt {
 
-MargDataSaver::MargDataSaver(const std::string& path) {
+namespace {
+
+constexpr std::array<char, 8> kJpegRecordMagic = {'B', 'A', 'S', 'A',
+                                                  'L', 'T', 'J', '1'};
+
+struct JpegImageRecord {
+  size_t width = 0;
+  size_t height = 0;
+  std::vector<uint8_t> bytes;
+
+  template <class Archive>
+  void serialize(Archive& archive) {
+    archive(width, height, bytes);
+  }
+};
+
+struct JpegOpticalFlowRecord {
+  OpticalFlowResult::Ptr metadata;
+  std::vector<JpegImageRecord> images;
+
+  template <class Archive>
+  void serialize(Archive& archive) {
+    archive(metadata, images);
+  }
+};
+
+JpegOpticalFlowRecord encodeJpegRecord(const OpticalFlowResult::Ptr& data,
+                                       int jpeg_quality) {
+  if (!data) throw std::runtime_error("cannot encode null optical flow data");
+
+  JpegOpticalFlowRecord record;
+  record.metadata = std::make_shared<OpticalFlowResult>(*data);
+  if (!data->input_images) return record;
+
+  record.metadata->input_images =
+      std::make_shared<OpticalFlowInput>(*data->input_images);
+  record.images.resize(data->input_images->img_data.size());
+
+  const std::vector<int> parameters = {cv::IMWRITE_JPEG_QUALITY, jpeg_quality};
+  for (size_t cam_id = 0; cam_id < data->input_images->img_data.size();
+       ++cam_id) {
+    const auto& input_image = data->input_images->img_data[cam_id].img;
+    record.metadata->input_images->img_data[cam_id].img.reset();
+    if (!input_image) continue;
+    if (input_image->w > static_cast<size_t>(std::numeric_limits<int>::max()) ||
+        input_image->h > static_cast<size_t>(std::numeric_limits<int>::max())) {
+      throw std::runtime_error(
+          "marg-data image dimensions exceed OpenCV limits");
+    }
+
+    JpegImageRecord& encoded = record.images[cam_id];
+    encoded.width = input_image->w;
+    encoded.height = input_image->h;
+    cv::Mat image(static_cast<int>(encoded.height),
+                  static_cast<int>(encoded.width), CV_8UC1);
+    for (size_t i = 0; i < encoded.width * encoded.height; ++i) {
+      image.data[i] = static_cast<uint8_t>(input_image->ptr[i] >> 8);
+    }
+    if (!cv::imencode(".jpg", image, encoded.bytes, parameters)) {
+      throw std::runtime_error("OpenCV failed to encode marg-data JPEG");
+    }
+  }
+  return record;
+}
+
+OpticalFlowResult::Ptr decodeJpegRecord(JpegOpticalFlowRecord& record) {
+  if (!record.metadata) {
+    throw std::runtime_error("JPEG marg-data record has no metadata");
+  }
+  if (!record.metadata->input_images) {
+    if (!record.images.empty()) {
+      throw std::runtime_error(
+          "JPEG marg-data record has images but no optical flow input");
+    }
+    return record.metadata;
+  }
+  if (record.images.size() != record.metadata->input_images->img_data.size()) {
+    throw std::runtime_error("JPEG marg-data camera count mismatch");
+  }
+
+  for (size_t cam_id = 0; cam_id < record.images.size(); ++cam_id) {
+    const JpegImageRecord& encoded = record.images[cam_id];
+    if (encoded.bytes.empty()) {
+      if (encoded.width != 0 || encoded.height != 0) {
+        throw std::runtime_error("empty JPEG marg-data image has dimensions");
+      }
+      continue;
+    }
+    if (encoded.width == 0 || encoded.height == 0 ||
+        encoded.width > static_cast<size_t>(std::numeric_limits<int>::max()) ||
+        encoded.height > static_cast<size_t>(std::numeric_limits<int>::max())) {
+      throw std::runtime_error("invalid JPEG marg-data image dimensions");
+    }
+
+    const cv::Mat image = cv::imdecode(encoded.bytes, cv::IMREAD_GRAYSCALE);
+    if (image.empty() || image.type() != CV_8UC1 ||
+        image.cols != static_cast<int>(encoded.width) ||
+        image.rows != static_cast<int>(encoded.height)) {
+      throw std::runtime_error("failed to decode JPEG marg-data image");
+    }
+
+    auto decoded =
+        std::make_shared<ManagedImage<uint16_t>>(encoded.width, encoded.height);
+    for (size_t i = 0; i < encoded.width * encoded.height; ++i) {
+      decoded->ptr[i] = static_cast<uint16_t>(image.data[i]) << 8;
+    }
+    record.metadata->input_images->img_data[cam_id].img = std::move(decoded);
+  }
+  return record.metadata;
+}
+
+void saveOpticalFlowResult(const std::string& path,
+                           const OpticalFlowResult::Ptr& data,
+                           const MargDataSaverOptions& options) {
+  std::ofstream stream(path, std::ios::binary);
+  if (!stream.is_open()) {
+    throw std::runtime_error("failed to open marg-data image output " + path);
+  }
+  if (options.image_encoding == MargDataImageEncoding::Jpeg) {
+    stream.write(kJpegRecordMagic.data(), kJpegRecordMagic.size());
+    JpegOpticalFlowRecord record = encodeJpegRecord(data, options.jpeg_quality);
+    cereal::BinaryOutputArchive archive(stream);
+    archive(record);
+  } else {
+    cereal::BinaryOutputArchive archive(stream);
+    archive(data);
+  }
+}
+
+}  // namespace
+
+MargDataSaver::MargDataSaver(const std::string& path)
+    : MargDataSaver(path, MargDataSaverOptions()) {}
+
+MargDataSaver::MargDataSaver(const std::string& path,
+                             const MargDataSaverOptions& options) {
+  if (options.jpeg_quality < 1 || options.jpeg_quality > 100) {
+    throw std::invalid_argument("marg-data JPEG quality must be in [1, 100]");
+  }
   fs::remove_all(path);
   fs::create_directory(path);
 
@@ -87,21 +231,16 @@ MargDataSaver::MargDataSaver(const std::string& path) {
     std::cout << "Finished MargDataSaver" << std::endl;
   };
 
-  auto save_image_func = [&, img_path]() {
+  auto save_image_func = [&, img_path, options]() {
     basalt::OpticalFlowResult::Ptr data;
 
     while (true) {
       save_image_queue.pop(data);
 
       if (data.get()) {
-        std::string p = img_path + "/" + std::to_string(data->t_ns) + ".cereal";
-        std::ofstream os(p, std::ios::binary);
-
-        {
-          cereal::BinaryOutputArchive archive(os);
-          archive(data);
-        }
-        os.close();
+        const std::string p =
+            img_path + "/" + std::to_string(data->t_ns) + ".cereal";
+        saveOpticalFlowResult(p, data, options);
       } else {
         break;
       }
@@ -115,14 +254,30 @@ MargDataSaver::MargDataSaver(const std::string& path) {
 }  // namespace basalt
 
 OpticalFlowResult::Ptr loadOpticalFlowResult(const std::string& path) {
-  OpticalFlowResult::Ptr data;
   std::ifstream stream(path, std::ios::binary);
   if (!stream.is_open()) return nullptr;
-  {
+
+  try {
+    std::array<char, kJpegRecordMagic.size()> magic{};
+    stream.read(magic.data(), magic.size());
+    if (stream.gcount() == static_cast<std::streamsize>(magic.size()) &&
+        magic == kJpegRecordMagic) {
+      JpegOpticalFlowRecord record;
+      cereal::BinaryInputArchive archive(stream);
+      archive(record);
+      return decodeJpegRecord(record);
+    }
+
+    stream.clear();
+    stream.seekg(0);
+    OpticalFlowResult::Ptr data;
     cereal::BinaryInputArchive archive(stream);
     archive(data);
+    return data;
+  } catch (const std::exception& error) {
+    throw std::runtime_error("failed to load marg-data image " + path + ": " +
+                             error.what());
   }
-  return data;
 }
 
 MargDataLoader::MargDataLoader() : out_marg_queue(nullptr) {}
@@ -138,13 +293,12 @@ void MargDataLoader::start(const std::string& path, bool attach_images) {
 
     if (attach_images) {
       for (const auto& entry : fs::directory_iterator(img_path)) {
-        OpticalFlowResult::Ptr data;
-        std::ifstream is(entry.path(), std::ios::binary);
-        {
-          cereal::BinaryInputArchive archive(is);
-          archive(data);
+        OpticalFlowResult::Ptr data =
+            loadOpticalFlowResult(entry.path().string());
+        if (!data) {
+          throw std::runtime_error("failed to open marg-data image " +
+                                   entry.path().string());
         }
-        is.close();
         opt_flow_res[data->t_ns] = data;
       }
     }
