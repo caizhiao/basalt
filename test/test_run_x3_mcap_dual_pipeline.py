@@ -5,6 +5,7 @@ import tempfile
 import unittest
 from dataclasses import replace
 from pathlib import Path
+from unittest import mock
 
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
@@ -201,6 +202,7 @@ class X3McapDualPipelineTest(unittest.TestCase):
             self.assertEqual(cache_command.count("--tag-size"), 2)
             self.assertIn("100:0.25", cache_command)
             self.assertIn("102:0.45", cache_command)
+            self.assertEqual(cache_command.count("--tag-size-manifest"), 1)
             cache_flag = cache_command.index("--tag-size-manifest")
             self.assertEqual(cache_command[cache_flag + 1], str(manifest))
             for command in (vio_command, mapper_command):
@@ -359,6 +361,85 @@ class X3McapDualPipelineTest(unittest.TestCase):
             self.assertIn(
                 "mapper_apriltag_diagnostics_csv_right", summary["outputs"]
             )
+
+    def test_detects_three_complete_sensor_groups(self):
+        topics = ["/tf_static"]
+        for group in pipeline.SENSOR_GROUPS:
+            namespace = pipeline.sensor_namespace(group)
+            topics.extend(
+                [
+                    f"/{namespace}/imu_data",
+                    f"/{namespace}/camera/dual_fisheye/h264",
+                    f"/{namespace}/camera_back/camera_info",
+                    f"/{namespace}/camera_front/camera_info",
+                ]
+            )
+        with mock.patch.object(
+            pipeline, "_read_mcap_channels", return_value=topics
+        ):
+            self.assertEqual(
+                pipeline.detect_mcap_sensor_groups(Path("recording.mcap")),
+                ["left", "head", "right"],
+            )
+
+    def test_three_group_pipeline_uses_head_multi_alignment(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            options = replace(
+                self.make_options(root),
+                sensor_group="auto",
+                alignment_reference="head",
+            )
+            stage_names = []
+            alignment_command = []
+
+            def fake_runner(recorder, name, command, log_path, cwd, postcheck=None):
+                del recorder, log_path, cwd, postcheck
+                stage_names.append(name)
+                if name.startswith("vio_"):
+                    return root / f"{name}_run"
+                if name == "map_alignment":
+                    alignment_command.extend(command)
+                return None
+
+            with mock.patch.object(
+                pipeline,
+                "detect_mcap_sensor_groups",
+                return_value=["left", "head", "right"],
+            ):
+                run_dir = pipeline.run_pipeline(
+                    options,
+                    timestamp="20260728-160944",
+                    stage_runner=fake_runner,
+                )
+
+            self.assertEqual(
+                stage_names,
+                [
+                    "apriltag_left", "apriltag_head", "apriltag_right",
+                    "vio_left", "vio_head", "vio_right",
+                    "mapper_left", "mapper_head", "mapper_right",
+                    "map_alignment",
+                ],
+            )
+            self.assertIn("--multi-session-manifest", alignment_command)
+            manifest = json.loads(
+                (run_dir / "map_alignment" / "input_manifest.json").read_text(
+                    encoding="utf-8"
+                )
+            )
+            self.assertEqual(manifest["reference_group"], "head")
+            self.assertEqual(manifest["timebase"], "shared_mcap_global_ns")
+            self.assertEqual(
+                [session["group"] for session in manifest["sessions"]],
+                ["left", "head", "right"],
+            )
+
+    def test_cli_defaults_x3_downsample_to_one(self):
+        args = pipeline.build_arg_parser().parse_args(
+            ["--dataset-path", "recording.mcap"]
+        )
+        self.assertEqual(args.x3_downsample, 1)
 
     def test_insv_requires_explicit_single_side(self):
         with tempfile.TemporaryDirectory() as directory:

@@ -27,7 +27,7 @@ class X3VioDataset : public VioDataset {
   struct Options {
     int cam_index = 0;
     double resize_ratio = 0.25;
-    int downsample = 2;
+    int downsample = 1;
     std::string time_reference = "exposure_center";
     int64_t cam_time_offset_ns = 0;
     std::string remap_model = "none";
@@ -102,7 +102,7 @@ class X3JpegVioDataset : public VioDataset {
  public:
   struct Options {
     std::vector<int> cam_indices;
-    int downsample = 2;
+    int downsample = 1;
     bool remap = false;
     Eigen::aligned_vector<GenericCamera<double>> source_intrinsics;
     Eigen::aligned_vector<Eigen::Vector2i> source_resolutions;
@@ -194,7 +194,7 @@ class X3McapVioDataset : public VioDataset {
     bool has_calib_crop = false;
     size_t start_frame_index = 0;
     int64_t start_timestamp_ns = std::numeric_limits<int64_t>::min();
-    int downsample = 2;
+    int downsample = 1;
   };
 
   explicit X3McapVioDataset(const Options& options);

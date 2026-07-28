@@ -269,7 +269,7 @@ int main(int argc, char** argv) {
                  "Optional VIO AprilTag world-corner CSV; defaults to "
                  "apriltag_localmap_corners.csv beside --marg-data.");
   app.add_option("--x3-mcap-sensor-group", x3_mcap_sensor_group,
-                 "Optional X3 feature-mask sensor group: left or right.");
+                 "Optional X3 feature-mask sensor group: left, head, or right.");
   app.add_option("--x3-mcap-camera-order", x3_mcap_camera_order,
                  "Camera order for X3 feature masks: front,back or back,front.")
       ->default_val(x3_mcap_camera_order);

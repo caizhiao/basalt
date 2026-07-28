@@ -1,10 +1,16 @@
+#include <algorithm>
+#include <array>
+#include <cctype>
 #include <cmath>
 #include <fstream>
 #include <iomanip>
 #include <iostream>
 #include <limits>
+#include <set>
+#include <sstream>
 #include <stdexcept>
 #include <string>
+#include <vector>
 
 #include <CLI/CLI.hpp>
 #include <nlohmann/json.hpp>
@@ -97,6 +103,259 @@ nlohmann::json pointsJson(const std::array<Eigen::Vector2d, 4>& points) {
   return result;
 }
 
+struct MultiSession {
+  std::string group;
+  basalt::MapperMap map;
+  basalt::PoseTrajectory trajectory;
+  Sophus::SE3d T_reference_from_world;
+};
+
+bool validGroupName(const std::string& group) {
+  return !group.empty() &&
+         std::all_of(group.begin(), group.end(), [](unsigned char value) {
+           return std::isalnum(value) != 0 || value == '_' || value == '-';
+         });
+}
+
+nlohmann::json transformJson(const std::string& name,
+                             const Sophus::SE3d& transform) {
+  const Eigen::Quaterniond quaternion = transform.unit_quaternion();
+  return {{"name", name},
+          {"matrix", matrixJson(transform.matrix())},
+          {"translation_m",
+           {transform.translation().x(), transform.translation().y(),
+            transform.translation().z()}},
+          {"quaternion_xyzw",
+           {quaternion.x(), quaternion.y(), quaternion.z(), quaternion.w()}}};
+}
+
+nlohmann::json multiAlignmentJson(const std::string& reference_group,
+                                  const std::string& target_group,
+                                  const basalt::MapAlignmentResult& alignment,
+                                  const basalt::MapAlignmentOptions& options) {
+  nlohmann::json result;
+  result["transform"] = transformJson(
+      "T_world_" + reference_group + "_from_world_" + target_group,
+      alignment.T_reference_from_target);
+  result["quality"] = {
+      {"alignment_method", alignment.alignment_method},
+      {"apriltag_enabled", options.use_apriltags},
+      {"common_apriltags", alignment.apriltags.size()},
+      {"candidate_image_pairs", alignment.candidate_image_pairs},
+      {"descriptor_matches", alignment.descriptor_matches},
+      {"landmark_correspondences", alignment.landmark_correspondences},
+      {"inliers", alignment.inlier_indices.size()},
+      {"reference_keyframes", alignment.reference_keyframes},
+      {"target_keyframes", alignment.target_keyframes},
+      {"rmse_m", alignment.rmse_m},
+      {"sim3_diagnostic_scale", alignment.sim3_scale},
+      {"gravity_axis_angle_rad", alignment.gravity_axis_angle_rad},
+      {"apriltag_reprojection",
+       {{"reference",
+         reprojectionJson(alignment.reference_apriltag_reprojection)},
+        {"target", reprojectionJson(alignment.target_apriltag_reprojection)},
+        {"combined",
+         reprojectionJson(alignment.combined_apriltag_reprojection)}}},
+      {"feature_reprojection",
+       {{"reference_2d_target_3d",
+         featureReprojectionJson(alignment.reference_2d_target_3d)},
+        {"target_2d_reference_3d",
+         featureReprojectionJson(alignment.target_2d_reference_3d)},
+        {"combined",
+         featureReprojectionJson(alignment.combined_feature_reprojection)}}}};
+  result["apriltags"] = nlohmann::json::array();
+  for (const auto& tag : alignment.apriltags) {
+    result["apriltags"].push_back(
+        {{"id", tag.id},
+         {"size_m", tag.size_m},
+         {"inlier", tag.inlier},
+         {"T_world_reference_tag", matrixJson(tag.T_reference_tag.matrix())},
+         {"T_world_reference_aligned_target_tag",
+          matrixJson(tag.T_reference_aligned_target_tag.matrix())},
+         {"translation_error_m", tag.translation_error_m},
+         {"rotation_error_rad", tag.rotation_error_rad},
+         {"corner_rmse_m", tag.corner_rmse_m},
+         {"reprojection",
+          {{"reference", reprojectionJson(tag.reference_reprojection)},
+           {"target", reprojectionJson(tag.target_reprojection)},
+           {"combined", reprojectionJson(tag.combined_reprojection)}}}});
+  }
+  result["apriltag_observations"] = nlohmann::json::array();
+  for (const auto& observation : alignment.apriltag_observations) {
+    result["apriltag_observations"].push_back(
+        {{"group", observation.reference_side ? reference_group : target_group},
+         {"tag_id", observation.tag_id},
+         {"t_ns", observation.tcid.frame_id},
+         {"cam_id", observation.tcid.cam_id},
+         {"detected_px", pointsJson(observation.detected_px)},
+         {"projected_px", pointsJson(observation.projected_px)},
+         {"corner_errors_px", observation.corner_errors_px},
+         {"valid", observation.valid},
+         {"rmse_px", observation.rmse_px}});
+  }
+  return result;
+}
+
+std::array<int, 3> multiGroupColor(const std::string& group, size_t index) {
+  if (group == "left") return {40, 120, 255};
+  if (group == "head") return {60, 190, 90};
+  if (group == "right") return {255, 120, 40};
+  static constexpr std::array<std::array<int, 3>, 3> fallback = {{
+      {{180, 80, 220}},
+      {{30, 190, 190}},
+      {{220, 190, 40}},
+  }};
+  return fallback[index % fallback.size()];
+}
+
+nlohmann::json cameraResolutionsJson(const basalt::MapperMap& map) {
+  nlohmann::json resolutions = nlohmann::json::array();
+  for (const auto& resolution : map.calibration.resolution) {
+    resolutions.push_back({resolution.x(), resolution.y()});
+  }
+  return resolutions;
+}
+
+void saveMultiMergedPly(const std::string& path,
+                        const std::vector<MultiSession>& sessions) {
+  size_t landmark_count = 0;
+  for (const MultiSession& session : sessions) {
+    landmark_count += session.map.landmarks.size();
+  }
+  std::ofstream os(path);
+  if (!os.is_open()) throw std::runtime_error("unable to write PLY: " + path);
+  os << "ply\nformat ascii 1.0\nelement vertex " << landmark_count
+     << "\nproperty double x\nproperty double y\nproperty double z\n"
+        "property uchar red\nproperty uchar green\nproperty uchar blue\n"
+        "end_header\n";
+  os << std::scientific << std::setprecision(12);
+  for (size_t index = 0; index < sessions.size(); ++index) {
+    const auto color = multiGroupColor(sessions[index].group, index);
+    for (const auto& landmark : sessions[index].map.landmarks) {
+      os << (sessions[index].T_reference_from_world * landmark.p_w).transpose()
+         << ' ' << color[0] << ' ' << color[1] << ' ' << color[2] << '\n';
+    }
+  }
+  if (!os) throw std::runtime_error("failed to write PLY: " + path);
+}
+
+void runMultiAlignment(
+    const std::string& manifest_path, const std::string& output_dir,
+    const basalt::MapAlignmentOptions& options,
+    const basalt::MapAlignmentEvaluationOptions& evaluation_options) {
+  std::ifstream manifest_stream(manifest_path);
+  if (!manifest_stream.is_open()) {
+    throw std::runtime_error("unable to open multi-session manifest: " +
+                             manifest_path);
+  }
+  nlohmann::json manifest;
+  manifest_stream >> manifest;
+  if (manifest.value("format", "") != "basalt_multi_map_alignment_input_v1") {
+    throw std::runtime_error("unsupported multi-session manifest format");
+  }
+  if (manifest.value("timebase", "") != "shared_mcap_global_ns") {
+    throw std::runtime_error(
+        "multi-session alignment requires shared MCAP global timestamps");
+  }
+  const std::string reference_group =
+      manifest.at("reference_group").get<std::string>();
+  if (!validGroupName(reference_group)) {
+    throw std::runtime_error("invalid reference group name");
+  }
+  std::vector<MultiSession> sessions;
+  std::set<std::string> groups;
+  for (const auto& value : manifest.at("sessions")) {
+    const std::string group = value.at("group").get<std::string>();
+    if (!validGroupName(group) || !groups.insert(group).second) {
+      throw std::runtime_error("invalid or duplicate session group: " + group);
+    }
+    sessions.push_back(
+        {group, basalt::loadMapperMap(value.at("map").get<std::string>()),
+         basalt::loadTumTrajectory(value.at("trajectory").get<std::string>()),
+         Sophus::SE3d()});
+  }
+  if (sessions.size() < 2 || groups.count(reference_group) == 0) {
+    throw std::runtime_error(
+        "multi-session alignment requires a reference and at least one target");
+  }
+  const auto reference_it = std::find_if(
+      sessions.begin(), sessions.end(), [&](const MultiSession& session) {
+        return session.group == reference_group;
+      });
+  const size_t reference_index =
+      static_cast<size_t>(std::distance(sessions.begin(), reference_it));
+  const basalt::TimeSyncModel shared_timebase;
+  basalt::fs::create_directories(output_dir);
+  const basalt::fs::path output_path(output_dir);
+  basalt::saveTumTrajectory(
+      (output_path / (reference_group + "_aligned_trajectory.txt")).string(),
+      reference_it->trajectory);
+
+  nlohmann::json report = {{"format", "basalt_multi_map_alignment_v2"},
+                           {"reference_group", reference_group},
+                           {"timebase", "shared_mcap_global_ns"},
+                           {"groups", nlohmann::json::object()}};
+  report["groups"][reference_group]["reference"] = true;
+  report["groups"][reference_group]["trajectory_file"] =
+      reference_group + "_aligned_trajectory.txt";
+  report["groups"][reference_group]["cameras"]["resolution_px"] =
+      cameraResolutionsJson(reference_it->map);
+  report["groups"][reference_group]["transform"] = transformJson(
+      "T_world_" + reference_group + "_from_world_" + reference_group,
+      Sophus::SE3d());
+  nlohmann::json evaluation_report = {
+      {"format", "basalt_multi_map_alignment_evaluation_v1"},
+      {"reference_group", reference_group},
+      {"pairs", nlohmann::json::object()}};
+  std::ostringstream evaluation_markdown;
+  evaluation_markdown << "# Multi-map alignment evaluation\n\nReference: `"
+                      << reference_group << "`\n";
+
+  for (size_t index = 0; index < sessions.size(); ++index) {
+    if (index == reference_index) continue;
+    MultiSession& target = sessions[index];
+    std::cout << "Aligning " << target.group << " to " << reference_group
+              << std::endl;
+    const basalt::MapAlignmentResult alignment =
+        basalt::alignMapperMaps(reference_it->map, target.map, options);
+    target.T_reference_from_world = alignment.T_reference_from_target;
+    const basalt::PoseTrajectory aligned_target = transformTargetTrajectory(
+        target.trajectory, target.T_reference_from_world, shared_timebase);
+    basalt::saveTumTrajectory(
+        (output_path / (target.group + "_aligned_trajectory.txt")).string(),
+        aligned_target);
+    nlohmann::json target_report =
+        multiAlignmentJson(reference_group, target.group, alignment, options);
+    target_report["reference"] = false;
+    target_report["trajectory_file"] = target.group + "_aligned_trajectory.txt";
+    target_report["cameras"]["resolution_px"] =
+        cameraResolutionsJson(target.map);
+    report["groups"][target.group] = std::move(target_report);
+    const basalt::MapAlignmentEvaluationOutput evaluation =
+        basalt::evaluateMapAlignmentMetrics(
+            reference_it->map, target.map, reference_it->trajectory,
+            target.trajectory, aligned_target, alignment, shared_timebase,
+            evaluation_options);
+    evaluation_report["pairs"][target.group] = evaluation.report;
+    evaluation_markdown << "\n## " << reference_group << " to " << target.group
+                        << "\n\n"
+                        << evaluation.markdown;
+  }
+  saveMultiMergedPly((output_path / "merged_map.ply").string(), sessions);
+
+  std::ofstream report_stream(output_path / "alignment.json");
+  report_stream << std::setw(2) << report << '\n';
+  std::ofstream evaluation_json_stream(output_path / "evaluation_metrics.json");
+  evaluation_json_stream << std::setw(2) << evaluation_report << '\n';
+  std::ofstream evaluation_markdown_stream(output_path /
+                                           "evaluation_metrics.md");
+  evaluation_markdown_stream << evaluation_markdown.str();
+  if (!report_stream || !evaluation_json_stream ||
+      !evaluation_markdown_stream) {
+    throw std::runtime_error("failed to write multi-map alignment reports");
+  }
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -105,17 +364,19 @@ int main(int argc, char** argv) {
   std::string reference_trajectory_path;
   std::string target_trajectory_path;
   std::string sync_json_path;
+  std::string multi_session_manifest_path;
   std::string output_dir;
   basalt::MapAlignmentOptions options;
   basalt::MapAlignmentEvaluationOptions evaluation_options;
 
-  CLI::App app{"Align two independently optimized Basalt mapper sessions"};
-  app.add_option("--reference-map", reference_map_path)->required();
-  app.add_option("--target-map", target_map_path)->required();
-  app.add_option("--reference-trajectory", reference_trajectory_path)
-      ->required();
-  app.add_option("--target-trajectory", target_trajectory_path)->required();
+  CLI::App app{"Align independently optimized Basalt mapper sessions"};
+  app.add_option("--reference-map", reference_map_path);
+  app.add_option("--target-map", target_map_path);
+  app.add_option("--reference-trajectory", reference_trajectory_path);
+  app.add_option("--target-trajectory", target_trajectory_path);
   app.add_option("--sync-json", sync_json_path);
+  app.add_option("--multi-session-manifest", multi_session_manifest_path,
+                 "Versioned JSON manifest for two or more named sessions");
   app.add_option("--output-dir", output_dir)->required();
   app.add_option("--candidates-per-image", options.candidates_per_image);
   app.add_option("--bow-score-threshold", options.bow_score_threshold);
@@ -158,6 +419,25 @@ int main(int argc, char** argv) {
         !std::isfinite(evaluation_options.smoothness_max_dt_factor)) {
       throw std::runtime_error(
           "--smoothness-max-dt-factor must be finite and greater than 1");
+    }
+    if (!multi_session_manifest_path.empty()) {
+      if (!reference_map_path.empty() || !target_map_path.empty() ||
+          !reference_trajectory_path.empty() ||
+          !target_trajectory_path.empty() || !sync_json_path.empty()) {
+        throw std::runtime_error(
+            "--multi-session-manifest is mutually exclusive with pairwise "
+            "inputs");
+      }
+      runMultiAlignment(multi_session_manifest_path, output_dir, options,
+                        evaluation_options);
+      std::cout << "Saved multi-map aligned results in " << output_dir
+                << std::endl;
+      return 0;
+    }
+    if (reference_map_path.empty() || target_map_path.empty() ||
+        reference_trajectory_path.empty() || target_trajectory_path.empty()) {
+      throw std::runtime_error(
+          "pairwise map and trajectory inputs are required");
     }
     const basalt::MapperMap reference =
         basalt::loadMapperMap(reference_map_path);

@@ -664,7 +664,7 @@ int main(int argc, char** argv) {
   size_t gui_vis_history_arg = gui_vis_history;
   int x3_cam_index = 0;
   double x3_resize_ratio = 0.25;
-  int x3_downsample = 2;
+  int x3_downsample = 1;
   std::string x3_mcap_sensor_group;
   std::string x3_mcap_camera_order = "front,back";
   double x3_mcap_resize_ratio = 0.375;
@@ -744,10 +744,10 @@ int main(int argc, char** argv) {
                  "Image resize ratio for dataset-type x3; default 0.25 gives "
                  "720x720 for 2880x2880 input.");
   app.add_option("--x3-downsample", x3_downsample,
-                 "Keep every Nth X3 image frame before VIO; default 2 halves "
-                 "the image input frame rate. Use 1 to disable.");
+                 "Keep every Nth X3 image frame before VIO; default 1 keeps "
+                 "the full image input frame rate.");
   app.add_option("--x3-mcap-sensor-group", x3_mcap_sensor_group,
-                 "Required for dataset-type x3_mcap: left or right sensor group.");
+                 "Required for dataset-type x3_mcap: left, head, or right.");
   app.add_option("--x3-mcap-camera-order", x3_mcap_camera_order,
                  "Camera topic order for dataset-type x3_mcap external "
                  "calibration cam0/cam1; default front,back.");
@@ -1020,7 +1020,7 @@ int main(int argc, char** argv) {
       if (x3_mcap_sensor_group.empty()) {
         std::cerr
             << "--x3-mcap-sensor-group is required for --dataset-type x3_mcap "
-               "and must be left or right."
+               "and must be left, head, or right."
             << std::endl;
         return 1;
       }

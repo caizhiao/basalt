@@ -89,7 +89,7 @@ basalt_apriltag_cache \
   --x3-mcap-sensor-group right \
   --x3-mcap-camera-order back,front \
   --x3-mcap-resize-ratio 0.375 \
-  --x3-downsample 2
+  --x3-downsample 1
 ```
 
 The cache is written next to the MCAP with a parameterized filename. `basalt_vio` derives and validates the same path automatically. Use `--output-path` in the cache tool and `--apriltag-cache-path` in VIO only when an explicit override is needed.
@@ -110,8 +110,10 @@ This creates `<cache>.tag_sizes.json`. The cache stage compares same-frame corne
 
 ### X3 MCAP / single-INSV mapping pipeline
 
-Run AprilTag detection, VIO, mapper, and final left/right map alignment as one
-fail-fast serial pipeline:
+Run AprilTag detection, VIO, mapper, and final multi-camera map alignment as one
+fail-fast serial pipeline. MCAP sensor groups are discovered from their IMU,
+CameraInfo, and H.264 topics; when `head`, `left`, and `right` are present, all
+three are processed and aligned into the Head map frame:
 
 ```bash
 python3 scripts/run_x3_mcap_dual_pipeline.py \
@@ -120,8 +122,8 @@ python3 scripts/run_x3_mcap_dual_pipeline.py \
   --apriltag-tag-size 102:0.45
 ```
 
-MCAP can also run only one side with `--sensor-group left` or
-`--sensor-group right`. A single INSV requires the side explicitly:
+MCAP can also select one group with `--sensor-group head`, `left`, or `right`,
+or explicitly select `both`/`all`. A single INSV requires the wrist side:
 
 ```bash
 python3 scripts/run_x3_mcap_dual_pipeline.py \
@@ -168,9 +170,9 @@ feature masks and override both VIO initialization and mapper AprilTag side
 lengths to 0.5 m; use `--insv-tag-size-m` only for a different recording setup. Decoded 720x720 JPEGs
 are kept in a fingerprinted `.basalt_x3_cache` entry next to the INSV and are
 reused on later runs. Use `--x3-export-cache-root` to relocate it or
-`--rebuild-export-cache` to regenerate it. Each completed side writes
-`<run>/<side>/session.json`; map alignment runs only when both MCAP sides are
-selected.
+`--rebuild-export-cache` to regenerate it. Each completed group writes
+`<run>/<group>/session.json`; map alignment runs whenever at least two MCAP
+groups are selected.
 
 Visualize a completed single session (mapper landmarks, trajectory, and the two
 synchronized JPEG cameras) with:
@@ -182,11 +184,11 @@ basalt_map_alignment_gui \
 
 The defaults match the dual no-overlap setup: configuration
 `data/x3_dual_no_overlap_vio_config.json`, camera order `back,front`, resize
-ratio `0.375`, downsample `2`, and VIO start frame `100`. The executables are
+ratio `0.375`, downsample `1` (full frame rate), and VIO start frame `800`. The executables are
 loaded from `build/system-relwithdebinfo`; use `--binary-dir` to select another
 build directory.
 
-The parameterized left/right AprilTag caches are stored next to the MCAP and
+The parameterized per-group AprilTag caches are stored next to the MCAP and
 reused across pipeline invocations. The cache tool validates an existing
 cache and resumes an incomplete one; the pipeline does not pass `--overwrite`.
 
@@ -209,30 +211,28 @@ timestamps at runtime. If the object is omitted, the calibration values are
 used unchanged.
 
 Each invocation creates `<dataset directory>/result/YYYYMMDD-HHMMSS/` with the
-selected side run directories, mapper maps, full-rate trajectories, session
-manifests, per-stage logs, and `pipeline_summary.json`. A dual MCAP run also
-contains the final `map_alignment` outputs. The summary records cache paths. Use
+selected group run directories, mapper maps, full-rate trajectories, session
+manifests, per-stage logs, and `pipeline_summary.json`. A multi-group MCAP run
+also contains the final `map_alignment` outputs. The summary records detected
+groups, the alignment reference, and cache paths. Use
 `--output-root` to change the parent directory while retaining the timestamped
 run directory.
 
 Map alignment uses common AprilTags and 3D-to-3D landmark matches for
-initialization. When common tags are available it also builds symmetric
-left-2D/right-3D and right-2D/left-3D constraints, rejects them with a
-12-pixel initial reprojection gate, and jointly refines
-`T_world_left_from_world_right`. The total AprilTag reprojection group has 20
-times the weight of the normalized ordinary-feature group by default; both use
-Huber losses. Use `--apriltag-weight`, `--feature-reprojection-gate-px`,
-`--feature-huber-px`, and `--feature-inlier-px` to override these defaults.
-Without common tags, alignment retains the existing 3D-to-3D RANSAC path.
-`alignment.json` reports the two 2D-to-3D directions separately and records the
-effective weights and thresholds.
+initialization. For a three-group run, Head is the fixed reference and the
+solver estimates `T_world_head_from_world_left` and
+`T_world_head_from_world_right`; the Head trajectory is therefore unchanged.
+Each pair uses the existing robust 3D and bidirectional 2D-to-3D refinement,
+with a 12-pixel initial feature reprojection gate and Huber losses.
+`alignment.json` records each transform and its pairwise quality metrics, while
+the aligned trajectories and merged point cloud share the Head world frame.
 
 `basalt_map_align` also writes `evaluation_metrics.json` and
 `evaluation_metrics.md`. The versioned JSON and English Markdown report contain
-left/right full-rate trajectory continuity from an SE(3) constant-velocity
-model, per-side AprilTag self-reprojection consistency, and bidirectional
-cross-map AprilTag reprojection. Self-reprojection uses the final native
-trajectory for each side with a 1 microsecond observation timestamp tolerance
+each pair's full-rate trajectory continuity from an SE(3) constant-velocity
+model, per-group AprilTag self-reprojection consistency, and bidirectional
+cross-map AprilTag reprojection. Self-reprojection uses each final native
+trajectory with a 1 microsecond observation timestamp tolerance
 and is a drift proxy, not independent trajectory ground truth. Reprojection
 summaries are provided overall, per camera, and per tag with percentiles and
 fixed pixel histograms. Missing metrics are reported as unavailable without
@@ -262,7 +262,7 @@ and reported explicitly instead of being emptied.
 
 `mapper_vio_rate_trajectory.txt` contains the smoothed mapper-corrected
 source-rate trajectory. `mapper_full_trajectory.txt` contains the image-rate trajectory and
-remains the input to dual-session map alignment. Mapper auto-discovers the
+remains the input to multi-session map alignment. Mapper auto-discovers the
 timestamp file beside `--marg-data`; `--image-timestamps` selects one explicitly.
 If auto-discovery finds no file, mapper preserves backward compatibility by
 writing both trajectories at the VIO rate. `mapper_trajectory_smoothing.json`
@@ -301,7 +301,14 @@ basalt_feature_mask \
 
 Left click adds vertices; right click closes a polygon. Use `n`/`p` for sampled frames, `c` for camera, `u` to undo a vertex, `x` to delete the latest polygon, and `s` to save. Saving writes `feature_mask_back.png` and `feature_mask_front.png` next to the output config. White pixels are excluded and black pixels are retained; the configured margin is baked into the PNG files. The output config stores only the two relative mask image paths, which apply to both optical-flow tracks and Mapper features. `config.vio_reprojection_outlier_threshold_px` optionally adds a pre-optimization IMU-predicted reprojection gate; `0` disables it, and `5` then `3` pixels are the recommended A/B candidates. AprilTag observations are not masked.
 
-For `x3_mcap`, `basalt_vio` discovers masks next to the file passed with `--config-path` using the names `feature_mask_left_back.png`, `feature_mask_left_front.png`, `feature_mask_right_back.png`, and `feature_mask_right_front.png`. It selects the sensor group and orders the two paths according to `--x3-mcap-sensor-group` and `--x3-mcap-camera-order`. When both selected files exist they override mask paths from the config; when neither exists the config is unchanged, while a partial pair is treated as an error. Loaded masks are shown in the VIO image views as a subtle translucent orange overlay. Pass the same sensor group and camera order to `basalt_mapper`; the dual-sensor pipeline does this automatically. `basalt_map_align` needs no mask input because it consumes the already-filtered mapper maps and does not detect new image features.
+For `x3_mcap`, `basalt_vio` discovers masks next to the file passed with
+`--config-path` using `feature_mask_<group>_back.png` and
+`feature_mask_<group>_front.png`, where `<group>` is `left`, `head`, or `right`.
+It selects the sensor group and orders the paths according to
+`--x3-mcap-sensor-group` and `--x3-mcap-camera-order`. A complete pair overrides
+the config; no pair leaves it unchanged, and a partial pair is an error. Loaded
+masks are shown as a translucent orange overlay. Pass the same group and camera
+order to `basalt_mapper`; the multi-sensor pipeline does this automatically.
 
 
 ### Map alignment GUI video export

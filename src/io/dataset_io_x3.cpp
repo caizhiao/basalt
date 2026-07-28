@@ -1034,17 +1034,28 @@ std::string lowerAscii(std::string s) {
   return s;
 }
 
+std::string x3McapNamespaceFor(const std::string& sensor_group) {
+  if (sensor_group == "head") return "head";
+  if (sensor_group == "left" || sensor_group == "right") {
+    return sensor_group + "_glove";
+  }
+  throw std::runtime_error("unsupported X3 MCAP sensor group: " +
+                           sensor_group);
+}
+
 std::string x3McapTopicFor(const std::string& sensor_group,
                            const std::string& camera_name) {
-  return "/" + sensor_group + "_glove/camera_" + camera_name + "/h264";
+  return "/" + x3McapNamespaceFor(sensor_group) + "/camera_" + camera_name +
+         "/h264";
 }
 
 std::string x3McapDualFisheyeTopicFor(const std::string& sensor_group) {
-  return "/" + sensor_group + "_glove/camera/dual_fisheye/h264";
+  return "/" + x3McapNamespaceFor(sensor_group) +
+         "/camera/dual_fisheye/h264";
 }
 
 std::string x3McapImuTopicFor(const std::string& sensor_group) {
-  return "/" + sensor_group + "_glove/imu_data";
+  return "/" + x3McapNamespaceFor(sensor_group) + "/imu_data";
 }
 
 uint64_t timestampFromHeaderOrLogTime(const X3McapHeaderStamp& header,
@@ -1438,7 +1449,8 @@ Calibration<double> makeX3McapCalibration(
     const X3McapIO::Options& options,
     const std::map<std::string, X3McapCameraInfoMsg>& camera_infos,
     const std::vector<X3McapStaticTransform>& transforms) {
-  const std::string prefix = options.sensor_group + "_glove_";
+  const std::string sensor_namespace = x3McapNamespaceFor(options.sensor_group);
+  const std::string prefix = sensor_namespace + "_";
   const std::string legacy_imu_frame = prefix + "imu_frame";
   const bool has_legacy_imu_frame = std::any_of(
       transforms.begin(), transforms.end(),
@@ -1454,7 +1466,7 @@ Calibration<double> makeX3McapCalibration(
 
   for (const std::string& camera_name :
        {std::string("back"), std::string("front")}) {
-    const std::string topic = "/" + options.sensor_group + "_glove/camera_" +
+    const std::string topic = "/" + sensor_namespace + "/camera_" +
                               camera_name + "/camera_info";
     const auto info_it = camera_infos.find(topic);
     if (info_it == camera_infos.end()) {
@@ -1549,9 +1561,10 @@ fs::path createX3McapCacheDir(const std::string& requested_cache_dir,
 }
 
 void validateX3McapOptions(const X3McapIO::Options& options) {
-  if (options.sensor_group != "left" && options.sensor_group != "right") {
+  if (options.sensor_group != "left" && options.sensor_group != "head" &&
+      options.sensor_group != "right") {
     throw std::runtime_error(
-        "--x3-mcap-sensor-group must be explicitly set to left or right");
+        "--x3-mcap-sensor-group must be explicitly set to left, head, or right");
   }
   if (options.camera_order.size() != 2) {
     throw std::runtime_error("--x3-mcap-camera-order must select two cameras");
@@ -2001,11 +2014,12 @@ void X3McapIO::read(const std::string& path_str) {
     const std::string dual_fisheye_topic =
         x3McapDualFisheyeTopicFor(g_x3_mcap_options.sensor_group);
     std::set<std::string> camera_info_topics;
+    const std::string sensor_namespace =
+        x3McapNamespaceFor(g_x3_mcap_options.sensor_group);
     for (const std::string& camera_name : {std::string("back"),
                                            std::string("front")}) {
-      camera_info_topics.insert("/" + g_x3_mcap_options.sensor_group +
-                                "_glove/camera_" + camera_name +
-                                "/camera_info");
+      camera_info_topics.insert("/" + sensor_namespace + "/camera_" +
+                                camera_name + "/camera_info");
     }
     std::map<std::string, X3McapCameraInfoMsg> camera_infos;
     std::vector<X3McapStaticTransform> static_transforms;

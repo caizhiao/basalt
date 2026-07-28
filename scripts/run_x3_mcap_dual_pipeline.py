@@ -11,6 +11,7 @@ import math
 import os
 import shlex
 import shutil
+import struct
 import subprocess
 import sys
 import time
@@ -46,6 +47,7 @@ class PipelineOptions:
     downsample: int
     start_frame: int
     sensor_group: str = "both"
+    alignment_reference: str = "auto"
     export_cache_root: Optional[Path] = None
     rebuild_export_cache: bool = False
     time_reference: str = "exposure_center"
@@ -65,7 +67,7 @@ class PipelineRecorder:
     def __init__(self, run_dir: Path, options: PipelineOptions):
         self.path = run_dir / "pipeline_summary.json"
         self.document: Dict[str, object] = {
-            "format": "basalt_x3_pipeline_v2",
+            "format": "basalt_x3_pipeline_v3",
             "status": "running",
             "started_at": local_timestamp_iso(),
             "finished_at": None,
@@ -80,6 +82,7 @@ class PipelineRecorder:
                 "x3_downsample": options.downsample,
                 "start_frame": options.start_frame,
                 "sensor_group": options.sensor_group,
+                "alignment_reference": options.alignment_reference,
                 "dataset_type": dataset_type(options),
                 "time_reference": options.time_reference,
                 "insv_tag_size_m": options.insv_tag_size_m,
@@ -186,10 +189,143 @@ def dataset_type(options: PipelineOptions) -> str:
     raise PipelineError(f"unsupported dataset extension: {options.dataset_path}")
 
 
+SENSOR_GROUPS = ("left", "head", "right")
+MCAP_MAGIC = b"\x89MCAP0\r\n"
+
+
+def sensor_namespace(group: str) -> str:
+    if group == "head":
+        return "head"
+    if group in ("left", "right"):
+        return f"{group}_glove"
+    raise PipelineError(f"unsupported X3 sensor group: {group}")
+
+
+def _parse_mcap_string(data: bytes, offset: int) -> Tuple[str, int]:
+    if offset + 4 > len(data):
+        raise PipelineError("truncated MCAP string length")
+    length = struct.unpack_from("<I", data, offset)[0]
+    offset += 4
+    if offset + length > len(data):
+        raise PipelineError("truncated MCAP string")
+    return data[offset:offset + length].decode("utf-8"), offset + length
+
+
+def _read_mcap_channels(path: Path) -> List[str]:
+    topics = set()
+    with path.open("rb") as stream:
+        stream.seek(0, os.SEEK_END)
+        file_size = stream.tell()
+        if file_size < 45:
+            raise PipelineError(f"MCAP is too small: {path}")
+        stream.seek(0)
+        if stream.read(8) != MCAP_MAGIC:
+            raise PipelineError(f"invalid MCAP magic: {path}")
+
+        stream.seek(-37, os.SEEK_END)
+        footer = stream.read(37)
+        summary_start = 0
+        if (
+            len(footer) == 37
+            and footer[0] == 0x02
+            and struct.unpack_from("<Q", footer, 1)[0] == 20
+            and footer[-8:] == MCAP_MAGIC
+        ):
+            summary_start = struct.unpack_from("<Q", footer, 9)[0]
+
+        start = summary_start if 8 <= summary_start < file_size - 37 else 8
+        end = file_size - 37 if summary_start else file_size - 8
+        stream.seek(start)
+        while stream.tell() < end:
+            header = stream.read(9)
+            if len(header) != 9:
+                break
+            opcode = header[0]
+            length = struct.unpack_from("<Q", header, 1)[0]
+            if length > file_size or stream.tell() + length > file_size:
+                raise PipelineError(f"invalid MCAP record length in {path}")
+            if opcode == 0x04:
+                data = stream.read(length)
+                if len(data) < 4:
+                    raise PipelineError("truncated MCAP Channel record")
+                topic, _ = _parse_mcap_string(data, 4)
+                topics.add(topic)
+            else:
+                stream.seek(length, os.SEEK_CUR)
+    if not topics:
+        raise PipelineError(f"MCAP contains no Channel records: {path}")
+    return sorted(topics)
+
+
+def detect_mcap_sensor_groups(path: Path) -> List[str]:
+    topics = set(_read_mcap_channels(path))
+    detected: List[str] = []
+    for group in SENSOR_GROUPS:
+        namespace = sensor_namespace(group)
+        base = f"/{namespace}"
+        imu = f"{base}/imu_data"
+        camera_info = {
+            f"{base}/camera_back/camera_info",
+            f"{base}/camera_front/camera_info",
+        }
+        dual = f"{base}/camera/dual_fisheye/h264"
+        separate = {
+            f"{base}/camera_back/h264",
+            f"{base}/camera_front/h264",
+        }
+        required = {imu, *camera_info}
+        present = {
+            topic for topic in topics
+            if topic == base or topic.startswith(base + "/")
+        }
+        complete = required.issubset(topics) and (
+            dual in topics or separate.issubset(topics)
+        )
+        if complete:
+            detected.append(group)
+        elif present:
+            missing = sorted(required - topics)
+            if dual not in topics and not separate.issubset(topics):
+                missing.append(f"{dual} or both separate camera H264 topics")
+            raise PipelineError(
+                f"incomplete {group} sensor group in MCAP; missing: {missing}"
+            )
+    if not detected:
+        raise PipelineError("MCAP contains no supported X3 sensor groups")
+    if "/tf_static" not in topics:
+        raise PipelineError("MCAP is missing /tf_static required for calibration")
+    return detected
+
+
 def selected_groups(options: PipelineOptions) -> List[str]:
+    if options.sensor_group in ("auto", "all"):
+        if dataset_type(options) != "x3_mcap":
+            raise PipelineError("auto/all sensor selection requires MCAP input")
+        groups = detect_mcap_sensor_groups(options.dataset_path)
+        if options.sensor_group == "all" and groups != list(SENSOR_GROUPS):
+            raise PipelineError(
+                "--sensor-group all requires left, head, and right"
+            )
+        return groups
     if options.sensor_group == "both":
         return ["left", "right"]
     return [options.sensor_group]
+
+
+def resolve_alignment_reference(
+    options: PipelineOptions, groups: Sequence[str]
+) -> str:
+    if options.alignment_reference != "auto":
+        if options.alignment_reference not in groups:
+            raise PipelineError(
+                f"alignment reference {options.alignment_reference} is not selected"
+            )
+        return options.alignment_reference
+    if "head" in groups:
+        return "head"
+    if "left" in groups:
+        return "left"
+    return groups[0]
 
 
 def _file_sha256(path: Path) -> str:
@@ -295,21 +431,29 @@ def validate_options(options: PipelineOptions) -> None:
     require_file(options.dataset_path, "X3 dataset")
     input_type = dataset_type(options)
     require_file(options.config_path, "VIO config")
-    if options.sensor_group not in ("left", "right", "both"):
+    allowed_groups = ("left", "head", "right", "both", "all", "auto")
+    if options.sensor_group not in allowed_groups:
         if input_type == "x3_jpeg":
             raise PipelineError(
                 "INSV input requires explicit --sensor-group left or right"
             )
-        raise PipelineError("--sensor-group must be left, right, or both")
-    if input_type == "x3_jpeg" and options.sensor_group == "both":
+        raise PipelineError(f"--sensor-group must be one of {allowed_groups}")
+    if input_type == "x3_jpeg" and options.sensor_group not in ("left", "right"):
         raise PipelineError(
             "INSV input requires exactly one --sensor-group: left or right"
         )
+    if options.alignment_reference not in ("auto", *SENSOR_GROUPS):
+        raise PipelineError(
+            "--alignment-reference must be auto, left, head, or right"
+        )
+
+    groups = selected_groups(options)
+    resolve_alignment_reference(options, groups)
 
     binary_names = ["basalt_apriltag_cache", "basalt_vio", "basalt_mapper"]
     if input_type == "x3_jpeg":
         binary_names.append("basalt_x3_export")
-    if options.sensor_group == "both":
+    if len(groups) > 1:
         binary_names.append("basalt_map_align")
     for name in binary_names:
         binary = require_file(options.binary(name), name)
@@ -616,6 +760,57 @@ def build_alignment_command(
     ]
 
 
+def write_multi_alignment_manifest(
+    vio_runs: Dict[str, Path], reference_group: str, output_dir: Path
+) -> Path:
+    output_dir.mkdir(parents=True, exist_ok=True)
+    document = {
+        "format": "basalt_multi_map_alignment_input_v1",
+        "reference_group": reference_group,
+        "timebase": "shared_mcap_global_ns",
+        "sessions": [
+            {
+                "group": group,
+                "map": str(vio_runs[group] / "mapper_map.cereal"),
+                "trajectory": str(
+                    vio_runs[group] / "mapper_full_trajectory.txt"
+                ),
+            }
+            for group in vio_runs
+        ],
+    }
+    path = output_dir / "input_manifest.json"
+    path.write_text(json.dumps(document, indent=2) + "\n", encoding="utf-8")
+    return path.resolve()
+
+
+def build_multi_alignment_command(
+    options: PipelineOptions, manifest_path: Path, output_dir: Path
+) -> List[str]:
+    return [
+        str(options.binary("basalt_map_align")),
+        "--multi-session-manifest",
+        str(manifest_path),
+        "--output-dir",
+        str(output_dir),
+    ]
+
+
+def check_multi_alignment_outputs(
+    output_dir: Path, groups: Sequence[str]
+) -> None:
+    for filename in (
+        "alignment.json",
+        "evaluation_metrics.json",
+        "evaluation_metrics.md",
+        "merged_map.ply",
+    ):
+        require_file(output_dir / filename, f"map alignment output {filename}")
+    for group in groups:
+        filename = f"{group}_aligned_trajectory.txt"
+        require_file(output_dir / filename, f"map alignment output {filename}")
+
+
 def check_mapper_outputs(vio_run: Path) -> None:
     require_file(vio_run / "mapper_map.cereal", "mapper map")
     require_file(
@@ -735,6 +930,12 @@ def run_pipeline(
             recorder.set_output("x3_export_cache", cache_path)
 
         groups = selected_groups(options)
+        alignment_reference = resolve_alignment_reference(options, groups)
+        parameters = recorder.document["parameters"]
+        assert isinstance(parameters, dict)
+        parameters["detected_sensor_groups"] = groups
+        parameters["resolved_alignment_reference"] = alignment_reference
+        recorder.write()
         effective_configs = {
             group: write_effective_config(options, group, run_dir) for group in groups
         }
@@ -832,16 +1033,32 @@ def run_pipeline(
             )
             recorder.set_output(f"session_{group}", session_path)
 
-        if options.sensor_group == "both":
+        if len(groups) > 1:
             alignment_dir = (run_dir / "map_alignment").resolve()
+            if groups == ["left", "right"] and alignment_reference == "left":
+                alignment_command = build_alignment_command(
+                    options, vio_runs["left"], vio_runs["right"], alignment_dir
+                )
+                alignment_postcheck = lambda: check_alignment_outputs(
+                    alignment_dir
+                )
+            else:
+                manifest_path = write_multi_alignment_manifest(
+                    vio_runs, alignment_reference, alignment_dir
+                )
+                recorder.set_output("map_alignment_input", manifest_path)
+                alignment_command = build_multi_alignment_command(
+                    options, manifest_path, alignment_dir
+                )
+                alignment_postcheck = lambda: check_multi_alignment_outputs(
+                    alignment_dir, groups
+                )
             runner(
                 recorder, "map_alignment",
-                build_alignment_command(
-                    options, vio_runs["left"], vio_runs["right"], alignment_dir
-                ),
+                alignment_command,
                 logs_dir / f"{stage_index:02d}_map_alignment.log",
                 options.repo_root,
-                postcheck=lambda: check_alignment_outputs(alignment_dir),
+                postcheck=alignment_postcheck,
             )
             recorder.set_output("map_alignment", alignment_dir)
     except KeyboardInterrupt:
@@ -887,8 +1104,15 @@ def build_arg_parser() -> argparse.ArgumentParser:
         default="back,front",
     )
     parser.add_argument(
-        "--sensor-group", choices=("left", "right", "both"),
-        help="Side to process; required as left or right for INSV (MCAP default: both)",
+        "--sensor-group",
+        choices=("auto", "left", "head", "right", "both", "all"),
+        help=("Sensor groups to process; MCAP default auto-discovers all "
+              "complete groups, while INSV requires left or right"),
+    )
+    parser.add_argument(
+        "--alignment-reference",
+        choices=("auto", "left", "head", "right"), default="auto",
+        help="Common map frame; auto prefers head, then left",
     )
     parser.add_argument(
         "--x3-resize-ratio", "--x3-mcap-resize-ratio",
@@ -957,8 +1181,9 @@ def options_from_args(args: argparse.Namespace) -> PipelineOptions:
         sensor_group=(
             args.sensor_group
             if args.sensor_group is not None
-            else ("both" if dataset_path.suffix.lower() == ".mcap" else "")
+            else ("auto" if dataset_path.suffix.lower() == ".mcap" else "")
         ),
+        alignment_reference=args.alignment_reference,
         export_cache_root=(
             args.x3_export_cache_root.expanduser().resolve()
             if args.x3_export_cache_root is not None else None

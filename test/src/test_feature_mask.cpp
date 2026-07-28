@@ -196,6 +196,8 @@ TEST(X3FeatureMaskDiscovery, SelectsSensorGroupInCameraOrder) {
   touch(config_path);
   touch(directory.path / "feature_mask_left_back.png");
   touch(directory.path / "feature_mask_left_front.png");
+  touch(directory.path / "feature_mask_head_back.png");
+  touch(directory.path / "feature_mask_head_front.png");
   touch(directory.path / "feature_mask_right_back.png");
   touch(directory.path / "feature_mask_right_front.png");
 
@@ -209,6 +211,14 @@ TEST(X3FeatureMaskDiscovery, SelectsSensorGroupInCameraOrder) {
             (directory.path / "feature_mask_left_front.png").string());
 
   const std::vector<std::string> front_back = {"front", "back"};
+  const auto head = basalt::discoverX3FeatureMaskPaths(
+      config_path.string(), "head", front_back);
+  ASSERT_TRUE(head);
+  EXPECT_EQ((*head)[0],
+            (directory.path / "feature_mask_head_front.png").string());
+  EXPECT_EQ((*head)[1],
+            (directory.path / "feature_mask_head_back.png").string());
+
   const auto right = basalt::discoverX3FeatureMaskPaths(
       config_path.string(), "right", front_back);
   ASSERT_TRUE(right);

@@ -88,7 +88,7 @@ int main(int argc, char** argv) {
   std::string x3_mcap_camera_order = "front,back";
   double x3_mcap_resize_ratio = 0.375;
   std::string x3_mcap_cache_dir;
-  int x3_downsample = 2;
+  int x3_downsample = 1;
   int x3_cam_index = -1;
   size_t start_frame = 0;
   size_t max_frames = 0;
@@ -115,7 +115,7 @@ int main(int argc, char** argv) {
   app.add_option("--cam-calib", cam_calib_path,
                  "Optional external two-camera calibration for x3_mcap.");
   app.add_option("--x3-mcap-sensor-group", x3_mcap_sensor_group,
-                 "Required for x3_mcap: left or right.");
+                 "Required for x3_mcap: left, head, or right.");
   app.add_option("--x3-mcap-camera-order", x3_mcap_camera_order,
                  "Camera order for x3_mcap: front,back or back,front.")
       ->default_val(x3_mcap_camera_order);
@@ -184,8 +184,9 @@ int main(int argc, char** argv) {
       return 1;
     }
     if (x3_mcap_sensor_group != "left" &&
+        x3_mcap_sensor_group != "head" &&
         x3_mcap_sensor_group != "right") {
-      std::cerr << "--x3-mcap-sensor-group must be left or right" << std::endl;
+      std::cerr << "--x3-mcap-sensor-group must be left, head, or right" << std::endl;
       return 1;
     }
     if (!(x3_mcap_resize_ratio > 0.0 && x3_mcap_resize_ratio <= 1.0)) {

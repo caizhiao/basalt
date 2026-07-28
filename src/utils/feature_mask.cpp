@@ -61,9 +61,10 @@ std::optional<FeatureMaskPaths> discoverX3FeatureMaskPaths(
     throw std::invalid_argument(
         "X3 feature mask discovery requires --config-path");
   }
-  if (sensor_group != "left" && sensor_group != "right") {
+  if (sensor_group != "left" && sensor_group != "head" &&
+      sensor_group != "right") {
     throw std::invalid_argument(
-        "X3 feature mask sensor group must be left or right");
+        "X3 feature mask sensor group must be left, head, or right");
   }
   if (camera_order.size() != 2 || camera_order[0] == camera_order[1] ||
       (camera_order[0] != "front" && camera_order[0] != "back") ||

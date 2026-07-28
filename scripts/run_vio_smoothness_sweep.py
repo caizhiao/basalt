@@ -676,7 +676,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--variants", default=",".join(PRIMARY_VARIANTS))
     parser.add_argument("--sensor-group", default="left")
     parser.add_argument("--camera-order", default="back,front")
-    parser.add_argument("--x3-downsample", type=int, default=2)
+    parser.add_argument("--x3-downsample", type=int, default=1)
     parser.add_argument(
         "--start-frame",
         type=int,
