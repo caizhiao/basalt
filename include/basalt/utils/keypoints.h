@@ -43,8 +43,10 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 #include <basalt/image/image.h>
 #include <basalt/utils/sophus_utils.hpp>
 
+#include <basalt/optical_flow/optical_flow.h>
 #include <basalt/utils/common_types.h>
 #include <basalt/utils/feature_mask.h>
+#include <basalt/utils/mapper_feature_data.h>
 #include <basalt/camera/generic_camera.hpp>
 
 namespace basalt {
@@ -68,6 +70,13 @@ void computeAngles(const basalt::Image<const uint16_t>& img_raw,
 
 void computeDescriptors(const basalt::Image<const uint16_t>& img_raw,
                         KeypointsData& kd);
+
+MapperFeatureFrame::Ptr detectMapperFeatures(int64_t t_ns,
+                                             const OpticalFlowInput::Ptr& input,
+                                             int num_features,
+                                             const FeatureMask* mask = nullptr);
+
+KeypointsData keypointsFromMapperFeatures(const MapperCameraFeatures& features);
 
 void matchDescriptors(const std::vector<std::bitset<256>>& corner_descriptors_1,
                       const std::vector<std::bitset<256>>& corner_descriptors_2,

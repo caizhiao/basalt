@@ -35,6 +35,7 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 #pragma once
 
 #include <array>
+#include <bitset>
 #include <deque>
 #include <limits>
 #include <map>
@@ -429,6 +430,44 @@ class SqrtKeypointVioEstimator : public VioEstimatorBase,
     std::vector<double> reproj_errors_px;
   };
 
+  struct TrackDescriptorObservation {
+    TimeCamId tcid;
+    std::bitset<256> descriptor;
+  };
+
+  struct FeatureLocalMapPoint {
+    size_t id = 0;
+    Vec3 p_w = Vec3::Zero();
+    std::bitset<256> descriptor;
+    int64_t source_t_ns = 0;
+    size_t observation_count = 0;
+    double reprojection_rmse_px = 0.0;
+    double descriptor_median_hamming = 0.0;
+
+    EIGEN_MAKE_ALIGNED_OPERATOR_NEW
+  };
+
+  struct FeatureLocalMapObservation {
+    int64_t t_ns = 0;
+    size_t cam_id = 0;
+    size_t point_id = 0;
+    Vec2 point_px = Vec2::Zero();
+  };
+
+  struct FeatureLocalMapLinearization {
+    MatX H;
+    VecX b;
+    MatX J;
+    VecX r;
+    Scalar error = 0;
+    size_t frames = 0;
+    size_t observations = 0;
+    size_t used = 0;
+    size_t gated = 0;
+    size_t project_failed = 0;
+    std::vector<double> reproj_errors_px;
+  };
+
   struct ApriltagLocalMapPoseDiagnostics {
     size_t frames = 0;
     size_t samples = 0;
@@ -498,6 +537,22 @@ class SqrtKeypointVioEstimator : public VioEstimatorBase,
       std::vector<Eigen::aligned_vector<ApriltagCornerVisualization>>&
           apriltag_corners) const;
   void updateApriltagLocalMapPoseDiagnostics(int64_t current_t_ns);
+  MapperFeatureFrame::Ptr ensureMapperFeatureFrame(
+      const OpticalFlowResult::Ptr& frame, bool record_track_descriptors);
+  void recordFeatureTrackDescriptors(const OpticalFlowResult::Ptr& frame);
+  void appendFeatureLocalMapObservations(
+      const OpticalFlowResult::Ptr& frame,
+      const MapperFeatureFrame::Ptr& mapper_features);
+  void promoteFeatureLocalMap(
+      const std::set<int64_t>& poses_to_marg,
+      const std::unordered_set<KeypointId>& lost_landmarks);
+  void pruneFeatureLocalMap(const Vec3& current_position_w);
+  void linearizeFeatureLocalMap(const AbsOrderMap& aom,
+                                bool build_normal_equations,
+                                bool build_sqrt_system,
+                                FeatureLocalMapLinearization& lin) const;
+  Scalar computeFeatureLocalMapModelCostChange(
+      const FeatureLocalMapLinearization& lin, const VecX& inc) const;
   InitQualityStats computeInitQualityStats() const;
   bool computeInitImuMean(double window_s, int64_t t_ns, Vec3& accel_mean,
                           Vec3& gyro_mean, size_t& sample_count) const;
@@ -564,6 +619,7 @@ class SqrtKeypointVioEstimator : public VioEstimatorBase,
   // Input
 
   Eigen::aligned_map<int64_t, OpticalFlowResult::Ptr> prev_opt_flow_res;
+  std::map<int64_t, MapperFeatureFrame::Ptr> mapper_feature_frames;
   Eigen::aligned_map<int64_t, SE3> finalized_poses_pending;
   int64_t last_finalized_pose_t_ns = std::numeric_limits<int64_t>::min();
 
@@ -571,6 +627,11 @@ class SqrtKeypointVioEstimator : public VioEstimatorBase,
 
   // Marginalization
   MargLinData<Scalar> marg_data;
+
+  // Recursive prior used only for marg-data exported to Mapper. When
+  // configured, this follows the same visual/IMU/AprilTag marginalization as
+  // marg_data but intentionally omits descriptor LocalMap constraints.
+  MargLinData<Scalar> mapper_export_marg_data;
 
   // Used only for debug and log purporses.
   MargLinData<Scalar> nullspace_marg_data;
@@ -610,6 +671,13 @@ class SqrtKeypointVioEstimator : public VioEstimatorBase,
       init_relative_pose_cache;
   mutable std::mutex init_relative_pose_cache_mutex;
   mutable std::mutex init_apriltag_detection_mutex;
+  std::unordered_map<KeypointId, std::vector<TrackDescriptorObservation>>
+      feature_track_descriptors;
+  std::set<int64_t> feature_descriptor_keyframes;
+  Eigen::aligned_map<size_t, FeatureLocalMapPoint> feature_localmap_points;
+  std::map<int64_t, std::vector<FeatureLocalMapObservation>>
+      feature_localmap_observations;
+  size_t next_feature_localmap_point_id = 0;
   std::map<std::pair<int, int>, ApriltagLocalMapCorner>
       apriltag_localmap_corners;
   Eigen::aligned_map<int, SE3> apriltag_localmap_tag_poses;
@@ -626,6 +694,7 @@ class SqrtKeypointVioEstimator : public VioEstimatorBase,
   bool init_visual_debug_header_written = false;
 
   VioConfig config;
+  FeatureMask mapper_feature_mask;
 
   constexpr static Scalar vee_factor = Scalar(2.0);
   constexpr static Scalar initial_vee = Scalar(2.0);

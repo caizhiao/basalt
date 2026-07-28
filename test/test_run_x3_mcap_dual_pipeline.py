@@ -147,19 +147,22 @@ class X3McapDualPipelineTest(unittest.TestCase):
             self.assertIn("100", left)
             marg_format = left.index("--marg-image-format")
             marg_quality = left.index("--marg-jpeg-quality")
-            self.assertEqual(left[marg_format + 1], "jpeg")
+            self.assertEqual(left[marg_format + 1], "features")
             self.assertEqual(left[marg_quality + 1], "95")
 
             left_mapper = pipeline.build_mapper_command(
-                options, "left", options.output_root / "left" / "vio"
+                options, "left", options.output_root / "left" / "vio",
+                apriltag_cache=left_cache,
             )
             right_mapper = pipeline.build_mapper_command(
-                options, "right", options.output_root / "right" / "vio"
+                options, "right", options.output_root / "right" / "vio",
+                apriltag_cache=right_cache,
             )
             left_mapper_group = left_mapper.index("--x3-mcap-sensor-group")
             right_mapper_group = right_mapper.index("--x3-mcap-sensor-group")
             left_mapper_order = left_mapper.index("--x3-mcap-camera-order")
             left_mapper_timestamps = left_mapper.index("--image-timestamps")
+            left_mapper_cache = left_mapper.index("--apriltag-cache-path")
             self.assertEqual(left_mapper[left_mapper_group + 1], "left")
             self.assertEqual(right_mapper[right_mapper_group + 1], "right")
             self.assertEqual(
@@ -168,6 +171,9 @@ class X3McapDualPipelineTest(unittest.TestCase):
             self.assertEqual(
                 left_mapper[left_mapper_timestamps + 1],
                 str(options.output_root / "left" / "vio" / "image_timestamps_ns.txt"),
+            )
+            self.assertEqual(
+                left_mapper[left_mapper_cache + 1], str(left_cache)
             )
 
     def test_mixed_tag_sizes_are_shared_by_all_apriltag_stages(self):
@@ -201,6 +207,27 @@ class X3McapDualPipelineTest(unittest.TestCase):
                 flag = command.index("--apriltag-size-manifest")
                 self.assertEqual(command[flag + 1], str(manifest))
 
+    def test_effective_config_enables_feature_localmap_with_ab_fallback(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            options = self.make_options(root)
+            run_dir = root / "run"
+            effective = pipeline.write_effective_config(options, "left", run_dir)
+            document = json.loads(effective.read_text(encoding="utf-8"))
+            self.assertTrue(document["config.vio_feature_localmap_enabled"])
+            self.assertFalse(
+                document[
+                    "config.vio_feature_localmap_include_in_mapper_marg"
+                ]
+            )
+
+            disabled = replace(options, vio_feature_localmap=False)
+            effective = pipeline.write_effective_config(
+                disabled, "right", run_dir
+            )
+            document = json.loads(effective.read_text(encoding="utf-8"))
+            self.assertFalse(document["config.vio_feature_localmap_enabled"])
+
     def test_validation_rejects_duplicate_tag_size_ids(self):
         with tempfile.TemporaryDirectory() as directory:
             options = replace(
@@ -224,6 +251,8 @@ class X3McapDualPipelineTest(unittest.TestCase):
             "mapper_full_trajectory.txt",
             "mapper_vio_rate_trajectory.txt",
             "mapper_trajectory_smoothing.json",
+            "mapper_apriltag_reprojection_diagnostics.json",
+            "mapper_apriltag_reprojection_diagnostics.csv",
         )
         with tempfile.TemporaryDirectory() as directory:
             run_dir = Path(directory)
@@ -322,8 +351,14 @@ class X3McapDualPipelineTest(unittest.TestCase):
                 (run_dir / "pipeline_summary.json").read_text(encoding="utf-8")
             )
             self.assertEqual(summary["status"], "succeeded")
-            self.assertEqual(summary["parameters"]["marg_image_format"], "jpeg")
+            self.assertEqual(summary["parameters"]["marg_image_format"], "features")
             self.assertEqual(summary["parameters"]["marg_jpeg_quality"], 95)
+            self.assertIn(
+                "mapper_apriltag_diagnostics_json_left", summary["outputs"]
+            )
+            self.assertIn(
+                "mapper_apriltag_diagnostics_csv_right", summary["outputs"]
+            )
 
     def test_insv_requires_explicit_single_side(self):
         with tempfile.TemporaryDirectory() as directory:

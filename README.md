@@ -129,13 +129,37 @@ python3 scripts/run_x3_mcap_dual_pipeline.py \
   --sensor-group left
 ```
 
-The X3 pipeline stores the two keyframe images in each `marg-data/images/*.cereal`
-record as grayscale JPEG at quality 95 by default. Current mapper and feature-mask
-tools auto-detect both these versioned records and legacy raw cereal records. Use
-`--marg-image-format raw` to retain the legacy representation, or
-`--marg-jpeg-quality 1..100` to change the JPEG quality. Direct `basalt_vio`
-invocations continue to default to `raw` unless `--marg-image-format jpeg` is
-provided explicitly.
+The X3 pipeline defaults to feature-only marg-data. At every VIO keyframe it
+runs the same Mapper detector and oriented BRIEF-256 descriptor extractor, then
+stores only float32 2D coordinates/orientations and 32-byte descriptors in the versioned
+`marg-data/features/*.cereal` records. Mapper consumes these records directly,
+so the image detection stage is not repeated. Feature-only Mapper runs are
+headless and reuse the pipeline AprilTag cache because no source pixels remain.
+
+The X3 effective config also enables a bounded descriptor LocalMap in VIO. After
+sliding-window optimization, only landmarks passing observation, parallax,
+reprojection, and descriptor-consistency checks become fixed local points.
+Projected descriptor matches are PnP-RANSAC filtered and added as robust pose
+factors. These factors remain active in online VIO, while the recursive prior
+exported to Mapper excludes them by default so Mapper does not count the same
+image evidence through both descriptor LocalMap and its own feature tracks.
+Set `config.vio_feature_localmap_include_in_mapper_marg` to `true` only for
+legacy A/B comparison, or use `--disable-vio-feature-localmap` to disable the
+online LocalMap entirely. Mapper runs a Tag-first bootstrap when
+`config.mapper_apriltag_bootstrap_enabled` is true: it fixes the most-observed
+tag to remove the global gauge, replaces correlated marginalized relative-pose
+factors with an adjacent-keyframe chain, and optimizes poses and tags before
+visual matching. It then builds a low-weight temporal visual seed, applies
+pose-guided BoW loop matching, and runs robust joint visual/AprilTag/prior BA.
+The `mapper_apriltag_joint_*`, `mapper_prior_huber_thresh`,
+`mapper_bootstrap_chain_*`, `mapper_temporal_match_neighbors`,
+`mapper_pose_guided_epipolar_threshold`, `mapper_loop_*`, and
+`mapper_visual_seed_weight` config keys expose the corresponding weights and
+gates. Use
+`--marg-image-format jpeg --marg-jpeg-quality 1..100` when later image display or
+mask annotation is required, or `--marg-image-format raw` for the legacy pixel
+exact representation. Direct `basalt_vio` invocations still default to `raw`;
+pass `--marg-image-format features` explicitly to omit images.
 
 For INSV, the exporter uses the same centered calibration crop, KB4 fitting
 parameters, physical camera order (`cam0=back`, `cam1=front`), IMU noise, and
@@ -246,8 +270,22 @@ uses format v2 and records smoothing convergence and residual metrics together
 with the resampling method, requested/written counts, and skipped boundary/gap
 counts. The `--trajectory-smoothing-*` options expose knot interval, pose and
 keyframe observation scales, acceleration scales, robust thresholds, iteration
-count, and gap factor. This stage makes pose derivatives continuous and
-suppresses isolated jumps, but does not claim raw-IMU residual consistency.
+count, and gap factor. The continuous spline is authoritative for both VIO-rate and image-rate
+outputs. Optimized mapper keyframes remain quadratic soft observations rather
+than hard sample replacements, so isolated keyframe corrections cannot create
+output trajectory spikes. Acceleration regularization is quadratic by default;
+set `--trajectory-smoothing-accel-huber-delta` above zero only when robust
+acceleration tails are explicitly desired. This intentionally permits a small
+AprilTag reprojection compromise in exchange for lower constant-velocity
+residuals and does not claim raw-IMU residual consistency.
+
+`mapper_apriltag_reprojection_diagnostics.json` and `.csv` report the same raw
+pixel reprojection statistics at the VIO baseline, accepted Mapper iterations,
+final BA stages, and recovered/smoothed trajectories. Statistics are not gated
+or robustified and include overall, per-camera, per-tag, and VIO-common-tag
+views. `--vio-apriltag-corners` overrides the automatically discovered
+`apriltag_localmap_corners.csv`; a missing baseline is reported without
+disabling Mapper diagnostics.
 
 ### Dynamic foreground feature masks
 

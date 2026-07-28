@@ -30,6 +30,7 @@
         "config.vio_new_kf_keypoints_thresh": 0.7,
         "config.vio_debug": false,
         "config.vio_extended_logging": true,
+        "config.vio_feature_localmap_include_in_mapper_marg": false,
         "config.vio_obs_std_dev": 0.5,
         "config.vio_obs_huber_thresh": 1.0,
         "config.vio_reprojection_outlier_threshold_px": 5.0,
@@ -140,6 +141,18 @@
         "config.mapper_apriltag_init_max_reproj_error_px": 3.0,
         "config.mapper_apriltag_obs_std_dev": 0.5,
         "config.mapper_apriltag_huber_thresh": 3.0,
-        "config.mapper_apriltag_allowed_cams": [0]
+        "config.mapper_apriltag_allowed_cams": [0],
+        "config.mapper_apriltag_bootstrap_enabled": true,
+        "config.mapper_apriltag_joint_weight": 4.0,
+        "config.mapper_apriltag_joint_huber_px": 6.0,
+        "config.mapper_prior_huber_thresh": 3.0,
+        "config.mapper_bootstrap_chain_translation_std_m": 0.05,
+        "config.mapper_bootstrap_chain_rotation_std_deg": 2.0,
+        "config.mapper_temporal_match_neighbors": 4,
+        "config.mapper_pose_guided_epipolar_threshold": 0.001,
+        "config.mapper_loop_rotation_gate_deg": 5.0,
+        "config.mapper_loop_translation_gate_deg": 20.0,
+        "config.mapper_loop_min_baseline_m": 0.1,
+        "config.mapper_visual_seed_weight": 0.25
     }
 }

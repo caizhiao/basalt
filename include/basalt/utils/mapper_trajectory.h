@@ -38,9 +38,10 @@ struct MapperTrajectorySmoothingOptions {
   double linear_accel_std_dev_mps2 = 15.0;
   double angular_accel_std_dev_radps2 = 25.0;
   double pose_huber_delta = 3.0;
-  double accel_huber_delta = 2.0;
+  // Zero keeps acceleration regularization quadratic; positive enables Huber.
+  double accel_huber_delta = 0.0;
   double max_dt_factor = 1.5;
-  int max_iterations = 10;
+  int max_iterations = 30;
   bool startup_trimming_enabled = true;
   int64_t startup_stable_window_ns = 1000000000;
   double startup_translation_jump_threshold_m = 0.03;

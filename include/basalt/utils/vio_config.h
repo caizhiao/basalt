@@ -38,8 +38,8 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 #include <string>
 #include <vector>
 
-#include <basalt/utils/feature_mask.h>
 #include <basalt/utils/apriltag_size_manifest.h>
+#include <basalt/utils/feature_mask.h>
 
 namespace basalt {
 
@@ -187,6 +187,30 @@ struct VioConfig {
   double vio_apriltag_localmap_huber_thresh;
   double vio_apriltag_localmap_max_reproj_error_px;
   double vio_apriltag_localmap_max_pnp_rmse_px;
+  // Runtime feature extraction used by feature-only marg-data output.
+  bool vio_mapper_feature_output_enabled;
+  bool vio_feature_localmap_enabled;
+  // Keep descriptor LocalMap constraints in the online VIO prior, but exclude
+  // them from the prior exported to Mapper by default.
+  bool vio_feature_localmap_include_in_mapper_marg;
+  int vio_feature_localmap_max_points;
+  double vio_feature_localmap_active_radius_m;
+  double vio_feature_localmap_prune_radius_m;
+  int vio_feature_localmap_min_observations;
+  int vio_feature_localmap_min_descriptor_observations;
+  double vio_feature_localmap_min_parallax_deg;
+  double vio_feature_localmap_max_reproj_rmse_px;
+  int vio_feature_localmap_max_promotions_per_kf;
+  int vio_feature_localmap_descriptor_consistency_hamming;
+  double vio_feature_localmap_projection_radius_px;
+  int vio_feature_localmap_max_hamming;
+  double vio_feature_localmap_second_best_ratio;
+  int vio_feature_localmap_pnp_min_inliers;
+  double vio_feature_localmap_pnp_reproj_px;
+  int vio_feature_localmap_max_matches_per_frame;
+  double vio_feature_localmap_obs_std_dev;
+  double vio_feature_localmap_huber_thresh;
+  double vio_feature_localmap_max_reproj_error_px;
   int vio_no_overlap_reference_cam;
   int vio_no_overlap_secondary_start_frame;
   bool vio_no_overlap_lock_selected_cam_after_init;
@@ -236,6 +260,18 @@ struct VioConfig {
   double mapper_apriltag_obs_std_dev;
   double mapper_apriltag_huber_thresh;
   std::vector<int> mapper_apriltag_allowed_cams;
+  bool mapper_apriltag_bootstrap_enabled;
+  double mapper_apriltag_joint_weight;
+  double mapper_apriltag_joint_huber_px;
+  double mapper_prior_huber_thresh;
+  double mapper_bootstrap_chain_translation_std_m;
+  double mapper_bootstrap_chain_rotation_std_deg;
+  int mapper_temporal_match_neighbors;
+  double mapper_pose_guided_epipolar_threshold;
+  double mapper_loop_rotation_gate_deg;
+  double mapper_loop_translation_gate_deg;
+  double mapper_loop_min_baseline_m;
+  double mapper_visual_seed_weight;
 
   std::vector<X3VirtualDsCameraConfig> x3_remap_virtual_cameras;
   X3McapImuCam0Config x3_mcap_T_imu_cam0;

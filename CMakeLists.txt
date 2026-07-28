@@ -427,6 +427,7 @@ target_sources(basalt
     ${CMAKE_CURRENT_SOURCE_DIR}/include/basalt/utils/imu_types.h
     ${CMAKE_CURRENT_SOURCE_DIR}/include/basalt/utils/keypoints.h
     ${CMAKE_CURRENT_SOURCE_DIR}/include/basalt/utils/mapper_trajectory.h
+    ${CMAKE_CURRENT_SOURCE_DIR}/include/basalt/utils/mapper_apriltag_diagnostics.h
     ${CMAKE_CURRENT_SOURCE_DIR}/include/basalt/utils/map_alignment.h
     ${CMAKE_CURRENT_SOURCE_DIR}/include/basalt/utils/nfr.h
     ${CMAKE_CURRENT_SOURCE_DIR}/include/basalt/utils/sim_utils.h
@@ -466,6 +467,7 @@ target_sources(basalt
     ${CMAKE_CURRENT_SOURCE_DIR}/src/utils/keypoints.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/utils/feature_mask.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/utils/mapper_trajectory.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/utils/mapper_apriltag_diagnostics.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/utils/map_alignment.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/utils/apriltag_cache.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/utils/apriltag_size_manifest.cpp
@@ -561,7 +563,7 @@ endif()
 
 if(BASALT_BUILD_MAPPER)
   add_executable(basalt_mapper src/mapper.cpp)
-  target_link_libraries(basalt_mapper basalt ${BASALT_PANGO_TARGETS} basalt::cli11)
+  target_link_libraries(basalt_mapper basalt apriltag ${BASALT_PANGO_TARGETS} basalt::cli11)
   basalt_add_gui_link_options(basalt_mapper)
   basalt_add_macos_runtime_paths(basalt_mapper)
   list(APPEND BASALT_INSTALL_TARGETS basalt_mapper)

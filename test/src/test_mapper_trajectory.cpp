@@ -284,6 +284,10 @@ TEST(MapperTrajectoryTest, SmoothingRejectsInvalidOptions) {
   options.knot_interval_ns = 0;
   EXPECT_THROW(basalt::smoothMapperTrajectory(trajectory, trajectory, options),
                std::invalid_argument);
+  options = {};
+  options.accel_huber_delta = -1.0;
+  EXPECT_THROW(basalt::smoothMapperTrajectory(trajectory, trajectory, options),
+               std::invalid_argument);
 }
 
 TEST(MapperTrajectoryTest, ParsesStrictNanosecondTimestamps) {

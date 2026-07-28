@@ -51,7 +51,8 @@ class PipelineOptions:
     time_reference: str = "exposure_center"
     insv_tag_size_m: float = 0.5
     apriltag_tag_sizes: Tuple[str, ...] = ()
-    marg_image_format: str = "jpeg"
+    marg_image_format: str = "features"
+    vio_feature_localmap: bool = True
     marg_jpeg_quality: int = 95
 
     def binary(self, name: str) -> Path:
@@ -85,6 +86,7 @@ class PipelineRecorder:
                 "apriltag_tag_sizes": list(options.apriltag_tag_sizes),
                 "marg_image_format": options.marg_image_format,
                 "marg_jpeg_quality": options.marg_jpeg_quality,
+                "vio_feature_localmap": options.vio_feature_localmap,
             },
             "stages": [],
             "outputs": {},
@@ -319,8 +321,10 @@ def validate_options(options: PipelineOptions) -> None:
         raise PipelineError("--x3-downsample must be at least 1")
     if options.start_frame < 0:
         raise PipelineError("--start-frame must be non-negative")
-    if options.marg_image_format not in ("raw", "jpeg"):
-        raise PipelineError("--marg-image-format must be raw or jpeg")
+    if options.marg_image_format not in ("raw", "jpeg", "features"):
+        raise PipelineError(
+            "--marg-image-format must be raw, jpeg, or features"
+        )
     if not 1 <= options.marg_jpeg_quality <= 100:
         raise PipelineError("--marg-jpeg-quality must be in [1, 100]")
     if options.time_reference not in ("exposure_center", "frame_pts"):
@@ -435,6 +439,12 @@ def write_effective_config(options: PipelineOptions, group: str, run_dir: Path) 
             root["config.feature_exclusion_mask_paths"] = [
                 str(path.resolve()) for path in mask_paths
             ]
+    root["config.vio_feature_localmap_enabled"] = (
+        options.vio_feature_localmap
+    )
+    root.setdefault(
+        "config.vio_feature_localmap_include_in_mapper_marg", False
+    )
     group_dir = run_dir / group
     group_dir.mkdir(parents=True, exist_ok=True)
     output_path = group_dir / "effective_config.json"
@@ -563,6 +573,7 @@ def build_mapper_command(
     options: PipelineOptions, sensor_group: str, vio_run: Path,
     config_path: Optional[Path] = None,
     apriltag_size_manifest: Optional[Path] = None,
+    apriltag_cache: Optional[Path] = None,
 ) -> List[str]:
     command = [
         str(options.binary("basalt_mapper")),
@@ -578,6 +589,8 @@ def build_mapper_command(
             "--x3-mcap-camera-order", options.camera_order,
         ]
     command += ["--map-output", str(vio_run / "mapper_map.cereal")]
+    if apriltag_cache is not None:
+        command += ["--apriltag-cache-path", str(apriltag_cache)]
     if apriltag_size_manifest is not None:
         command += [
             "--apriltag-size-manifest", str(apriltag_size_manifest)
@@ -614,6 +627,14 @@ def check_mapper_outputs(vio_run: Path) -> None:
     )
     require_file(
         vio_run / "mapper_trajectory_smoothing.json", "mapper smoothing report"
+    )
+    require_file(
+        vio_run / "mapper_apriltag_reprojection_diagnostics.json",
+        "mapper AprilTag reprojection diagnostics JSON",
+    )
+    require_file(
+        vio_run / "mapper_apriltag_reprojection_diagnostics.csv",
+        "mapper AprilTag reprojection diagnostics CSV",
     )
 
 
@@ -775,11 +796,16 @@ def run_pipeline(
 
         for group in groups:
             vio_run = vio_runs[group]
+            prepared_cache = vio_run / "apriltag_detections_vio.csv"
+            mapper_cache = (
+                prepared_cache if prepared_cache.is_file()
+                else cache_paths[group]
+            )
             runner(
                 recorder, f"mapper_{group}",
                 build_mapper_command(
                     options, group, vio_run, effective_configs[group],
-                    size_manifest_paths[group],
+                    size_manifest_paths[group], mapper_cache,
                 ),
                 logs_dir / f"{stage_index:02d}_mapper_{group}.log",
                 options.repo_root,
@@ -795,6 +821,14 @@ def run_pipeline(
             recorder.set_output(
                 f"mapper_trajectory_{group}",
                 vio_run / "mapper_full_trajectory.txt",
+            )
+            recorder.set_output(
+                f"mapper_apriltag_diagnostics_json_{group}",
+                vio_run / "mapper_apriltag_reprojection_diagnostics.json",
+            )
+            recorder.set_output(
+                f"mapper_apriltag_diagnostics_csv_{group}",
+                vio_run / "mapper_apriltag_reprojection_diagnostics.csv",
             )
             recorder.set_output(f"session_{group}", session_path)
 
@@ -860,14 +894,20 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--x3-resize-ratio", "--x3-mcap-resize-ratio",
         dest="x3_resize_ratio", type=float, default=0.375,
     )
-    parser.add_argument("--x3-downsample", type=int, default=2)
+    parser.add_argument("--x3-downsample", type=int, default=1)
     parser.add_argument(
-        "--marg-image-format", choices=("raw", "jpeg"), default="jpeg",
-        help="Marg-data keyframe image encoding (default: jpeg)",
+        "--marg-image-format", choices=("raw", "jpeg", "features"),
+        default="features",
+        help="Marg-data visual payload (default: precomputed features)",
     )
     parser.add_argument(
         "--marg-jpeg-quality", type=int, default=95,
         help="JPEG quality for compressed marg-data images (default: 95)",
+    )
+    parser.add_argument(
+        "--disable-vio-feature-localmap", action="store_false",
+        dest="vio_feature_localmap", default=True,
+        help="Disable the fixed descriptor LocalMap for A/B comparison",
     )
     parser.add_argument(
         "--x3-export-cache-root", type=Path,
@@ -929,6 +969,7 @@ def options_from_args(args: argparse.Namespace) -> PipelineOptions:
         apriltag_tag_sizes=tuple(args.apriltag_tag_size),
         marg_image_format=args.marg_image_format,
         marg_jpeg_quality=args.marg_jpeg_quality,
+        vio_feature_localmap=args.vio_feature_localmap,
     )
 
 

@@ -143,6 +143,27 @@ VioConfig::VioConfig() {
   vio_apriltag_localmap_huber_thresh = 5.0;
   vio_apriltag_localmap_max_reproj_error_px = 15.0;
   vio_apriltag_localmap_max_pnp_rmse_px = 0.3;
+  vio_mapper_feature_output_enabled = false;
+  vio_feature_localmap_enabled = false;
+  vio_feature_localmap_include_in_mapper_marg = false;
+  vio_feature_localmap_max_points = 20000;
+  vio_feature_localmap_active_radius_m = 50.0;
+  vio_feature_localmap_prune_radius_m = 75.0;
+  vio_feature_localmap_min_observations = 5;
+  vio_feature_localmap_min_descriptor_observations = 3;
+  vio_feature_localmap_min_parallax_deg = 1.5;
+  vio_feature_localmap_max_reproj_rmse_px = 1.5;
+  vio_feature_localmap_max_promotions_per_kf = 200;
+  vio_feature_localmap_descriptor_consistency_hamming = 50;
+  vio_feature_localmap_projection_radius_px = 40.0;
+  vio_feature_localmap_max_hamming = 60;
+  vio_feature_localmap_second_best_ratio = 1.2;
+  vio_feature_localmap_pnp_min_inliers = 20;
+  vio_feature_localmap_pnp_reproj_px = 3.0;
+  vio_feature_localmap_max_matches_per_frame = 150;
+  vio_feature_localmap_obs_std_dev = 2.0;
+  vio_feature_localmap_huber_thresh = 3.0;
+  vio_feature_localmap_max_reproj_error_px = 5.0;
   vio_no_overlap_reference_cam = -1;
   vio_no_overlap_secondary_start_frame = 0;
   vio_no_overlap_lock_selected_cam_after_init = false;
@@ -196,6 +217,18 @@ VioConfig::VioConfig() {
   mapper_apriltag_obs_std_dev = 0.5;
   mapper_apriltag_huber_thresh = 3.0;
   mapper_apriltag_allowed_cams.clear();
+  mapper_apriltag_bootstrap_enabled = true;
+  mapper_apriltag_joint_weight = 4.0;
+  mapper_apriltag_joint_huber_px = 6.0;
+  mapper_prior_huber_thresh = 3.0;
+  mapper_bootstrap_chain_translation_std_m = 0.05;
+  mapper_bootstrap_chain_rotation_std_deg = 2.0;
+  mapper_temporal_match_neighbors = 4;
+  mapper_pose_guided_epipolar_threshold = 1e-3;
+  mapper_loop_rotation_gate_deg = 5.0;
+  mapper_loop_translation_gate_deg = 20.0;
+  mapper_loop_min_baseline_m = 0.1;
+  mapper_visual_seed_weight = 0.25;
 
   x3_remap_virtual_cameras.clear();
   x3_mcap_T_imu_cam0 = X3McapImuCam0Config();
@@ -211,6 +244,39 @@ void VioConfig::save(const std::string& filename) {
     archive(*this);
   }
   os.close();
+
+  std::ifstream input(filename);
+  nlohmann::json json = nlohmann::json::parse(input, nullptr, false);
+  input.close();
+  if (!json.is_discarded()) {
+    nlohmann::json& root =
+        json.contains("value0") && json["value0"].is_object()
+            ? json["value0"]
+            : json;
+    root["config.mapper_apriltag_bootstrap_enabled"] =
+        mapper_apriltag_bootstrap_enabled;
+    root["config.mapper_apriltag_joint_weight"] =
+        mapper_apriltag_joint_weight;
+    root["config.mapper_apriltag_joint_huber_px"] =
+        mapper_apriltag_joint_huber_px;
+    root["config.mapper_prior_huber_thresh"] = mapper_prior_huber_thresh;
+    root["config.mapper_bootstrap_chain_translation_std_m"] =
+        mapper_bootstrap_chain_translation_std_m;
+    root["config.mapper_bootstrap_chain_rotation_std_deg"] =
+        mapper_bootstrap_chain_rotation_std_deg;
+    root["config.mapper_temporal_match_neighbors"] =
+        mapper_temporal_match_neighbors;
+    root["config.mapper_pose_guided_epipolar_threshold"] =
+        mapper_pose_guided_epipolar_threshold;
+    root["config.mapper_loop_rotation_gate_deg"] =
+        mapper_loop_rotation_gate_deg;
+    root["config.mapper_loop_translation_gate_deg"] =
+        mapper_loop_translation_gate_deg;
+    root["config.mapper_loop_min_baseline_m"] = mapper_loop_min_baseline_m;
+    root["config.mapper_visual_seed_weight"] = mapper_visual_seed_weight;
+    std::ofstream output(filename);
+    output << json.dump(4);
+  }
 }
 
 void VioConfig::load(const std::string& filename) {
@@ -372,6 +438,48 @@ void VioConfig::load(const std::string& filename) {
                 vio_apriltag_localmap_max_reproj_error_px);
     read_double("config.vio_apriltag_localmap_max_pnp_rmse_px",
                 vio_apriltag_localmap_max_pnp_rmse_px);
+    read_bool("config.vio_mapper_feature_output_enabled",
+              vio_mapper_feature_output_enabled);
+    read_bool("config.vio_feature_localmap_enabled",
+              vio_feature_localmap_enabled);
+    read_bool("config.vio_feature_localmap_include_in_mapper_marg",
+              vio_feature_localmap_include_in_mapper_marg);
+    read_int("config.vio_feature_localmap_max_points",
+             vio_feature_localmap_max_points);
+    read_double("config.vio_feature_localmap_active_radius_m",
+                vio_feature_localmap_active_radius_m);
+    read_double("config.vio_feature_localmap_prune_radius_m",
+                vio_feature_localmap_prune_radius_m);
+    read_int("config.vio_feature_localmap_min_observations",
+             vio_feature_localmap_min_observations);
+    read_int("config.vio_feature_localmap_min_descriptor_observations",
+             vio_feature_localmap_min_descriptor_observations);
+    read_double("config.vio_feature_localmap_min_parallax_deg",
+                vio_feature_localmap_min_parallax_deg);
+    read_double("config.vio_feature_localmap_max_reproj_rmse_px",
+                vio_feature_localmap_max_reproj_rmse_px);
+    read_int("config.vio_feature_localmap_max_promotions_per_kf",
+             vio_feature_localmap_max_promotions_per_kf);
+    read_int("config.vio_feature_localmap_descriptor_consistency_hamming",
+             vio_feature_localmap_descriptor_consistency_hamming);
+    read_double("config.vio_feature_localmap_projection_radius_px",
+                vio_feature_localmap_projection_radius_px);
+    read_int("config.vio_feature_localmap_max_hamming",
+             vio_feature_localmap_max_hamming);
+    read_double("config.vio_feature_localmap_second_best_ratio",
+                vio_feature_localmap_second_best_ratio);
+    read_int("config.vio_feature_localmap_pnp_min_inliers",
+             vio_feature_localmap_pnp_min_inliers);
+    read_double("config.vio_feature_localmap_pnp_reproj_px",
+                vio_feature_localmap_pnp_reproj_px);
+    read_int("config.vio_feature_localmap_max_matches_per_frame",
+             vio_feature_localmap_max_matches_per_frame);
+    read_double("config.vio_feature_localmap_obs_std_dev",
+                vio_feature_localmap_obs_std_dev);
+    read_double("config.vio_feature_localmap_huber_thresh",
+                vio_feature_localmap_huber_thresh);
+    read_double("config.vio_feature_localmap_max_reproj_error_px",
+                vio_feature_localmap_max_reproj_error_px);
     read_int("config.vio_no_overlap_reference_cam",
              vio_no_overlap_reference_cam);
     read_int("config.vio_no_overlap_secondary_start_frame",
@@ -393,6 +501,30 @@ void VioConfig::load(const std::string& filename) {
                 mapper_apriltag_obs_std_dev);
     read_double("config.mapper_apriltag_huber_thresh",
                 mapper_apriltag_huber_thresh);
+    read_bool("config.mapper_apriltag_bootstrap_enabled",
+              mapper_apriltag_bootstrap_enabled);
+    read_double("config.mapper_apriltag_joint_weight",
+                mapper_apriltag_joint_weight);
+    read_double("config.mapper_apriltag_joint_huber_px",
+                mapper_apriltag_joint_huber_px);
+    read_double("config.mapper_prior_huber_thresh",
+                mapper_prior_huber_thresh);
+    read_double("config.mapper_bootstrap_chain_translation_std_m",
+                mapper_bootstrap_chain_translation_std_m);
+    read_double("config.mapper_bootstrap_chain_rotation_std_deg",
+                mapper_bootstrap_chain_rotation_std_deg);
+    read_int("config.mapper_temporal_match_neighbors",
+             mapper_temporal_match_neighbors);
+    read_double("config.mapper_pose_guided_epipolar_threshold",
+                mapper_pose_guided_epipolar_threshold);
+    read_double("config.mapper_loop_rotation_gate_deg",
+                mapper_loop_rotation_gate_deg);
+    read_double("config.mapper_loop_translation_gate_deg",
+                mapper_loop_translation_gate_deg);
+    read_double("config.mapper_loop_min_baseline_m",
+                mapper_loop_min_baseline_m);
+    read_double("config.mapper_visual_seed_weight",
+                mapper_visual_seed_weight);
 
     const nlohmann::json json = nlohmann::json::parse(text, nullptr, false);
     if (!json.is_discarded()) {
@@ -769,6 +901,34 @@ void VioConfig::load(const std::string& filename) {
               << std::endl;
     std::abort();
   }
+  if (vio_feature_localmap_max_points < 1 ||
+      !(vio_feature_localmap_active_radius_m > 0.0) ||
+      vio_feature_localmap_prune_radius_m <
+          vio_feature_localmap_active_radius_m ||
+      vio_feature_localmap_min_observations < 2 ||
+      vio_feature_localmap_min_descriptor_observations < 1 ||
+      vio_feature_localmap_min_descriptor_observations >
+          vio_feature_localmap_min_observations ||
+      !(vio_feature_localmap_min_parallax_deg >= 0.0) ||
+      !(vio_feature_localmap_max_reproj_rmse_px > 0.0) ||
+      vio_feature_localmap_max_promotions_per_kf < 1 ||
+      vio_feature_localmap_descriptor_consistency_hamming < 0 ||
+      vio_feature_localmap_descriptor_consistency_hamming > 256 ||
+      !(vio_feature_localmap_projection_radius_px > 0.0) ||
+      vio_feature_localmap_max_hamming < 0 ||
+      vio_feature_localmap_max_hamming > 256 ||
+      !(vio_feature_localmap_second_best_ratio > 1.0) ||
+      vio_feature_localmap_pnp_min_inliers < 4 ||
+      !(vio_feature_localmap_pnp_reproj_px > 0.0) ||
+      vio_feature_localmap_max_matches_per_frame <
+          vio_feature_localmap_pnp_min_inliers ||
+      !(vio_feature_localmap_obs_std_dev > 0.0) ||
+      vio_feature_localmap_huber_thresh < 0.0 ||
+      vio_feature_localmap_max_reproj_error_px < 0.0) {
+    std::cerr << "Invalid VIO feature LocalMap configuration" << std::endl;
+    std::abort();
+  }
+
   if (mapper_apriltag_enabled && mapper_apriltag_family != "tag36h11") {
     std::cerr << "Unsupported config.mapper_apriltag_family "
               << mapper_apriltag_family << std::endl;
@@ -782,7 +942,19 @@ void VioConfig::load(const std::string& filename) {
       mapper_apriltag_min_frames_per_tag < 2 ||
       mapper_apriltag_init_max_reproj_error_px < 0.0 ||
       !(mapper_apriltag_obs_std_dev > 0.0) ||
-      mapper_apriltag_huber_thresh < 0.0) {
+      mapper_apriltag_huber_thresh < 0.0 ||
+      !(mapper_apriltag_joint_weight > 0.0) ||
+      mapper_apriltag_joint_huber_px < 0.0 ||
+      mapper_prior_huber_thresh < 0.0 ||
+      !(mapper_bootstrap_chain_translation_std_m > 0.0) ||
+      !(mapper_bootstrap_chain_rotation_std_deg > 0.0) ||
+      mapper_temporal_match_neighbors < 1 ||
+      !(mapper_pose_guided_epipolar_threshold > 0.0) ||
+      mapper_loop_rotation_gate_deg < 0.0 ||
+      mapper_loop_translation_gate_deg < 0.0 ||
+      mapper_loop_min_baseline_m < 0.0 ||
+      !(mapper_visual_seed_weight > 0.0 &&
+        mapper_visual_seed_weight <= 1.0)) {
     std::cerr << "Invalid mapper AprilTag configuration" << std::endl;
     std::abort();
   }

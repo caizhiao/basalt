@@ -26,6 +26,7 @@ TEST(VioTestSuite, InitPerformanceConfigDefaultsPreserveLegacyBehavior) {
   EXPECT_EQ(config.mapper_apriltag_detection_threads, 0);
   EXPECT_EQ(config.mapper_apriltag_min_frames_per_tag, 2);
   EXPECT_TRUE(config.mapper_apriltag_allowed_cams.empty());
+  EXPECT_FALSE(config.vio_feature_localmap_include_in_mapper_marg);
 }
 
 static const double accel_std_dev = 0.23;

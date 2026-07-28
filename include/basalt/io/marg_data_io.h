@@ -44,6 +44,7 @@ namespace basalt {
 enum class MargDataImageEncoding {
   RawCereal,
   Jpeg,
+  MapperFeatures,
 };
 
 struct MargDataSaverOptions {
@@ -71,6 +72,7 @@ class MargDataSaver {
 };
 
 OpticalFlowResult::Ptr loadOpticalFlowResult(const std::string& path);
+MapperFeatureFrame::Ptr loadMapperFeatureFrame(const std::string& path);
 
 class MargDataLoader {
  public:

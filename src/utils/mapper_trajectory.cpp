@@ -502,14 +502,17 @@ void addPoseLinearization(SparseHashAccumulator<double>& accumulator,
                           const TrajectorySpline& spline,
                           const TimedPose& measurement,
                           double position_std_dev_m,
-                          double rotation_std_dev_rad, double huber_delta) {
+                          double rotation_std_dev_rad, double huber_delta,
+                          bool robust = true) {
   PositionSpline::JacobianStruct position_jacobian;
   const Eigen::Vector3d position_residual =
       spline.position.evaluate(measurement.t_ns, &position_jacobian) -
       measurement.T_w_i.translation();
   addPositionResidual(
       accumulator, position_jacobian, position_residual,
-      huberWeight(position_residual.norm(), position_std_dev_m, huber_delta));
+      robust ? huberWeight(position_residual.norm(), position_std_dev_m,
+                           huber_delta)
+             : 1.0 / (position_std_dev_m * position_std_dev_m));
 
   OrientationSpline::JacobianStruct orientation_jacobian;
   const Eigen::Vector3d orientation_residual =
@@ -517,8 +520,11 @@ void addPoseLinearization(SparseHashAccumulator<double>& accumulator,
                           measurement.T_w_i.so3(), &orientation_jacobian);
   addOrientationResidual(accumulator, orientation_jacobian,
                          orientation_residual,
-                         huberWeight(orientation_residual.norm(),
-                                     rotation_std_dev_rad, huber_delta));
+                         robust
+                             ? huberWeight(orientation_residual.norm(),
+                                           rotation_std_dev_rad, huber_delta)
+                             : 1.0 / (rotation_std_dev_rad *
+                                      rotation_std_dev_rad));
 }
 
 void addAccelerationLinearization(
@@ -527,19 +533,28 @@ void addAccelerationLinearization(
   PositionSpline::JacobianStruct position_jacobian;
   const Eigen::Vector3d linear_acceleration =
       spline.position.acceleration(t_ns, &position_jacobian);
-  addPositionResidual(
-      accumulator, position_jacobian, linear_acceleration,
-      huberWeight(linear_acceleration.norm(), options.linear_accel_std_dev_mps2,
-                  options.accel_huber_delta));
+  const double linear_accel_weight =
+      options.accel_huber_delta > 0.0
+          ? huberWeight(linear_acceleration.norm(),
+                        options.linear_accel_std_dev_mps2,
+                        options.accel_huber_delta)
+          : 1.0 / (options.linear_accel_std_dev_mps2 *
+                   options.linear_accel_std_dev_mps2);
+  addPositionResidual(accumulator, position_jacobian, linear_acceleration,
+                      linear_accel_weight);
 
   OrientationSpline::JacobianStruct orientation_jacobian;
   const Eigen::Vector3d angular_acceleration =
       spline.orientation.accelerationBody(t_ns, &orientation_jacobian);
+  const double angular_accel_weight =
+      options.accel_huber_delta > 0.0
+          ? huberWeight(angular_acceleration.norm(),
+                        options.angular_accel_std_dev_radps2,
+                        options.accel_huber_delta)
+          : 1.0 / (options.angular_accel_std_dev_radps2 *
+                   options.angular_accel_std_dev_radps2);
   addOrientationResidual(accumulator, orientation_jacobian,
-                         angular_acceleration,
-                         huberWeight(angular_acceleration.norm(),
-                                     options.angular_accel_std_dev_radps2,
-                                     options.accel_huber_delta));
+                         angular_acceleration, angular_accel_weight);
 }
 
 std::vector<TimedPose, Eigen::aligned_allocator<TimedPose>> segmentAnchors(
@@ -555,15 +570,23 @@ std::vector<TimedPose, Eigen::aligned_allocator<TimedPose>> segmentAnchors(
 
 double poseObjective(const TrajectorySpline& spline,
                      const TimedPose& measurement, double position_std_dev_m,
-                     double rotation_std_dev_rad, double huber_delta) {
+                     double rotation_std_dev_rad, double huber_delta,
+                     bool robust = true) {
   const Eigen::Vector3d position_residual =
       spline.position.evaluate(measurement.t_ns) -
       measurement.T_w_i.translation();
   const Eigen::Vector3d orientation_residual = orientationResidual(
       spline.orientation, measurement.t_ns, measurement.T_w_i.so3());
-  return huberCost(position_residual.norm(), position_std_dev_m, huber_delta) +
-         huberCost(orientation_residual.norm(), rotation_std_dev_rad,
-                   huber_delta);
+  const double position_norm = position_residual.norm() / position_std_dev_m;
+  const double rotation_norm =
+      orientation_residual.norm() / rotation_std_dev_rad;
+  return robust
+             ? huberCost(position_residual.norm(), position_std_dev_m,
+                         huber_delta) +
+                   huberCost(orientation_residual.norm(),
+                             rotation_std_dev_rad, huber_delta)
+             : 0.5 * (position_norm * position_norm +
+                      rotation_norm * rotation_norm);
 }
 
 double segmentObjective(
@@ -576,24 +599,38 @@ double segmentObjective(
     objective +=
         poseObjective(spline, trajectory[i], options.position_std_dev_m,
                       options.rotation_std_dev_rad, options.pose_huber_delta);
-    objective +=
-        huberCost(spline.position.acceleration(trajectory[i].t_ns).norm(),
-                  options.linear_accel_std_dev_mps2, options.accel_huber_delta);
-    objective += huberCost(
-        spline.orientation.accelerationBody(trajectory[i].t_ns).norm(),
-        options.angular_accel_std_dev_radps2, options.accel_huber_delta);
+    const double linear_accel_norm =
+        spline.position.acceleration(trajectory[i].t_ns).norm();
+    const double angular_accel_norm =
+        spline.orientation.accelerationBody(trajectory[i].t_ns).norm();
+    if (options.accel_huber_delta > 0.0) {
+      objective += huberCost(linear_accel_norm,
+                             options.linear_accel_std_dev_mps2,
+                             options.accel_huber_delta);
+      objective += huberCost(angular_accel_norm,
+                             options.angular_accel_std_dev_radps2,
+                             options.accel_huber_delta);
+    } else {
+      const double normalized_linear =
+          linear_accel_norm / options.linear_accel_std_dev_mps2;
+      const double normalized_angular =
+          angular_accel_norm / options.angular_accel_std_dev_radps2;
+      objective += 0.5 * (normalized_linear * normalized_linear +
+                          normalized_angular * normalized_angular);
+    }
   }
   for (const TimedPose& anchor : anchors) {
     objective += poseObjective(
         spline, anchor, options.keyframe_position_std_dev_m,
-        options.keyframe_rotation_std_dev_rad, options.pose_huber_delta);
+        options.keyframe_rotation_std_dev_rad, options.pose_huber_delta,
+        false);
   }
   objective += poseObjective(
       spline, trajectory[begin], options.keyframe_position_std_dev_m,
-      options.keyframe_rotation_std_dev_rad, options.pose_huber_delta);
+      options.keyframe_rotation_std_dev_rad, options.pose_huber_delta, false);
   objective += poseObjective(
       spline, trajectory[end - 1], options.keyframe_position_std_dev_m,
-      options.keyframe_rotation_std_dev_rad, options.pose_huber_delta);
+      options.keyframe_rotation_std_dev_rad, options.pose_huber_delta, false);
   return objective;
 }
 
@@ -613,16 +650,17 @@ void linearizeSegment(
   for (const TimedPose& anchor : anchors) {
     addPoseLinearization(
         accumulator, spline, anchor, options.keyframe_position_std_dev_m,
-        options.keyframe_rotation_std_dev_rad, options.pose_huber_delta);
+        options.keyframe_rotation_std_dev_rad, options.pose_huber_delta,
+        false);
   }
   addPoseLinearization(accumulator, spline, trajectory[begin],
                        options.keyframe_position_std_dev_m,
                        options.keyframe_rotation_std_dev_rad,
-                       options.pose_huber_delta);
+                       options.pose_huber_delta, false);
   addPoseLinearization(accumulator, spline, trajectory[end - 1],
                        options.keyframe_position_std_dev_m,
                        options.keyframe_rotation_std_dev_rad,
-                       options.pose_huber_delta);
+                       options.pose_huber_delta, false);
 }
 
 using PositionKnots = Eigen::aligned_vector<Eigen::Vector3d>;
@@ -728,7 +766,7 @@ SegmentFitResult fitSegment(
 }
 
 void validateSmoothingOptions(const MapperTrajectorySmoothingOptions& options) {
-  const std::array<double, 11> positive_values = {
+  const std::array<double, 10> positive_values = {
       options.position_std_dev_m,
       options.rotation_std_dev_rad,
       options.keyframe_position_std_dev_m,
@@ -736,12 +774,13 @@ void validateSmoothingOptions(const MapperTrajectorySmoothingOptions& options) {
       options.linear_accel_std_dev_mps2,
       options.angular_accel_std_dev_radps2,
       options.pose_huber_delta,
-      options.accel_huber_delta,
       options.max_dt_factor,
       options.startup_translation_jump_threshold_m,
       options.startup_rotation_jump_threshold_deg};
   if (options.knot_interval_ns <= 0 || options.max_iterations <= 0 ||
-      options.startup_stable_window_ns <= 0) {
+      options.startup_stable_window_ns <= 0 ||
+      !std::isfinite(options.accel_huber_delta) ||
+      options.accel_huber_delta < 0.0) {
     throw std::invalid_argument(
         "Trajectory smoothing intervals and iteration count must be positive");
   }

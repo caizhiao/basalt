@@ -35,18 +35,18 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 #include <algorithm>
 #include <array>
-#include <chrono>
 #include <cctype>
-#include <cstdint>
+#include <chrono>
 #include <cmath>
 #include <condition_variable>
+#include <cstdint>
 #include <ctime>
 #include <deque>
 #include <fstream>
 #include <iomanip>
 #include <iostream>
-#include <memory>
 #include <map>
+#include <memory>
 #include <optional>
 #include <sstream>
 #include <stdexcept>
@@ -81,16 +81,16 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 #include <basalt/io/marg_data_io.h>
 #include <basalt/spline/se3_spline.h>
 #include <basalt/vi_estimator/vio_estimator.h>
-#include <basalt/camera/double_sphere_camera.hpp>
 #include <basalt/calibration/calibration.hpp>
+#include <basalt/camera/double_sphere_camera.hpp>
 
 #include <basalt/serialization/headers_serialization.h>
 
-#include <basalt/utils/system_utils.h>
-#include <basalt/utils/vis_utils.h>
 #include <basalt/utils/apriltag_cache.h>
 #include <basalt/utils/apriltag_size_manifest.h>
 #include <basalt/utils/filesystem.h>
+#include <basalt/utils/system_utils.h>
+#include <basalt/utils/vis_utils.h>
 #include <basalt/utils/format.hpp>
 #include <basalt/utils/time_utils.hpp>
 
@@ -703,7 +703,7 @@ int main(int argc, char** argv) {
   app.add_option("--marg-data", marg_data_path,
                  "Path to folder where marginalization data will be stored.");
   app.add_option("--marg-image-format", marg_image_format,
-                 "Marginalization image format: raw or jpeg.");
+                 "Marginalization visual format: raw, jpeg, or features.");
   app.add_option("--marg-jpeg-quality", marg_jpeg_quality,
                  "JPEG quality in [1, 100] for compressed marg-data images.");
 
@@ -715,7 +715,8 @@ int main(int argc, char** argv) {
   app.add_option("--apriltag-size-manifest", apriltag_size_manifest_path,
                  "Optional per-ID AprilTag physical-size JSON.");
   app.add_option("--output-path", output_path,
-                 "Base output directory for this run. A timestamped basalt_vio-* directory will be created inside it.");
+                 "Base output directory for this run. A timestamped "
+                 "basalt_vio-* directory will be created inside it.");
   app.add_option("--result-path", result_path,
                  "Path to result file where the system will write RMSE ATE.");
   app.add_option("--num-threads", num_threads, "Number of threads.");
@@ -728,32 +729,41 @@ int main(int argc, char** argv) {
   app.add_option("--use-double", use_double, "Use double not float.");
   app.add_option(
       "--gui-vis-history", gui_vis_history_arg,
-      "Number of recent GUI visualization snapshots to keep. 0 keeps all snapshots.");
+                 "Number of recent GUI visualization snapshots to keep. 0 "
+                 "keeps all snapshots.");
   app.add_option("--start-frame", start_frame,
                  "First dataset image frame index to process");
   app.add_option(
       "--max-frames", max_frames,
-      "Limit number of frames to process after --start-frame (0 means unlimited)");
+                 "Limit number of frames to process after --start-frame (0 "
+                 "means unlimited)");
   app.add_option("--x3-cam-index", x3_cam_index,
-                 "X3 physical lens index to read for dataset-type x3 or x3_jpeg (0 or 1; -1 means all cameras for x3_jpeg).");
+                 "X3 physical lens index to read for dataset-type x3 or "
+                 "x3_jpeg (0 or 1; -1 means all cameras for x3_jpeg).");
   app.add_option("--x3-resize-ratio", x3_resize_ratio,
-                 "Image resize ratio for dataset-type x3; default 0.25 gives 720x720 for 2880x2880 input.");
+                 "Image resize ratio for dataset-type x3; default 0.25 gives "
+                 "720x720 for 2880x2880 input.");
   app.add_option("--x3-downsample", x3_downsample,
-                 "Keep every Nth X3 image frame before VIO; default 2 halves the image input frame rate. Use 1 to disable.");
+                 "Keep every Nth X3 image frame before VIO; default 2 halves "
+                 "the image input frame rate. Use 1 to disable.");
   app.add_option("--x3-mcap-sensor-group", x3_mcap_sensor_group,
                  "Required for dataset-type x3_mcap: left or right sensor group.");
   app.add_option("--x3-mcap-camera-order", x3_mcap_camera_order,
-                 "Camera topic order for dataset-type x3_mcap external calibration cam0/cam1; default front,back.");
+                 "Camera topic order for dataset-type x3_mcap external "
+                 "calibration cam0/cam1; default front,back.");
   app.add_option("--x3-mcap-resize-ratio", x3_mcap_resize_ratio,
-                 "Image resize ratio for dataset-type x3_mcap; default 0.375 gives 720x720 for 1920x1920 H264 frames.");
+                 "Image resize ratio for dataset-type x3_mcap; default 0.375 "
+                 "gives 720x720 for 1920x1920 H264 frames.");
   app.add_option("--x3-mcap-cache-dir", x3_mcap_cache_dir,
                  "Optional cache directory for x3_mcap temporary H264 streams.");
   app.add_option("--x3-time-reference", x3_time_reference,
                  "X3 image timestamp mode: exposure_center or frame_pts.");
   app.add_option("--x3-cam-time-offset-ns", x3_cam_time_offset_ns,
-                 "Additional camera-to-IMU time offset in nanoseconds for dataset-type x3.");
+                 "Additional camera-to-IMU time offset in nanoseconds for "
+                 "dataset-type x3.");
   app.add_option("--x3-remap", x3_remap,
-                 "Remap X3 JPEG images from --cam-calib intrinsics to config.x3_remap_virtual_cameras before VIO.");
+                 "Remap X3 JPEG images from --cam-calib intrinsics to "
+                 "config.x3_remap_virtual_cameras before VIO.");
   app.add_option("--x3-remap-model", x3_remap_model,
                  "Deprecated. Use --x3-remap true instead of ds_remap.");
   app.add_option("--x3-ds-width", x3_ds_width,
@@ -787,8 +797,10 @@ int main(int argc, char** argv) {
     std::cerr << "--x3-downsample must be >= 1" << std::endl;
     return 1;
   }
-  if (marg_image_format != "raw" && marg_image_format != "jpeg") {
-    std::cerr << "--marg-image-format must be raw or jpeg" << std::endl;
+  if (marg_image_format != "raw" && marg_image_format != "jpeg" &&
+      marg_image_format != "features") {
+    std::cerr << "--marg-image-format must be raw, jpeg, or features"
+              << std::endl;
     return 1;
   }
   if (marg_jpeg_quality < 1 || marg_jpeg_quality > 100) {
@@ -866,6 +878,9 @@ int main(int argc, char** argv) {
           << std::endl;
     }
   }
+
+  vio_config.vio_mapper_feature_output_enabled =
+      marg_image_format == "features";
 
   const bool apriltag_cache_path_overridden =
       !apriltag_cache_path.empty() ||
@@ -1303,9 +1318,15 @@ int main(int argc, char** argv) {
 
   if (!marg_data_path.empty()) {
     basalt::MargDataSaverOptions marg_data_options;
-    marg_data_options.image_encoding =
-        marg_image_format == "jpeg" ? basalt::MargDataImageEncoding::Jpeg
-                                    : basalt::MargDataImageEncoding::RawCereal;
+    if (marg_image_format == "features") {
+      marg_data_options.image_encoding =
+          basalt::MargDataImageEncoding::MapperFeatures;
+    } else if (marg_image_format == "jpeg") {
+      marg_data_options.image_encoding = basalt::MargDataImageEncoding::Jpeg;
+    } else {
+      marg_data_options.image_encoding =
+          basalt::MargDataImageEncoding::RawCereal;
+    }
     marg_data_options.jpeg_quality = marg_jpeg_quality;
     std::cout << "Marg-data image format: " << marg_image_format;
     if (marg_image_format == "jpeg") {
@@ -2136,7 +2157,8 @@ void select_single_camera_calibration(size_t cam_id) {
 
 std::vector<basalt::X3DoubleSphere> getCalibrationDsCameras() {
   if (calib.intrinsics.size() != calib.resolution.size()) {
-    std::cerr << "X3IO: DS remap requires matching calibration intrinsics and resolutions, got "
+    std::cerr << "X3IO: DS remap requires matching calibration intrinsics and "
+                 "resolutions, got "
               << calib.intrinsics.size() << " intrinsics and "
               << calib.resolution.size() << " resolutions" << std::endl;
     std::abort();

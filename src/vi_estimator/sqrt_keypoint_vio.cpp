@@ -55,6 +55,13 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 #include <opencv2/calib3d.hpp>
 
+#include <opengv/absolute_pose/CentralAbsoluteAdapter.hpp>
+#include <opengv/sac/Ransac.hpp>
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wunused-parameter"
+#include <opengv/sac_problems/absolute_pose/AbsolutePoseSacProblem.hpp>
+#pragma GCC diagnostic pop
+
 #include <tbb/blocked_range.h>
 #include <tbb/parallel_for.h>
 #include <tbb/parallel_reduce.h>
@@ -133,6 +140,9 @@ SqrtKeypointVioEstimator<Scalar_>::SqrtKeypointVioEstimator(
       init_bg(Vec3::Zero()),
       init_ba(Vec3::Zero()),
       config(config_),
+      mapper_feature_mask(config_.feature_exclusion_polygons_normalized,
+                          config_.feature_exclusion_margin_px,
+                          config_.feature_exclusion_mask_paths),
       lambda(config_.vio_lm_lambda_initial),
       min_lambda(config_.vio_lm_lambda_min),
       max_lambda(config_.vio_lm_lambda_max),
@@ -186,6 +196,8 @@ SqrtKeypointVioEstimator<Scalar_>::SqrtKeypointVioEstimator(
     marg_data.H.diagonal().template segment<3>(12).array() =
         Scalar(config.vio_init_bg_weight);
   }
+
+  mapper_export_marg_data = marg_data;
 
   std::cout << "marg_H (sqrt:" << marg_data.is_sqrt << ")\n"
             << marg_data.H << std::endl;
@@ -912,8 +924,7 @@ void SqrtKeypointVioEstimator<Scalar_>::computeApriltagCornerVisualization(
       if (calib.intrinsics[obs.cam_id].project(p_c_h, proj) &&
           proj.array().isFinite().all()) {
         item.projected_px = proj.template cast<double>();
-        item.reproj_error_px =
-            (item.projected_px - item.detected_px).norm();
+        item.reproj_error_px = (item.projected_px - item.detected_px).norm();
         item.projected_valid = true;
       }
     }
@@ -926,6 +937,618 @@ template <class Scalar_>
 typename SqrtKeypointVioEstimator<Scalar_>::Scalar
 SqrtKeypointVioEstimator<Scalar_>::computeApriltagLocalMapModelCostChange(
     const ApriltagLocalMapLinearization& lin, const VecX& inc) const {
+  if (lin.H.rows() == 0 || lin.b.size() == 0 || lin.used == 0) {
+    return Scalar(0);
+  }
+  return -inc.transpose() * (lin.b + Scalar(0.5) * lin.H * inc);
+}
+
+template <class Scalar_>
+MapperFeatureFrame::Ptr
+SqrtKeypointVioEstimator<Scalar_>::ensureMapperFeatureFrame(
+    const OpticalFlowResult::Ptr& frame, bool record_track_descriptors) {
+  if (!frame) return nullptr;
+  auto it = mapper_feature_frames.find(frame->t_ns);
+  if (it == mapper_feature_frames.end()) {
+    MapperFeatureFrame::Ptr features = detectMapperFeatures(
+        frame->t_ns, frame->input_images, config.mapper_detection_num_points,
+        &mapper_feature_mask);
+    it = mapper_feature_frames.emplace(frame->t_ns, features).first;
+  }
+  if (record_track_descriptors) recordFeatureTrackDescriptors(frame);
+  return it->second;
+}
+
+template <class Scalar_>
+void SqrtKeypointVioEstimator<Scalar_>::recordFeatureTrackDescriptors(
+    const OpticalFlowResult::Ptr& frame) {
+  if (!config.vio_feature_localmap_enabled || !frame || !frame->input_images ||
+      !feature_descriptor_keyframes.emplace(frame->t_ns).second) {
+    return;
+  }
+
+  constexpr int kDescriptorMargin = 20;
+  const size_t camera_count = std::min(frame->observations.size(),
+                                       frame->input_images->img_data.size());
+  for (size_t cam_id = 0; cam_id < camera_count; ++cam_id) {
+    const auto& image = frame->input_images->img_data[cam_id].img;
+    if (!image) continue;
+    const Image<const uint16_t> img = image->Reinterpret<const uint16_t>();
+
+    KeypointsData kd;
+    std::vector<KeypointId> ids;
+    kd.corners.reserve(frame->observations[cam_id].size());
+    ids.reserve(frame->observations[cam_id].size());
+    for (const auto& observation : frame->observations[cam_id]) {
+      const Eigen::Vector2f point = observation.second.translation();
+      if (!img.InBounds(point.x(), point.y(), kDescriptorMargin) ||
+          mapper_feature_mask.excludes(cam_id, point.x(), point.y(), img.w,
+                                       img.h)) {
+        continue;
+      }
+      kd.corners.emplace_back(point.template cast<double>());
+      ids.emplace_back(observation.first);
+    }
+    computeAngles(img, kd, true);
+    computeDescriptors(img, kd);
+    for (size_t i = 0; i < ids.size(); ++i) {
+      TrackDescriptorObservation item;
+      item.tcid = TimeCamId(frame->t_ns, cam_id);
+      item.descriptor = kd.corner_descriptors[i];
+      feature_track_descriptors[ids[i]].emplace_back(std::move(item));
+    }
+  }
+}
+
+template <class Scalar_>
+void SqrtKeypointVioEstimator<Scalar_>::pruneFeatureLocalMap(
+    const Vec3& current_position_w) {
+  if (!config.vio_feature_localmap_enabled) return;
+  std::set<size_t> remove_ids;
+  const Scalar prune_radius =
+      Scalar(config.vio_feature_localmap_prune_radius_m);
+  for (const auto& item : feature_localmap_points) {
+    if ((item.second.p_w - current_position_w).norm() > prune_radius) {
+      remove_ids.emplace(item.first);
+    }
+  }
+
+  if (feature_localmap_points.size() - remove_ids.size() >
+      static_cast<size_t>(config.vio_feature_localmap_max_points)) {
+    std::vector<std::pair<double, size_t>> quality;
+    for (const auto& item : feature_localmap_points) {
+      if (remove_ids.count(item.first)) continue;
+      const double score =
+          item.second.reprojection_rmse_px +
+          0.02 * item.second.descriptor_median_hamming -
+          0.01 * static_cast<double>(item.second.observation_count);
+      quality.emplace_back(score, item.first);
+    }
+    std::sort(quality.begin(), quality.end(), std::greater<>());
+    const size_t extra =
+        feature_localmap_points.size() - remove_ids.size() -
+        static_cast<size_t>(config.vio_feature_localmap_max_points);
+    for (size_t i = 0; i < extra; ++i) remove_ids.emplace(quality[i].second);
+  }
+
+  if (remove_ids.empty()) return;
+  for (const size_t id : remove_ids) feature_localmap_points.erase(id);
+  for (auto& frame : feature_localmap_observations) {
+    auto& observations = frame.second;
+    observations.erase(
+        std::remove_if(observations.begin(), observations.end(),
+                       [&](const FeatureLocalMapObservation& obs) {
+                         return remove_ids.count(obs.point_id) > 0;
+                       }),
+        observations.end());
+  }
+}
+
+template <class Scalar_>
+void SqrtKeypointVioEstimator<Scalar_>::appendFeatureLocalMapObservations(
+    const OpticalFlowResult::Ptr& frame,
+    const MapperFeatureFrame::Ptr& mapper_features) {
+  if (!config.vio_feature_localmap_enabled || !frame || !mapper_features ||
+      feature_localmap_points.empty() ||
+      (frame_states.count(frame->t_ns) == 0 &&
+       frame_poses.count(frame->t_ns) == 0)) {
+    return;
+  }
+
+  const SE3 T_w_i = getPoseStateWithLin(frame->t_ns).getPose();
+  pruneFeatureLocalMap(T_w_i.translation());
+  auto& output = feature_localmap_observations[frame->t_ns];
+  output.clear();
+
+  struct Candidate {
+    size_t point_id = 0;
+    size_t feature_id = 0;
+    int hamming = 0;
+    Vec2 point_px = Vec2::Zero();
+  };
+
+  for (size_t cam_id = 0;
+       cam_id < mapper_features->cameras.size() &&
+       cam_id < calib.intrinsics.size() && cam_id < calib.T_i_c.size();
+       ++cam_id) {
+    const MapperCameraFeatures& camera = mapper_features->cameras[cam_id];
+    if (camera.features.empty()) continue;
+    const KeypointsData current = keypointsFromMapperFeatures(camera);
+    const SE3 T_w_c = T_w_i * calib.T_i_c[cam_id];
+    std::vector<Candidate> candidates;
+    const Scalar radius2 =
+        Scalar(config.vio_feature_localmap_projection_radius_px *
+               config.vio_feature_localmap_projection_radius_px);
+
+    for (const auto& map_item : feature_localmap_points) {
+      const FeatureLocalMapPoint& point = map_item.second;
+      if ((point.p_w - T_w_i.translation()).norm() >
+          Scalar(config.vio_feature_localmap_active_radius_m)) {
+        continue;
+      }
+      const Vec3 p_c = T_w_c.inverse() * point.p_w;
+      if (!p_c.array().isFinite().all()) continue;
+      Vec4 p_c_h;
+      p_c_h.template head<3>() = p_c;
+      p_c_h[3] = Scalar(1);
+      Vec2 projected;
+      if (!calib.intrinsics[cam_id].project(p_c_h, projected) ||
+          !projected.array().isFinite().all() || projected.x() < Scalar(0) ||
+          projected.y() < Scalar(0) || projected.x() >= Scalar(camera.width) ||
+          projected.y() >= Scalar(camera.height)) {
+        continue;
+      }
+
+      int best = 257;
+      int second = 257;
+      size_t best_id = 0;
+      for (size_t feature_id = 0; feature_id < current.corners.size();
+           ++feature_id) {
+        const Vec2 pixel = current.corners[feature_id].template cast<Scalar>();
+        if ((pixel - projected).squaredNorm() > radius2) continue;
+        const int distance = static_cast<int>(
+            (point.descriptor ^ current.corner_descriptors[feature_id])
+                .count());
+        if (distance < best) {
+          second = best;
+          best = distance;
+          best_id = feature_id;
+        } else if (distance < second) {
+          second = distance;
+        }
+      }
+      if (best > config.vio_feature_localmap_max_hamming ||
+          (second < 257 &&
+           static_cast<double>(second) <
+               static_cast<double>(best) *
+                   config.vio_feature_localmap_second_best_ratio)) {
+        continue;
+      }
+      Candidate candidate;
+      candidate.point_id = map_item.first;
+      candidate.feature_id = best_id;
+      candidate.hamming = best;
+      candidate.point_px = current.corners[best_id].template cast<Scalar>();
+      candidates.emplace_back(candidate);
+    }
+
+    std::map<size_t, Candidate> best_for_feature;
+    for (const Candidate& candidate : candidates) {
+      auto it = best_for_feature.find(candidate.feature_id);
+      if (it == best_for_feature.end() ||
+          candidate.hamming < it->second.hamming) {
+        best_for_feature[candidate.feature_id] = candidate;
+      }
+    }
+    candidates.clear();
+    for (const auto& item : best_for_feature)
+      candidates.emplace_back(item.second);
+    if (candidates.size() <
+        static_cast<size_t>(config.vio_feature_localmap_pnp_min_inliers)) {
+      continue;
+    }
+
+    opengv::bearingVectors_t bearings;
+    opengv::points_t points;
+    std::vector<size_t> valid_candidate_indices;
+    std::vector<double> angular_gates;
+    const Scalar pnp_reproj_px =
+        Scalar(config.vio_feature_localmap_pnp_reproj_px);
+    for (size_t i = 0; i < candidates.size(); ++i) {
+      Vec4 bearing_h;
+      if (!calib.intrinsics[cam_id].unproject(candidates[i].point_px,
+                                              bearing_h)) {
+        continue;
+      }
+      Eigen::Vector3d bearing =
+          bearing_h.template head<3>().template cast<double>();
+      if (!bearing.array().isFinite().all() || bearing.norm() <= 0.0) continue;
+      bearing.normalize();
+      bearings.emplace_back(bearing);
+      points.emplace_back(feature_localmap_points.at(candidates[i].point_id)
+                              .p_w.template cast<double>());
+      valid_candidate_indices.emplace_back(i);
+
+      for (size_t axis = 0; axis < 2; ++axis) {
+        Vec2 offset_pixel = candidates[i].point_px;
+        offset_pixel[axis] += pnp_reproj_px;
+        Vec4 offset_h;
+        if (!calib.intrinsics[cam_id].unproject(offset_pixel, offset_h)) {
+          continue;
+        }
+        Eigen::Vector3d offset =
+            offset_h.template head<3>().template cast<double>();
+        if (!offset.array().isFinite().all() || offset.norm() <= 0.0) continue;
+        offset.normalize();
+        angular_gates.emplace_back(
+            std::acos(std::clamp(bearing.dot(offset), -1.0, 1.0)));
+      }
+    }
+    if (bearings.size() <
+        static_cast<size_t>(config.vio_feature_localmap_pnp_min_inliers)) {
+      continue;
+    }
+
+    opengv::absolute_pose::CentralAbsoluteAdapter adapter(bearings, points);
+    using SacProblem =
+        opengv::sac_problems::absolute_pose::AbsolutePoseSacProblem;
+    opengv::sac::Ransac<SacProblem> ransac;
+    ransac.sac_model_ =
+        std::make_shared<SacProblem>(adapter, SacProblem::KNEIP);
+    double angular_gate = 0.0;
+    if (!angular_gates.empty()) {
+      const auto middle = angular_gates.begin() + angular_gates.size() / 2;
+      std::nth_element(angular_gates.begin(), middle, angular_gates.end());
+      angular_gate = *middle;
+    } else {
+      const double image_scale =
+          static_cast<double>(std::max(camera.width, camera.height));
+      angular_gate =
+          std::atan(config.vio_feature_localmap_pnp_reproj_px / image_scale);
+    }
+    angular_gate = std::max(angular_gate, 1e-6);
+    ransac.threshold_ = 1.0 - std::cos(angular_gate);
+    ransac.max_iterations_ = 50;
+    if (!ransac.computeModel() ||
+        ransac.inliers_.size() <
+            static_cast<size_t>(config.vio_feature_localmap_pnp_min_inliers)) {
+      continue;
+    }
+
+    for (const int inlier : ransac.inliers_) {
+      if (inlier < 0 ||
+          static_cast<size_t>(inlier) >= valid_candidate_indices.size()) {
+        continue;
+      }
+      const Candidate& candidate =
+          candidates[valid_candidate_indices[static_cast<size_t>(inlier)]];
+      FeatureLocalMapObservation observation;
+      observation.t_ns = frame->t_ns;
+      observation.cam_id = cam_id;
+      observation.point_id = candidate.point_id;
+      observation.point_px = candidate.point_px;
+      output.emplace_back(std::move(observation));
+    }
+  }
+
+  std::sort(output.begin(), output.end(), [](const auto& lhs, const auto& rhs) {
+    return std::tie(lhs.cam_id, lhs.point_id) <
+           std::tie(rhs.cam_id, rhs.point_id);
+  });
+  if (output.size() >
+      static_cast<size_t>(config.vio_feature_localmap_max_matches_per_frame)) {
+    output.resize(config.vio_feature_localmap_max_matches_per_frame);
+  }
+  const size_t match_count = output.size();
+  if (output.empty()) feature_localmap_observations.erase(frame->t_ns);
+  stats_sums_
+      .add("vio_feature_localmap_matches", static_cast<double>(match_count))
+      .format("count");
+}
+
+template <class Scalar_>
+void SqrtKeypointVioEstimator<Scalar_>::promoteFeatureLocalMap(
+    const std::set<int64_t>& poses_to_marg,
+    const std::unordered_set<KeypointId>& lost_landmarks) {
+  if (!config.vio_feature_localmap_enabled) return;
+
+  struct Promotion {
+    KeypointId landmark_id = 0;
+    FeatureLocalMapPoint point;
+  };
+  std::vector<Promotion> promotions;
+  const double min_parallax_rad =
+      config.vio_feature_localmap_min_parallax_deg * M_PI / 180.0;
+
+  for (const auto& landmark_item : lmdb.getLandmarks()) {
+    const KeypointId landmark_id = landmark_item.first;
+    const Keypoint<Scalar>& landmark = landmark_item.second;
+    if (poses_to_marg.count(landmark.host_kf_id.frame_id) == 0 &&
+        lost_landmarks.count(landmark_id) == 0) {
+      continue;
+    }
+    if (landmark.obs.size() <
+            static_cast<size_t>(config.vio_feature_localmap_min_observations) ||
+        !(landmark.inv_dist > Scalar(1e-8)) ||
+        !std::isfinite(static_cast<double>(landmark.inv_dist))) {
+      continue;
+    }
+    const auto descriptor_it = feature_track_descriptors.find(landmark_id);
+    if (descriptor_it == feature_track_descriptors.end() ||
+        descriptor_it->second.size() <
+            static_cast<size_t>(
+                config.vio_feature_localmap_min_descriptor_observations)) {
+      continue;
+    }
+    if (frame_poses.count(landmark.host_kf_id.frame_id) == 0 &&
+        frame_states.count(landmark.host_kf_id.frame_id) == 0) {
+      continue;
+    }
+
+    Vec4 p_host_h = StereographicParam<Scalar>::unproject(landmark.direction);
+    p_host_h[3] = landmark.inv_dist;
+    const SE3 T_w_host =
+        getPoseStateWithLin(landmark.host_kf_id.frame_id).getPose() *
+        calib.T_i_c[landmark.host_kf_id.cam_id];
+    const Vec4 p_w_h = T_w_host.matrix() * p_host_h;
+    if (!p_w_h.array().isFinite().all() || std::abs(p_w_h[3]) <= Scalar(1e-8)) {
+      continue;
+    }
+    const Vec3 p_w = p_w_h.template head<3>() / p_w_h[3];
+
+    double squared_error = 0.0;
+    size_t projected_count = 0;
+    std::vector<Vec3> viewing_directions;
+    for (const auto& observation : landmark.obs) {
+      const TimeCamId& tcid = observation.first;
+      if ((frame_poses.count(tcid.frame_id) == 0 &&
+           frame_states.count(tcid.frame_id) == 0) ||
+          tcid.cam_id >= calib.intrinsics.size()) {
+        continue;
+      }
+      const SE3 T_w_c = getPoseStateWithLin(tcid.frame_id).getPose() *
+                        calib.T_i_c[tcid.cam_id];
+      const Vec3 p_c = T_w_c.inverse() * p_w;
+      Vec4 p_c_h;
+      p_c_h.template head<3>() = p_c;
+      p_c_h[3] = Scalar(1);
+      Vec2 projected;
+      if (!calib.intrinsics[tcid.cam_id].project(p_c_h, projected) ||
+          !projected.array().isFinite().all()) {
+        continue;
+      }
+      squared_error +=
+          static_cast<double>((projected - observation.second).squaredNorm());
+      ++projected_count;
+      const Vec3 direction = p_w - T_w_c.translation();
+      if (direction.norm() > Scalar(1e-8)) {
+        viewing_directions.emplace_back(direction.normalized());
+      }
+    }
+    if (projected_count <
+        static_cast<size_t>(config.vio_feature_localmap_min_observations)) {
+      continue;
+    }
+    const double rmse = std::sqrt(squared_error / projected_count);
+    if (rmse > config.vio_feature_localmap_max_reproj_rmse_px) continue;
+
+    double max_parallax = 0.0;
+    for (size_t i = 0; i < viewing_directions.size(); ++i) {
+      for (size_t j = i + 1; j < viewing_directions.size(); ++j) {
+        const double dot =
+            std::clamp(static_cast<double>(
+                           viewing_directions[i].dot(viewing_directions[j])),
+                       -1.0, 1.0);
+        max_parallax = std::max(max_parallax, std::acos(dot));
+      }
+    }
+    if (max_parallax < min_parallax_rad) continue;
+
+    const auto& descriptors = descriptor_it->second;
+    size_t medoid = 0;
+    size_t best_sum = std::numeric_limits<size_t>::max();
+    for (size_t i = 0; i < descriptors.size(); ++i) {
+      size_t sum = 0;
+      for (size_t j = 0; j < descriptors.size(); ++j) {
+        sum += (descriptors[i].descriptor ^ descriptors[j].descriptor).count();
+      }
+      if (sum < best_sum) {
+        best_sum = sum;
+        medoid = i;
+      }
+    }
+    std::vector<size_t> distances;
+    for (const auto& descriptor : descriptors) {
+      distances.emplace_back(
+          (descriptors[medoid].descriptor ^ descriptor.descriptor).count());
+    }
+    std::sort(distances.begin(), distances.end());
+    const double median_hamming = distances[distances.size() / 2];
+    if (median_hamming >
+        config.vio_feature_localmap_descriptor_consistency_hamming) {
+      continue;
+    }
+
+    bool duplicate = false;
+    for (const auto& existing : feature_localmap_points) {
+      if ((existing.second.p_w - p_w).norm() < Scalar(0.2) &&
+          (existing.second.descriptor ^ descriptors[medoid].descriptor)
+                  .count() < 20) {
+        duplicate = true;
+        break;
+      }
+    }
+    if (duplicate) continue;
+
+    Promotion promotion;
+    promotion.landmark_id = landmark_id;
+    promotion.point.id = next_feature_localmap_point_id++;
+    promotion.point.p_w = p_w;
+    promotion.point.descriptor = descriptors[medoid].descriptor;
+    promotion.point.source_t_ns = landmark.host_kf_id.frame_id;
+    promotion.point.observation_count = projected_count;
+    promotion.point.reprojection_rmse_px = rmse;
+    promotion.point.descriptor_median_hamming = median_hamming;
+    promotions.emplace_back(std::move(promotion));
+  }
+
+  std::sort(promotions.begin(), promotions.end(),
+            [](const Promotion& lhs, const Promotion& rhs) {
+              return std::tie(lhs.point.reprojection_rmse_px,
+                              lhs.point.descriptor_median_hamming) <
+                     std::tie(rhs.point.reprojection_rmse_px,
+                              rhs.point.descriptor_median_hamming);
+            });
+  std::map<int64_t, size_t> per_keyframe;
+  size_t promoted = 0;
+  for (const Promotion& promotion : promotions) {
+    size_t& count = per_keyframe[promotion.point.source_t_ns];
+    if (count >= static_cast<size_t>(
+                     config.vio_feature_localmap_max_promotions_per_kf)) {
+      continue;
+    }
+    feature_localmap_points.emplace(promotion.point.id, promotion.point);
+    ++count;
+    ++promoted;
+  }
+  for (const auto& promotion : promotions) {
+    feature_track_descriptors.erase(promotion.landmark_id);
+  }
+  stats_sums_
+      .add("vio_feature_localmap_promoted", static_cast<double>(promoted))
+      .format("count");
+  stats_sums_
+      .add("vio_feature_localmap_points",
+           static_cast<double>(feature_localmap_points.size()))
+      .format("count");
+}
+
+template <class Scalar_>
+void SqrtKeypointVioEstimator<Scalar_>::linearizeFeatureLocalMap(
+    const AbsOrderMap& aom, bool build_normal_equations, bool build_sqrt_system,
+    FeatureLocalMapLinearization& lin) const {
+  lin = FeatureLocalMapLinearization();
+  if (!config.vio_feature_localmap_enabled || feature_localmap_points.empty() ||
+      feature_localmap_observations.empty() || aom.total_size == 0) {
+    return;
+  }
+  if (build_normal_equations) {
+    lin.H.setZero(aom.total_size, aom.total_size);
+    lin.b.setZero(aom.total_size);
+  }
+  size_t max_rows = 0;
+  for (const auto& frame : feature_localmap_observations) {
+    if (aom.abs_order_map.count(frame.first))
+      max_rows += 2 * frame.second.size();
+  }
+  if (build_sqrt_system) {
+    lin.J.setZero(max_rows, aom.total_size);
+    lin.r.setZero(max_rows);
+  }
+
+  const Scalar obs_std_dev = Scalar(config.vio_feature_localmap_obs_std_dev);
+  const Scalar huber_thresh = Scalar(config.vio_feature_localmap_huber_thresh);
+  const Scalar gate = Scalar(config.vio_feature_localmap_max_reproj_error_px);
+  constexpr Scalar eps = Scalar(1e-6);
+  size_t sqrt_row = 0;
+  std::set<int64_t> used_frames;
+
+  auto project = [&](const SE3& T_w_i, size_t cam_id, const Vec3& p_w,
+                     Vec2& pixel) {
+    if (cam_id >= calib.intrinsics.size() || cam_id >= calib.T_i_c.size()) {
+      return false;
+    }
+    const Vec3 p_c = (T_w_i * calib.T_i_c[cam_id]).inverse() * p_w;
+    if (!p_c.array().isFinite().all()) return false;
+    Vec4 p_c_h;
+    p_c_h.template head<3>() = p_c;
+    p_c_h[3] = Scalar(1);
+    return calib.intrinsics[cam_id].project(p_c_h, pixel) &&
+           pixel.array().isFinite().all();
+  };
+
+  for (const auto& frame : feature_localmap_observations) {
+    const auto order_it = aom.abs_order_map.find(frame.first);
+    if (order_it == aom.abs_order_map.end()) continue;
+    const size_t pose_idx = order_it->second.first;
+    const SE3 T_w_i = getPoseStateWithLin(frame.first).getPose();
+    bool frame_used = false;
+    for (const FeatureLocalMapObservation& observation : frame.second) {
+      ++lin.observations;
+      const auto point_it = feature_localmap_points.find(observation.point_id);
+      if (point_it == feature_localmap_points.end()) continue;
+      Vec2 projected;
+      if (!project(T_w_i, observation.cam_id, point_it->second.p_w,
+                   projected)) {
+        ++lin.project_failed;
+        continue;
+      }
+      const Vec2 residual = projected - observation.point_px;
+      const Scalar residual_norm = residual.norm();
+      lin.reproj_errors_px.emplace_back(static_cast<double>(residual_norm));
+      if (gate > Scalar(0) && residual_norm > gate) {
+        ++lin.gated;
+        continue;
+      }
+
+      Eigen::Matrix<Scalar, 2, POSE_SIZE> J_pose;
+      J_pose.setZero();
+      bool jacobian_valid = true;
+      for (size_t i = 0; i < POSE_SIZE; ++i) {
+        Eigen::Matrix<Scalar, POSE_SIZE, 1> inc;
+        inc.setZero();
+        inc[i] = eps;
+        PoseStateWithLin<Scalar> pose_eps(frame.first, T_w_i, false);
+        pose_eps.applyInc(inc);
+        Vec2 projected_eps;
+        if (!project(pose_eps.getPose(), observation.cam_id,
+                     point_it->second.p_w, projected_eps)) {
+          jacobian_valid = false;
+          break;
+        }
+        J_pose.col(i) = (projected_eps - projected) / eps;
+      }
+      if (!jacobian_valid || !J_pose.array().isFinite().all()) {
+        ++lin.project_failed;
+        continue;
+      }
+
+      Scalar huber_weight = Scalar(1);
+      if (huber_thresh > Scalar(0) && residual_norm > huber_thresh) {
+        huber_weight = huber_thresh / residual_norm;
+      }
+      const Scalar sqrt_weight = std::sqrt(huber_weight) / obs_std_dev;
+      const auto J_weighted = sqrt_weight * J_pose;
+      const Vec2 r_weighted = sqrt_weight * residual;
+      lin.error += Scalar(0.5) * (Scalar(2) - huber_weight) * huber_weight *
+                   residual.squaredNorm() / (obs_std_dev * obs_std_dev);
+      if (build_normal_equations) {
+        lin.H.template block<POSE_SIZE, POSE_SIZE>(pose_idx, pose_idx)
+            .noalias() += J_weighted.transpose() * J_weighted;
+        lin.b.template segment<POSE_SIZE>(pose_idx).noalias() +=
+            J_weighted.transpose() * r_weighted;
+      }
+      if (build_sqrt_system) {
+        lin.J.template block<2, POSE_SIZE>(sqrt_row, pose_idx) = J_weighted;
+        lin.r.template segment<2>(sqrt_row) = r_weighted;
+        sqrt_row += 2;
+      }
+      ++lin.used;
+      frame_used = true;
+    }
+    if (frame_used) used_frames.emplace(frame.first);
+  }
+  lin.frames = used_frames.size();
+  if (build_sqrt_system) {
+    lin.J.conservativeResize(sqrt_row, Eigen::NoChange);
+    lin.r.conservativeResize(sqrt_row);
+  }
+}
+
+template <class Scalar_>
+typename SqrtKeypointVioEstimator<Scalar_>::Scalar
+SqrtKeypointVioEstimator<Scalar_>::computeFeatureLocalMapModelCostChange(
+    const FeatureLocalMapLinearization& lin, const VecX& inc) const {
   if (lin.H.rows() == 0 || lin.b.size() == 0 || lin.used == 0) {
     return Scalar(0);
   }
@@ -3957,6 +4580,12 @@ void SqrtKeypointVioEstimator<Scalar_>::setupInitialState(
   apriltag_localmap_tag_poses.clear();
   apriltag_localmap_observations.clear();
   apriltag_localmap_pose_last_log_t_ns = 0;
+  mapper_feature_frames.clear();
+  feature_track_descriptors.clear();
+  feature_descriptor_keyframes.clear();
+  feature_localmap_points.clear();
+  feature_localmap_observations.clear();
+  next_feature_localmap_point_id = 0;
 
   imu_meas[t_ns] = IntegratedImuMeasurement<Scalar>(t_ns, bg, ba);
   frame_states[t_ns] =
@@ -3965,6 +4594,7 @@ void SqrtKeypointVioEstimator<Scalar_>::setupInitialState(
   marg_data.order.abs_order_map[t_ns] = std::make_pair(0, POSE_VEL_BIAS_SIZE);
   marg_data.order.total_size = POSE_VEL_BIAS_SIZE;
   marg_data.order.items = 1;
+  mapper_export_marg_data = marg_data;
   nullspace_marg_data.order = marg_data.order;
 
   std::cout << "Setting up filter: t_ns " << last_state_t_ns << std::endl;
@@ -4012,6 +4642,12 @@ bool SqrtKeypointVioEstimator<Scalar_>::setupInitialWindowState(
   frame_poses.clear();
   imu_meas.clear();
   prev_opt_flow_res.clear();
+  mapper_feature_frames.clear();
+  feature_track_descriptors.clear();
+  feature_descriptor_keyframes.clear();
+  feature_localmap_points.clear();
+  feature_localmap_observations.clear();
+  next_feature_localmap_point_id = 0;
   kf_ids.clear();
   num_points_kf.clear();
   pending_init_landmarks.clear();
@@ -4072,6 +4708,10 @@ bool SqrtKeypointVioEstimator<Scalar_>::setupInitialWindowState(
   buildApriltagLocalMap(metric_result.apriltag);
   for (const auto& kv : prev_opt_flow_res) {
     appendApriltagLocalMapObservations(kv.second);
+    if (config.vio_mapper_feature_output_enabled ||
+        config.vio_feature_localmap_enabled) {
+      ensureMapperFeatureFrame(kv.second, config.vio_feature_localmap_enabled);
+    }
   }
 
   marg_data.order.abs_order_map.clear();
@@ -4082,6 +4722,7 @@ bool SqrtKeypointVioEstimator<Scalar_>::setupInitialWindowState(
       std::make_pair(0, POSE_VEL_BIAS_SIZE);
   marg_data.order.total_size = POSE_VEL_BIAS_SIZE;
   marg_data.order.items = 1;
+  mapper_export_marg_data = marg_data;
   nullspace_marg_data.order = marg_data.order;
 
   take_kf = false;
@@ -5131,6 +5772,13 @@ bool SqrtKeypointVioEstimator<Scalar_>::measure(
     std::cout << std::endl;
   }
 
+  if (take_kf_now && (config.vio_mapper_feature_output_enabled ||
+                      config.vio_feature_localmap_enabled)) {
+    const MapperFeatureFrame::Ptr mapper_features = ensureMapperFeatureFrame(
+        active_opt_flow_meas, config.vio_feature_localmap_enabled);
+    appendFeatureLocalMapObservations(active_opt_flow_meas, mapper_features);
+  }
+
   optimize_and_marg(num_points_connected, lost_landmaks);
   updateApriltagLocalMapPoseDiagnostics(last_state_t_ns);
 
@@ -5366,6 +6014,8 @@ void SqrtKeypointVioEstimator<Scalar_>::marginalize(
       std::cout << "kfs_to_marg.size() " << kfs_to_marg.size() << std::endl;
     }
 
+    promoteFeatureLocalMap(poses_to_marg, lost_landmaks);
+
     Timer t_actual_marg;
 
     size_t asize = aom.total_size;
@@ -5374,6 +6024,12 @@ void SqrtKeypointVioEstimator<Scalar_>::marginalize(
 
     MatX Q2Jp_or_H;
     VecX Q2r_or_b;
+    MatX mapper_Q2Jp_or_H;
+    VecX mapper_Q2r_or_b;
+    size_t feature_localmap_used_online = 0;
+    const bool use_clean_mapper_export_prior =
+        out_marg_queue && config.vio_feature_localmap_enabled &&
+        !config.vio_feature_localmap_include_in_mapper_marg;
 
     {
       Timer t_linearize;
@@ -5432,7 +6088,111 @@ void SqrtKeypointVioEstimator<Scalar_>::marginalize(
                static_cast<double>(apriltag_marg_lin.used))
           .format("count");
 
+      FeatureLocalMapLinearization feature_marg_lin;
+      linearizeFeatureLocalMap(aom, !(is_lin_sqrt && marg_data.is_sqrt),
+                               is_lin_sqrt && marg_data.is_sqrt,
+                               feature_marg_lin);
+      if (feature_marg_lin.used > 0) {
+        if (is_lin_sqrt && marg_data.is_sqrt) {
+          const Eigen::Index old_rows = Q2Jp_or_H.rows();
+          const Eigen::Index add_rows = feature_marg_lin.J.rows();
+          Q2Jp_or_H.conservativeResize(old_rows + add_rows, Eigen::NoChange);
+          Q2r_or_b.conservativeResize(old_rows + add_rows);
+          Q2Jp_or_H.bottomRows(add_rows) = feature_marg_lin.J;
+          Q2r_or_b.tail(add_rows) = feature_marg_lin.r;
+        } else {
+          Q2Jp_or_H += feature_marg_lin.H;
+          Q2r_or_b += feature_marg_lin.b;
+        }
+      }
+      stats_sums_
+          .add("marg_feature_localmap_used",
+               static_cast<double>(feature_marg_lin.used))
+          .format("count");
+      feature_localmap_used_online = feature_marg_lin.used;
+      stats_sums_
+          .add("marg_feature_localmap_used_online",
+               static_cast<double>(feature_marg_lin.used))
+          .format("count");
+
       stats_sums_.add("marg_linearize", t_linearize.elapsed()).format("ms");
+    }
+
+    if (use_clean_mapper_export_prior) {
+      Timer t_mapper_export_linearize;
+
+      typename LinearizationBase<Scalar, POSE_SIZE>::Options lqr_options;
+      lqr_options.lb_options.huber_parameter = huber_thresh;
+      lqr_options.lb_options.obs_std_dev = obs_std_dev;
+      lqr_options.linearization_type = config.vio_linearization_type;
+
+      BASALT_ASSERT(mapper_export_marg_data.order.abs_order_map ==
+                    marg_data.order.abs_order_map);
+      BASALT_ASSERT(mapper_export_marg_data.order.total_size ==
+                    marg_data.order.total_size);
+
+      ImuLinData<Scalar> ild = {
+          g, gyro_bias_sqrt_weight, accel_bias_sqrt_weight, {}};
+      for (const auto& kv : imu_meas) {
+        const int64_t start_t = kv.second.get_start_t_ns();
+        const int64_t end_t = start_t + kv.second.get_dt_ns();
+        if (aom.abs_order_map.count(start_t) == 0 ||
+            aom.abs_order_map.count(end_t) == 0) {
+          continue;
+        }
+        ild.imu_meas[kv.first] = &kv.second;
+      }
+
+      auto mapper_lqr = LinearizationBase<Scalar, POSE_SIZE>::create(
+          this, aom, lqr_options, &mapper_export_marg_data, &ild,
+          &kfs_to_marg, &lost_landmaks, last_state_to_marg);
+      mapper_lqr->linearizeProblem();
+      mapper_lqr->performQR();
+
+      if (is_lin_sqrt && mapper_export_marg_data.is_sqrt) {
+        mapper_lqr->get_dense_Q2Jp_Q2r(mapper_Q2Jp_or_H,
+                                       mapper_Q2r_or_b);
+      } else {
+        mapper_lqr->get_dense_H_b(mapper_Q2Jp_or_H, mapper_Q2r_or_b);
+      }
+
+      ApriltagLocalMapLinearization apriltag_mapper_export_lin;
+      linearizeApriltagLocalMap(
+          aom, !(is_lin_sqrt && mapper_export_marg_data.is_sqrt),
+          is_lin_sqrt && mapper_export_marg_data.is_sqrt,
+          apriltag_mapper_export_lin);
+      if (apriltag_mapper_export_lin.used > 0) {
+        if (is_lin_sqrt && mapper_export_marg_data.is_sqrt) {
+          const Eigen::Index old_rows = mapper_Q2Jp_or_H.rows();
+          const Eigen::Index add_rows = apriltag_mapper_export_lin.J.rows();
+          mapper_Q2Jp_or_H.conservativeResize(old_rows + add_rows,
+                                               Eigen::NoChange);
+          mapper_Q2r_or_b.conservativeResize(old_rows + add_rows);
+          mapper_Q2Jp_or_H.bottomRows(add_rows) =
+              apriltag_mapper_export_lin.J;
+          mapper_Q2r_or_b.tail(add_rows) = apriltag_mapper_export_lin.r;
+        } else {
+          mapper_Q2Jp_or_H += apriltag_mapper_export_lin.H;
+          mapper_Q2r_or_b += apriltag_mapper_export_lin.b;
+        }
+      }
+
+      stats_sums_
+          .add("mapper_export_feature_localmap_used", 0.0)
+          .format("count");
+      stats_sums_
+          .add("mapper_export_apriltag_localmap_used",
+               static_cast<double>(apriltag_mapper_export_lin.used))
+          .format("count");
+      stats_sums_
+          .add("mapper_export_linearize",
+               t_mapper_export_linearize.elapsed())
+          .format("ms");
+    } else if (out_marg_queue) {
+      stats_sums_
+          .add("mapper_export_feature_localmap_used",
+               static_cast<double>(feature_localmap_used_online))
+          .format("count");
     }
 
     //    KeypointVioEstimator::linearizeAbsIMU(
@@ -5450,14 +6210,22 @@ void SqrtKeypointVioEstimator<Scalar_>::marginalize(
         MargData::Ptr m(new MargData);
         m->aom = aom;
 
+        const MatX& export_Q2Jp_or_H =
+            use_clean_mapper_export_prior ? mapper_Q2Jp_or_H : Q2Jp_or_H;
+        const VecX& export_Q2r_or_b =
+            use_clean_mapper_export_prior ? mapper_Q2r_or_b : Q2r_or_b;
+
         if (is_lin_sqrt && marg_data.is_sqrt) {
           m->abs_H =
-              (Q2Jp_or_H.transpose() * Q2Jp_or_H).template cast<double>();
-          m->abs_b = (Q2Jp_or_H.transpose() * Q2r_or_b).template cast<double>();
+              (export_Q2Jp_or_H.transpose() * export_Q2Jp_or_H)
+                  .template cast<double>();
+          m->abs_b =
+              (export_Q2Jp_or_H.transpose() * export_Q2r_or_b)
+                  .template cast<double>();
         } else {
-          m->abs_H = Q2Jp_or_H.template cast<double>();
+          m->abs_H = export_Q2Jp_or_H.template cast<double>();
 
-          m->abs_b = Q2r_or_b.template cast<double>();
+          m->abs_b = export_Q2r_or_b.template cast<double>();
         }
 
         assign_cast_map_values(m->frame_poses, frame_poses);
@@ -5467,7 +6235,17 @@ void SqrtKeypointVioEstimator<Scalar_>::marginalize(
         m->use_imu = true;
 
         for (int64_t t : m->kfs_all) {
-          m->opt_flow_res.emplace_back(prev_opt_flow_res.at(t));
+          const auto& flow = prev_opt_flow_res.at(t);
+          m->opt_flow_res.emplace_back(flow);
+          if (config.vio_mapper_feature_output_enabled) {
+            auto feature_it = mapper_feature_frames.find(t);
+            if (feature_it == mapper_feature_frames.end()) {
+              ensureMapperFeatureFrame(flow,
+                                       config.vio_feature_localmap_enabled);
+              feature_it = mapper_feature_frames.find(t);
+            }
+            m->mapper_feature_res.emplace_back(feature_it->second);
+        }
         }
 
         out_marg_queue->push(m);
@@ -5570,6 +6348,25 @@ void SqrtKeypointVioEstimator<Scalar_>::marginalize(
         }
       }
 
+      FeatureLocalMapLinearization feature_nullspace_lin;
+      linearizeFeatureLocalMap(aom, !(is_lin_sqrt && marg_data.is_sqrt),
+                               is_lin_sqrt && marg_data.is_sqrt,
+                               feature_nullspace_lin);
+      if (feature_nullspace_lin.used > 0) {
+        if (is_lin_sqrt && marg_data.is_sqrt) {
+          const Eigen::Index old_rows = Q2Jp_or_H_nullspace.rows();
+          const Eigen::Index add_rows = feature_nullspace_lin.J.rows();
+          Q2Jp_or_H_nullspace.conservativeResize(old_rows + add_rows,
+                                                 Eigen::NoChange);
+          Q2r_or_b_nullspace.conservativeResize(old_rows + add_rows);
+          Q2Jp_or_H_nullspace.bottomRows(add_rows) = feature_nullspace_lin.J;
+          Q2r_or_b_nullspace.tail(add_rows) = feature_nullspace_lin.r;
+        } else {
+          Q2Jp_or_H_nullspace += feature_nullspace_lin.H;
+          Q2r_or_b_nullspace += feature_nullspace_lin.b;
+        }
+      }
+
       MatX nullspace_sqrt_H_new;
       VecX nullspace_sqrt_b_new;
 
@@ -5593,6 +6390,8 @@ void SqrtKeypointVioEstimator<Scalar_>::marginalize(
 
     MatX marg_H_new;
     VecX marg_b_new;
+    MatX mapper_export_H_new;
+    VecX mapper_export_b_new;
 
     {
       Timer t;
@@ -5613,6 +6412,26 @@ void SqrtKeypointVioEstimator<Scalar_>::marginalize(
       stats_sums_.add("marg_helper", t.elapsed()).format("ms");
     }
 
+    if (use_clean_mapper_export_prior) {
+      Timer t;
+      if (is_lin_sqrt && mapper_export_marg_data.is_sqrt) {
+        MargHelper<Scalar>::marginalizeHelperSqrtToSqrt(
+            mapper_Q2Jp_or_H, mapper_Q2r_or_b, idx_to_keep, idx_to_marg,
+            mapper_export_H_new, mapper_export_b_new);
+      } else if (mapper_export_marg_data.is_sqrt) {
+        MargHelper<Scalar>::marginalizeHelperSqToSqrt(
+            mapper_Q2Jp_or_H, mapper_Q2r_or_b, idx_to_keep, idx_to_marg,
+            mapper_export_H_new, mapper_export_b_new);
+      } else {
+        MargHelper<Scalar>::marginalizeHelperSqToSq(
+            mapper_Q2Jp_or_H, mapper_Q2r_or_b, idx_to_keep, idx_to_marg,
+            mapper_export_H_new, mapper_export_b_new);
+      }
+      stats_sums_
+          .add("mapper_export_marg_helper", t.elapsed())
+          .format("ms");
+    }
+
     {
       BASALT_ASSERT(frame_states.at(last_state_to_marg).isLinearized() ==
                     false);
@@ -5624,6 +6443,9 @@ void SqrtKeypointVioEstimator<Scalar_>::marginalize(
       frame_states.erase(id);
       imu_meas.erase(id);
       prev_opt_flow_res.erase(id);
+      mapper_feature_frames.erase(id);
+      feature_localmap_observations.erase(id);
+      feature_descriptor_keyframes.erase(id);
       apriltag_localmap_observations.erase(id);
     }
 
@@ -5644,6 +6466,9 @@ void SqrtKeypointVioEstimator<Scalar_>::marginalize(
         frame_poses.erase(pose_it);
       }
       prev_opt_flow_res.erase(id);
+      mapper_feature_frames.erase(id);
+      feature_localmap_observations.erase(id);
+      feature_descriptor_keyframes.erase(id);
       apriltag_localmap_observations.erase(id);
     }
 
@@ -5664,6 +6489,14 @@ void SqrtKeypointVioEstimator<Scalar_>::marginalize(
 
     if (config.vio_marg_lost_landmarks) {
       for (const auto& lm_id : lost_landmaks) lmdb.removeLandmark(lm_id);
+    }
+    for (auto it_desc = feature_track_descriptors.begin();
+         it_desc != feature_track_descriptors.end();) {
+      if (!lmdb.landmarkExists(it_desc->first)) {
+        it_desc = feature_track_descriptors.erase(it_desc);
+      } else {
+        ++it_desc;
+      }
     }
 
     AbsOrderMap marg_order_new;
@@ -5715,6 +6548,17 @@ void SqrtKeypointVioEstimator<Scalar_>::marginalize(
     VecX delta;
     computeDelta(marg_data.order, delta);
     marg_data.b -= marg_data.H * delta;
+
+    if (use_clean_mapper_export_prior) {
+      mapper_export_marg_data.H = mapper_export_H_new;
+      mapper_export_marg_data.b = mapper_export_b_new;
+      mapper_export_marg_data.order = marg_order_new;
+      BASALT_ASSERT(size_t(mapper_export_marg_data.H.cols()) ==
+                    mapper_export_marg_data.order.total_size);
+      mapper_export_marg_data.b -= mapper_export_marg_data.H * delta;
+    } else {
+      mapper_export_marg_data = marg_data;
+    }
 
     if (config.vio_debug || config.vio_extended_logging) {
       VecX delta;
@@ -5835,6 +6679,7 @@ bool SqrtKeypointVioEstimator<Scalar_>::optimize() {
       Scalar error_total = 0;
       VecX Jp_column_norm2;
       ApriltagLocalMapLinearization apriltag_lin;
+      FeatureLocalMapLinearization feature_localmap_lin;
 
       {
         // TODO: execution could be done staged
@@ -5904,6 +6749,22 @@ bool SqrtKeypointVioEstimator<Scalar_>::optimize() {
         stats.add("vio_apriltag_localmap_error",
                   static_cast<double>(apriltag_lin.error))
             .format("none");
+
+        linearizeFeatureLocalMap(aom, true, false, feature_localmap_lin);
+        error_total += feature_localmap_lin.error;
+        stats.add("linearizeFeatureLocalMap", t.reset()).format("ms");
+        stats
+            .add("vio_feature_localmap_points",
+                 static_cast<double>(feature_localmap_points.size()))
+            .format("count");
+        stats
+            .add("vio_feature_localmap_used",
+                 static_cast<double>(feature_localmap_lin.used))
+            .format("count");
+        stats
+            .add("vio_feature_localmap_gated",
+                 static_cast<double>(feature_localmap_lin.gated))
+            .format("count");
 
         if (!numerically_valid) {
           std::unordered_set<KeypointId> failed_landmarks;
@@ -6025,6 +6886,10 @@ bool SqrtKeypointVioEstimator<Scalar_>::optimize() {
             H += apriltag_lin.H;
             b += apriltag_lin.b;
           }
+          if (feature_localmap_lin.used > 0) {
+            H += feature_localmap_lin.H;
+            b += feature_localmap_lin.b;
+          }
 
           stats.add("get_dense_H_b", t.reset()).format("ms");
 
@@ -6068,6 +6933,8 @@ bool SqrtKeypointVioEstimator<Scalar_>::optimize() {
           Timer t;
           l_diff = lqr->backSubstitute(inc);
           l_diff += computeApriltagLocalMapModelCostChange(apriltag_lin, inc);
+          l_diff +=
+              computeFeatureLocalMapModelCostChange(feature_localmap_lin, inc);
           stats.add("backSubstitute", t.reset()).format("ms");
         }
 
@@ -6113,6 +6980,9 @@ bool SqrtKeypointVioEstimator<Scalar_>::optimize() {
           linearizeApriltagLocalMap(aom, false, false, apriltag_after_update);
           after_update_vision_and_inertial_error +=
               apriltag_after_update.error;
+          FeatureLocalMapLinearization feature_after_update;
+          linearizeFeatureLocalMap(aom, false, false, feature_after_update);
+          after_update_vision_and_inertial_error += feature_after_update.error;
 
           stats.add("computerError2", t.reset()).format("ms");
         }

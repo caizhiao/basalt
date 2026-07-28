@@ -35,10 +35,14 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 #pragma once
 
 #include <array>
+#include <cmath>
+#include <functional>
 #include <map>
 #include <memory>
+#include <optional>
 #include <set>
 #include <thread>
+#include <vector>
 
 #include <Eigen/Dense>
 #include <sophus/se3.hpp>
@@ -54,6 +58,8 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 #include <tbb/parallel_reduce.h>
 
 namespace basalt {
+
+struct ApriltagDetection;
 
 template <size_t N>
 class HashBow;
@@ -81,6 +87,23 @@ struct MapperApriltagState {
   EIGEN_MAKE_ALIGNED_OPERATOR_NEW
 };
 
+struct MapperOptimizationOptions {
+  double visual_weight = 1.0;
+  double apriltag_weight = 1.0;
+  double apriltag_huber_thresh_px = -1.0;
+  double prior_weight = 1.0;
+  double prior_huber_thresh = 0.0;
+  int fixed_apriltag_id = -1;
+};
+
+struct MapperMatchStats {
+  size_t candidate_pairs = 0;
+  size_t descriptor_matches = 0;
+  size_t accepted_pairs = 0;
+  size_t inlier_matches = 0;
+  size_t pose_gate_rejected_pairs = 0;
+};
+
 class NfrMapper : public ScBundleAdjustmentBase<double> {
  public:
   using Scalar = double;
@@ -100,8 +123,11 @@ class NfrMapper : public ScBundleAdjustmentBase<double> {
     MapperLinearizeAbsReduce(
         AbsOrderMap& aom,
         const Eigen::aligned_map<int64_t, PoseStateWithLin<Scalar>>*
-            frame_poses)
+            frame_poses,
+        double prior_weight, double prior_huber_thresh)
         : ScBundleAdjustmentBase<Scalar>::LinearizeAbsReduce<AccumT>(aom),
+          prior_weight(prior_weight),
+          prior_huber_thresh(prior_huber_thresh),
           frame_poses(frame_poses) {
       this->accum.reset(aom.total_size);
       roll_pitch_error = 0;
@@ -110,6 +136,8 @@ class NfrMapper : public ScBundleAdjustmentBase<double> {
 
     MapperLinearizeAbsReduce(const MapperLinearizeAbsReduce& other, tbb::split)
         : ScBundleAdjustmentBase<Scalar>::LinearizeAbsReduce<AccumT>(other.aom),
+          prior_weight(other.prior_weight),
+          prior_huber_thresh(other.prior_huber_thresh),
           frame_poses(other.frame_poses) {
       this->accum.reset(this->aom.total_size);
       roll_pitch_error = 0;
@@ -141,12 +169,16 @@ class NfrMapper : public ScBundleAdjustmentBase<double> {
         Eigen::Matrix<double, 2, POSE_SIZE> J;
         Sophus::Vector2d res = basalt::rollPitchError(pose, rpf.R_w_i_meas, &J);
 
+        const double squared_error = res.transpose() * rpf.cov_inv * res;
+        const double robust_weight = priorRobustWeight(squared_error);
+        const Eigen::Matrix2d weighted_information =
+            prior_weight * robust_weight * rpf.cov_inv;
         this->accum.template addH<POSE_SIZE, POSE_SIZE>(
-            idx, idx, J.transpose() * rpf.cov_inv * J);
-        this->accum.template addB<POSE_SIZE>(idx,
-                                             J.transpose() * rpf.cov_inv * res);
+            idx, idx, J.transpose() * weighted_information * J);
+        this->accum.template addB<POSE_SIZE>(
+            idx, J.transpose() * weighted_information * res);
 
-        roll_pitch_error += res.transpose() * rpf.cov_inv * res;
+        roll_pitch_error += priorRobustCost(squared_error);
       }
     }
 
@@ -162,26 +194,49 @@ class NfrMapper : public ScBundleAdjustmentBase<double> {
         Sophus::Vector6d res =
             basalt::relPoseError(rpf.T_i_j, pose_i, pose_j, &Ji, &Jj);
 
+        const double squared_error = res.transpose() * rpf.cov_inv * res;
+        const double robust_weight = priorRobustWeight(squared_error);
+        const Sophus::Matrix6d weighted_information =
+            prior_weight * robust_weight * rpf.cov_inv;
         this->accum.template addH<POSE_SIZE, POSE_SIZE>(
-            idx_i, idx_i, Ji.transpose() * rpf.cov_inv * Ji);
+            idx_i, idx_i, Ji.transpose() * weighted_information * Ji);
         this->accum.template addH<POSE_SIZE, POSE_SIZE>(
-            idx_i, idx_j, Ji.transpose() * rpf.cov_inv * Jj);
+            idx_i, idx_j, Ji.transpose() * weighted_information * Jj);
         this->accum.template addH<POSE_SIZE, POSE_SIZE>(
-            idx_j, idx_i, Jj.transpose() * rpf.cov_inv * Ji);
+            idx_j, idx_i, Jj.transpose() * weighted_information * Ji);
         this->accum.template addH<POSE_SIZE, POSE_SIZE>(
-            idx_j, idx_j, Jj.transpose() * rpf.cov_inv * Jj);
+            idx_j, idx_j, Jj.transpose() * weighted_information * Jj);
 
         this->accum.template addB<POSE_SIZE>(
-            idx_i, Ji.transpose() * rpf.cov_inv * res);
+            idx_i, Ji.transpose() * weighted_information * res);
         this->accum.template addB<POSE_SIZE>(
-            idx_j, Jj.transpose() * rpf.cov_inv * res);
+            idx_j, Jj.transpose() * weighted_information * res);
 
-        rel_error += res.transpose() * rpf.cov_inv * res;
+        rel_error += priorRobustCost(squared_error);
       }
+    }
+
+    double priorRobustWeight(double squared_error) const {
+      if (!(prior_huber_thresh > 0.0) || squared_error <= 0.0) return 1.0;
+      const double norm = std::sqrt(squared_error);
+      return norm > prior_huber_thresh ? prior_huber_thresh / norm : 1.0;
+    }
+
+    double priorRobustCost(double squared_error) const {
+      if (!(prior_huber_thresh > 0.0) || squared_error <= 0.0)
+        return prior_weight * squared_error;
+      const double norm = std::sqrt(squared_error);
+      const double cost = norm > prior_huber_thresh
+                              ? 2.0 * prior_huber_thresh * norm -
+                                    prior_huber_thresh * prior_huber_thresh
+                              : squared_error;
+      return prior_weight * cost;
     }
 
     double roll_pitch_error;
     double rel_error;
+    double prior_weight;
+    double prior_huber_thresh;
 
     const Eigen::aligned_map<int64_t, PoseStateWithLin<Scalar>>* frame_poses;
   };
@@ -194,18 +249,32 @@ class NfrMapper : public ScBundleAdjustmentBase<double> {
 
   bool extractNonlinearFactors(basalt::MargData& m);
 
-  void optimize(int num_iterations = 10);
+  void printFactorCovarianceStats() const;
+
+  void optimize(
+      int num_iterations = 10,
+      const std::function<void(int)>& accepted_step_callback = {});
+
+  void optimize(
+      int num_iterations, const MapperOptimizationOptions& options,
+      const std::function<void(int)>& accepted_step_callback = {});
 
   Eigen::aligned_map<int64_t, PoseStateWithLin<Scalar>>& getFramePoses();
+  const Eigen::aligned_map<int64_t, PoseStateWithLin<Scalar>>& getFramePoses()
+      const;
 
-  void computeRelPose(double& rel_error);
+  void computeRelPose(double& rel_error, double weight = 1.0,
+                      double huber_thresh = 0.0);
 
-  void computeRollPitch(double& roll_pitch_error);
+  void computeRollPitch(double& roll_pitch_error, double weight = 1.0,
+                        double huber_thresh = 0.0);
 
   void detect_keypoints();
 
   void detect_keypoints_for_image(int64_t t_ns,
                                   const OpticalFlowInput::Ptr& input);
+
+  void add_precomputed_keypoints(const MapperFeatureFrame& frame);
 
   void detect_apriltags();
 
@@ -214,14 +283,26 @@ class NfrMapper : public ScBundleAdjustmentBase<double> {
   void detect_apriltags_for_image(int64_t t_ns,
                                   const OpticalFlowInput::Ptr& input);
 
+  void add_apriltag_detections(
+      int64_t t_ns, size_t cam_id,
+      const std::vector<ApriltagDetection>& detections);
+
   void finalize_apriltag_detection();
 
-  double computeApriltagError(size_t* used_observations = nullptr) const;
+  double computeApriltagError(
+      size_t* used_observations = nullptr, double weight = 1.0,
+      double huber_thresh_px = -1.0) const;
 
   // Feature matching and inlier filtering for stereo pairs with known pose
   void match_stereo();
 
   void match_all();
+
+  MapperMatchStats match_temporal_pose_guided(int temporal_neighbors);
+
+  MapperMatchStats match_all_pose_guided();
+
+  void reset_tracks_and_landmarks();
 
   void build_tracks();
 
@@ -231,6 +312,11 @@ class NfrMapper : public ScBundleAdjustmentBase<double> {
 
   Eigen::aligned_vector<RollPitchFactor> roll_pitch_factors;
   Eigen::aligned_vector<RelPoseFactor> rel_pose_factors;
+  size_t marg_factor_priors_seen = 0;
+  size_t marg_factor_rank_rejected = 0;
+  size_t roll_pitch_covariance_fallbacks = 0;
+  size_t rel_pose_covariance_fallbacks = 0;
+  std::vector<double> factor_information_max_eigenvalues;
 
   std::unordered_map<int64_t, OpticalFlowInput::Ptr> img_data;
 

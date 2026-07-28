@@ -2,6 +2,9 @@
 
 #include <basalt/io/marg_data_io.h>
 
+#include <basalt/utils/keypoints.h>
+#include <basalt/utils/vio_config.h>
+
 #include <chrono>
 #include <cmath>
 #include <filesystem>
@@ -9,6 +12,11 @@
 #include <string>
 
 namespace {
+
+TEST(MargDataIo, MapperExportExcludesFeatureLocalMapByDefault) {
+  const basalt::VioConfig config;
+  EXPECT_FALSE(config.vio_feature_localmap_include_in_mapper_marg);
+}
 
 constexpr int64_t kTimestampNs = 123456789;
 constexpr size_t kWidth = 96;
@@ -29,6 +37,30 @@ class TemporaryDirectory {
 
   std::filesystem::path path;
 };
+
+TEST(MargDataIo, MapperExportFeatureLocalMapLegacyOptInLoadsFromConfig) {
+  TemporaryDirectory temp;
+  const std::filesystem::path config_path = temp.path / "vio_config.json";
+
+  basalt::VioConfig saved_config;
+  saved_config.save(config_path.string());
+
+  std::ifstream input(config_path);
+  std::string document((std::istreambuf_iterator<char>(input)),
+                       std::istreambuf_iterator<char>());
+  input.close();
+  const std::string marker = "\"config.vio_obs_std_dev\"";
+  const size_t marker_pos = document.find(marker);
+  ASSERT_NE(marker_pos, std::string::npos);
+  document.insert(
+      marker_pos,
+      "\"config.vio_feature_localmap_include_in_mapper_marg\": true,\n");
+  std::ofstream(config_path) << document;
+
+  basalt::VioConfig loaded_config;
+  loaded_config.load(config_path.string());
+  EXPECT_TRUE(loaded_config.vio_feature_localmap_include_in_mapper_marg);
+}
 
 basalt::OpticalFlowResult::Ptr makeOpticalFlowResult() {
   auto result = std::make_shared<basalt::OpticalFlowResult>();
@@ -183,6 +215,145 @@ TEST(MargDataIo, RejectsInvalidJpegQualityBeforeCreatingOutput) {
   EXPECT_THROW(basalt::MargDataSaver(output.string(), options),
                std::invalid_argument);
   EXPECT_FALSE(std::filesystem::exists(output));
+}
+
+basalt::MapperFeatureFrame::Ptr makeMapperFeatureFrame() {
+  auto frame = std::make_shared<basalt::MapperFeatureFrame>();
+  frame->t_ns = kTimestampNs;
+  frame->cameras.resize(2);
+  for (size_t cam = 0; cam < frame->cameras.size(); ++cam) {
+    auto& camera = frame->cameras[cam];
+    camera.width = kWidth;
+    camera.height = kHeight;
+    basalt::MapperFeature feature;
+    feature.x = 24.5f + static_cast<float>(cam);
+    feature.y = 31.25f;
+    feature.angle = 0.25f + static_cast<float>(cam);
+    for (size_t i = 0; i < feature.descriptor.size(); ++i) {
+      feature.descriptor[i] = static_cast<uint8_t>(i + 3 * cam);
+    }
+    camera.features.emplace_back(feature);
+  }
+  return frame;
+}
+
+TEST(MargDataIo, FeatureOnlyStoresNoImagesAndRoundTrips) {
+  TemporaryDirectory temporary;
+  const auto original = makeOpticalFlowResult();
+  const auto features = makeMapperFeatureFrame();
+  auto marg = makeMargData(original);
+  marg->mapper_feature_res.emplace_back(features);
+
+  basalt::MargDataSaverOptions options;
+  options.image_encoding = basalt::MargDataImageEncoding::MapperFeatures;
+  const std::filesystem::path output = temporary.path / "features";
+  {
+    basalt::MargDataSaver saver(output.string(), options);
+    saver.in_marg_queue.push(marg);
+    saver.in_marg_queue.push(nullptr);
+  }
+
+  EXPECT_FALSE(std::filesystem::exists(output / "images"));
+  EXPECT_TRUE(
+      std::filesystem::is_regular_file(output / "features" / "manifest.json"));
+  const std::filesystem::path record =
+      output / "features" / (std::to_string(kTimestampNs) + ".cereal");
+  ASSERT_TRUE(std::filesystem::is_regular_file(record));
+  EXPECT_LT(std::filesystem::file_size(record),
+            kWidth * kHeight * sizeof(uint16_t));
+
+  const auto loaded = basalt::loadMapperFeatureFrame(record.string());
+  ASSERT_TRUE(loaded);
+  ASSERT_EQ(loaded->t_ns, features->t_ns);
+  ASSERT_EQ(loaded->cameras.size(), features->cameras.size());
+  for (size_t cam = 0; cam < loaded->cameras.size(); ++cam) {
+    ASSERT_EQ(loaded->cameras[cam].features.size(), 1u);
+    EXPECT_EQ(loaded->cameras[cam].width, kWidth);
+    EXPECT_EQ(loaded->cameras[cam].height, kHeight);
+    EXPECT_FLOAT_EQ(loaded->cameras[cam].features[0].x,
+                    features->cameras[cam].features[0].x);
+    EXPECT_FLOAT_EQ(loaded->cameras[cam].features[0].y,
+                    features->cameras[cam].features[0].y);
+    EXPECT_FLOAT_EQ(loaded->cameras[cam].features[0].angle,
+                    features->cameras[cam].features[0].angle);
+    EXPECT_EQ(loaded->cameras[cam].features[0].descriptor,
+              features->cameras[cam].features[0].descriptor);
+  }
+}
+
+TEST(MargDataIo, FeatureRecordMatchesMapperDetectionExactly) {
+  const auto flow = makeOpticalFlowResult();
+  for (size_t cam = 0; cam < flow->input_images->img_data.size(); ++cam) {
+    auto& image = *flow->input_images->img_data[cam].img;
+    for (size_t y = 0; y < image.h; ++y) {
+      for (size_t x = 0; x < image.w; ++x) {
+        const uint16_t checker = ((x / 6 + y / 6 + cam) % 2) ? 0xffff : 0;
+        image(x, y) = checker;
+      }
+    }
+  }
+
+  const auto features = basalt::detectMapperFeatures(
+      kTimestampNs, flow->input_images, 100, nullptr);
+  ASSERT_TRUE(features);
+  ASSERT_EQ(features->cameras.size(), flow->input_images->img_data.size());
+  for (size_t cam = 0; cam < features->cameras.size(); ++cam) {
+    const auto& image = flow->input_images->img_data[cam].img;
+    const auto view = image->Reinterpret<const uint16_t>();
+    basalt::KeypointsData direct;
+    basalt::detectKeypointsMapping(view, direct, 100, nullptr, cam);
+    basalt::computeAngles(view, direct, true);
+    basalt::computeDescriptors(view, direct);
+
+    const basalt::KeypointsData restored =
+        basalt::keypointsFromMapperFeatures(features->cameras[cam]);
+    ASSERT_FALSE(restored.corners.empty());
+    ASSERT_EQ(restored.corners.size(), direct.corners.size());
+    ASSERT_EQ(restored.corner_descriptors.size(),
+              direct.corner_descriptors.size());
+    for (size_t i = 0; i < direct.corners.size(); ++i) {
+      EXPECT_TRUE(restored.corners[i].isApprox(direct.corners[i], 1e-5));
+      EXPECT_NEAR(restored.corner_angles[i], direct.corner_angles[i], 1e-6);
+      EXPECT_EQ(restored.corner_descriptors[i], direct.corner_descriptors[i]);
+    }
+  }
+}
+
+TEST(MargDataIo, FeatureOnlyRejectsImageAttachingLoader) {
+  TemporaryDirectory temporary;
+  auto marg = makeMargData(makeOpticalFlowResult());
+  marg->mapper_feature_res.emplace_back(makeMapperFeatureFrame());
+  basalt::MargDataSaverOptions options;
+  options.image_encoding = basalt::MargDataImageEncoding::MapperFeatures;
+  const std::filesystem::path output = temporary.path / "features";
+  {
+    basalt::MargDataSaver saver(output.string(), options);
+    saver.in_marg_queue.push(marg);
+    saver.in_marg_queue.push(nullptr);
+  }
+
+  basalt::MargDataLoader loader;
+  EXPECT_THROW(loader.start(output.string(), true), std::invalid_argument);
+}
+
+TEST(MargDataIo, RejectsInvalidFeatureCoordinate) {
+  TemporaryDirectory temporary;
+  auto features = makeMapperFeatureFrame();
+  features->cameras[0].features[0].x = static_cast<float>(kWidth);
+  auto marg = makeMargData(makeOpticalFlowResult());
+  marg->mapper_feature_res.emplace_back(features);
+  basalt::MargDataSaverOptions options;
+  options.image_encoding = basalt::MargDataImageEncoding::MapperFeatures;
+  const std::filesystem::path output = temporary.path / "features";
+  {
+    basalt::MargDataSaver saver(output.string(), options);
+    saver.in_marg_queue.push(marg);
+    saver.in_marg_queue.push(nullptr);
+  }
+  const std::filesystem::path record =
+      output / "features" / (std::to_string(kTimestampNs) + ".cereal");
+  EXPECT_THROW(basalt::loadMapperFeatureFrame(record.string()),
+               std::runtime_error);
 }
 
 TEST(MargDataIo, ReportsTruncatedJpegRecord) {

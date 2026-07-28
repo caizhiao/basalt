@@ -318,6 +318,67 @@ void computeDescriptors(const basalt::Image<const uint16_t>& img_raw,
   }
 }
 
+MapperFeatureFrame::Ptr detectMapperFeatures(int64_t t_ns,
+                                             const OpticalFlowInput::Ptr& input,
+                                             int num_features,
+                                             const FeatureMask* mask) {
+  auto result = std::make_shared<MapperFeatureFrame>();
+  result->t_ns = t_ns;
+  if (!input) return result;
+
+  result->cameras.resize(input->img_data.size());
+  for (size_t cam_id = 0; cam_id < input->img_data.size(); ++cam_id) {
+    const auto& image = input->img_data[cam_id].img;
+    if (!image) continue;
+
+    MapperCameraFeatures& output = result->cameras[cam_id];
+    output.width = static_cast<uint32_t>(image->w);
+    output.height = static_cast<uint32_t>(image->h);
+
+    const Image<const uint16_t> img = image->Reinterpret<const uint16_t>();
+    KeypointsData kd;
+    detectKeypointsMapping(img, kd, num_features, mask, cam_id);
+    computeAngles(img, kd, true);
+    computeDescriptors(img, kd);
+
+    output.features.resize(kd.corners.size());
+    for (size_t feature_id = 0; feature_id < kd.corners.size(); ++feature_id) {
+      MapperFeature& feature = output.features[feature_id];
+      feature.x = static_cast<float>(kd.corners[feature_id].x());
+      feature.y = static_cast<float>(kd.corners[feature_id].y());
+      feature.angle = static_cast<float>(kd.corner_angles[feature_id]);
+      const auto& descriptor = kd.corner_descriptors[feature_id];
+      for (size_t bit = 0; bit < descriptor.size(); ++bit) {
+        if (descriptor[bit]) {
+          feature.descriptor[bit / 8] |=
+              static_cast<uint8_t>(uint8_t(1) << (bit % 8));
+        }
+      }
+    }
+  }
+  return result;
+}
+
+KeypointsData keypointsFromMapperFeatures(
+    const MapperCameraFeatures& features) {
+  KeypointsData kd;
+  kd.corners.reserve(features.features.size());
+  kd.corner_angles.reserve(features.features.size());
+  kd.corner_descriptors.resize(features.features.size());
+  for (size_t feature_id = 0; feature_id < features.features.size();
+       ++feature_id) {
+    const MapperFeature& feature = features.features[feature_id];
+    kd.corners.emplace_back(static_cast<double>(feature.x),
+                            static_cast<double>(feature.y));
+    kd.corner_angles.emplace_back(static_cast<double>(feature.angle));
+    auto& descriptor = kd.corner_descriptors[feature_id];
+    for (size_t bit = 0; bit < descriptor.size(); ++bit) {
+      descriptor[bit] = (feature.descriptor[bit / 8] >> (bit % 8)) & uint8_t(1);
+    }
+  }
+  return kd;
+}
+
 void matchFastHelper(const std::vector<std::bitset<256>>& corner_descriptors_1,
                      const std::vector<std::bitset<256>>& corner_descriptors_2,
                      std::unordered_map<int, int>& matches, int threshold,

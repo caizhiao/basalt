@@ -36,6 +36,7 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 #include <basalt/io/marg_data_io.h>
 
 #include <array>
+#include <cmath>
 #include <limits>
 #include <stdexcept>
 
@@ -50,6 +51,8 @@ namespace {
 
 constexpr std::array<char, 8> kJpegRecordMagic = {'B', 'A', 'S', 'A',
                                                   'L', 'T', 'J', '1'};
+constexpr std::array<char, 8> kFeatureRecordMagic = {'B', 'A', 'S', 'A',
+                                                     'L', 'T', 'F', '1'};
 
 struct JpegImageRecord {
   size_t width = 0;
@@ -175,6 +178,18 @@ void saveOpticalFlowResult(const std::string& path,
   }
 }
 
+void saveMapperFeatureFrame(const std::string& path,
+                            const MapperFeatureFrame::Ptr& data) {
+  if (!data) throw std::runtime_error("cannot save null mapper feature frame");
+  std::ofstream stream(path, std::ios::binary);
+  if (!stream.is_open()) {
+    throw std::runtime_error("failed to open mapper feature output " + path);
+  }
+  stream.write(kFeatureRecordMagic.data(), kFeatureRecordMagic.size());
+  cereal::BinaryOutputArchive archive(stream);
+  archive(data);
+}
+
 }  // namespace
 
 MargDataSaver::MargDataSaver(const std::string& path)
@@ -190,23 +205,40 @@ MargDataSaver::MargDataSaver(const std::string& path,
 
   save_image_queue.set_capacity(300);
 
-  std::string img_path = path + "/images/";
-  fs::create_directory(img_path);
+  const bool save_features =
+      options.image_encoding == MargDataImageEncoding::MapperFeatures;
+  const std::string img_path = path + "/images/";
+  const std::string feature_path = path + "/features/";
+  fs::create_directory(save_features ? feature_path : img_path);
+  if (save_features) {
+    std::ofstream manifest(feature_path + "manifest.json");
+    manifest << "{\n"
+             << "  \"format\": \"basalt_mapper_features\",\n"
+             << "  \"version\": 1,\n"
+             << "  \"coordinate\": \"pixel_float32\",\n"
+             << "  \"orientation\": \"radians_float32\",\n"
+             << "  \"descriptor\": \"oriented_brief_256\",\n"
+             << "  \"descriptor_bit_order\": "
+                "\"least_significant_bit_first\"\n"
+             << "}\n";
+    if (!manifest) {
+      throw std::runtime_error("failed to write mapper feature manifest");
+    }
+  }
 
   in_marg_queue.set_capacity(1000);
 
-  auto save_func = [&, path]() {
+  auto save_func = [&, path, feature_path, save_features]() {
     basalt::MargData::Ptr data;
 
-    std::unordered_set<int64_t> processed_opt_flow;
+    std::unordered_set<int64_t> processed_visual_data;
 
     while (true) {
       in_marg_queue.pop(data);
 
       if (data.get()) {
         int64_t kf_id = *data->kfs_to_marg.begin();
-
-        std::string p = path + "/" + std::to_string(kf_id) + ".cereal";
+        const std::string p = path + "/" + std::to_string(kf_id) + ".cereal";
         std::ofstream os(p, std::ios::binary);
 
         {
@@ -215,13 +247,32 @@ MargDataSaver::MargDataSaver(const std::string& path,
         }
         os.close();
 
-        for (const auto& d : data->opt_flow_res) {
-          if (processed_opt_flow.count(d->t_ns) == 0) {
-            save_image_queue.push(d);
-            processed_opt_flow.emplace(d->t_ns);
+        if (save_features) {
+          std::unordered_set<int64_t> provided;
+          for (const auto& frame : data->mapper_feature_res) {
+          if (!frame) continue;
+            provided.emplace(frame->t_ns);
+            if (processed_visual_data.emplace(frame->t_ns).second) {
+              const std::string feature_file =
+                  feature_path + std::to_string(frame->t_ns) + ".cereal";
+              saveMapperFeatureFrame(feature_file, frame);
+            }
+          }
+          for (const int64_t t_ns : data->kfs_all) {
+            if (processed_visual_data.count(t_ns) == 0 &&
+                provided.count(t_ns) == 0) {
+              throw std::runtime_error(
+                  "feature-only marg-data is missing keyframe " +
+                  std::to_string(t_ns));
+            }
+          }
+        } else {
+          for (const auto& d : data->opt_flow_res) {
+            if (d && processed_visual_data.emplace(d->t_ns).second) {
+              save_image_queue.push(d);
+            }
           }
         }
-
       } else {
         save_image_queue.push(nullptr);
         break;
@@ -239,14 +290,14 @@ MargDataSaver::MargDataSaver(const std::string& path,
 
       if (data.get()) {
         const std::string p =
-            img_path + "/" + std::to_string(data->t_ns) + ".cereal";
+            img_path + std::to_string(data->t_ns) + ".cereal";
         saveOpticalFlowResult(p, data, options);
       } else {
         break;
       }
     }
 
-    std::cout << "Finished image MargDataSaver" << std::endl;
+    std::cout << "Finished visual MargDataSaver" << std::endl;
   };
 
   saving_thread.reset(new std::thread(save_func));
@@ -280,11 +331,54 @@ OpticalFlowResult::Ptr loadOpticalFlowResult(const std::string& path) {
   }
 }
 
+MapperFeatureFrame::Ptr loadMapperFeatureFrame(const std::string& path) {
+  std::ifstream stream(path, std::ios::binary);
+  if (!stream.is_open()) return nullptr;
+
+  try {
+    std::array<char, kFeatureRecordMagic.size()> magic{};
+    stream.read(magic.data(), magic.size());
+    if (stream.gcount() != static_cast<std::streamsize>(magic.size()) ||
+        magic != kFeatureRecordMagic) {
+      throw std::runtime_error("unsupported mapper feature record version");
+    }
+    MapperFeatureFrame::Ptr data;
+    cereal::BinaryInputArchive archive(stream);
+    archive(data);
+    if (!data) throw std::runtime_error("mapper feature record is null");
+    for (const auto& camera : data->cameras) {
+      if ((!camera.features.empty() &&
+           (camera.width == 0 || camera.height == 0))) {
+        throw std::runtime_error(
+            "mapper feature camera has invalid dimensions");
+      }
+      for (const auto& feature : camera.features) {
+        if (!std::isfinite(feature.x) || !std::isfinite(feature.y) ||
+            !std::isfinite(feature.angle) || feature.x < 0.0f ||
+            feature.y < 0.0f ||
+            feature.x >= static_cast<float>(camera.width) ||
+            feature.y >= static_cast<float>(camera.height)) {
+          throw std::runtime_error("mapper feature coordinate is invalid");
+        }
+      }
+    }
+    return data;
+  } catch (const std::exception& error) {
+    throw std::runtime_error("failed to load mapper feature record " + path +
+                             ": " + error.what());
+  }
+}
+
 MargDataLoader::MargDataLoader() : out_marg_queue(nullptr) {}
 
 void MargDataLoader::start(const std::string& path, bool attach_images) {
   if (!fs::exists(path))
     std::cerr << "No marg. data found in " << path << std::endl;
+  if (attach_images && fs::is_directory(fs::path(path) / "features") &&
+      !fs::is_directory(fs::path(path) / "images")) {
+    throw std::invalid_argument(
+        "feature-only marg-data cannot attach images; use Mapper headless");
+  }
 
   auto func = [&, path, attach_images]() {
     std::string img_path = path + "/images/";

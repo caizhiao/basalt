@@ -40,6 +40,14 @@ if(BASALT_BUILD_TESTS OR BASALT_BUILD_X3_TESTS)
     PRIVATE ${BASALT_TEST_INCLUDE_DIRS})
   gtest_add_tests(TARGET test_apriltag_size_manifest AUTO)
 
+  add_executable(test_mapper_apriltag_diagnostics
+    src/test_mapper_apriltag_diagnostics.cpp)
+  target_link_libraries(test_mapper_apriltag_diagnostics
+    GTest::gtest GTest::gtest_main basalt)
+  target_include_directories(test_mapper_apriltag_diagnostics
+    PRIVATE ${BASALT_TEST_INCLUDE_DIRS})
+  gtest_add_tests(TARGET test_mapper_apriltag_diagnostics AUTO)
+
   add_executable(test_mapper_trajectory src/test_mapper_trajectory.cpp)
   target_link_libraries(test_mapper_trajectory
     GTest::gtest GTest::gtest_main basalt)
