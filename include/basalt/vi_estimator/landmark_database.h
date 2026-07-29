@@ -62,6 +62,10 @@ struct Keypoint {
   Vec2 direction;
   Scalar inv_dist;
 
+  // Persistent front-end estimate that this track belongs to the static scene.
+  // It scales all observations of the landmark before marginalization.
+  Scalar static_weight = Scalar(1);
+
   // Observations
   TimeCamId host_kf_id;
   ObsMap obs;

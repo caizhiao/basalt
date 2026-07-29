@@ -7,6 +7,7 @@
 #include <gtest/gtest.h>
 
 #include <chrono>
+#include <cstdio>
 #include <fstream>
 #include <string>
 #include <sys/resource.h>
@@ -276,6 +277,50 @@ TEST(X3OffsetRemap, LoadsVirtualDsCamerasFromVioConfig) {
   EXPECT_DOUBLE_EQ(config.x3_mcap_imu_noise.gyro_noise_std[2], 0.012);
   EXPECT_DOUBLE_EQ(config.x3_mcap_imu_noise.accel_bias_std[0], 0.005);
   EXPECT_DOUBLE_EQ(config.x3_mcap_imu_noise.gyro_bias_std[2], 0.0004);
+}
+
+TEST(X3OffsetRemap, HighDynamicVioConfigRoundTrips) {
+  const std::string path = "/tmp/basalt_x3_high_dynamic_config_test.json";
+  basalt::VioConfig expected;
+  expected.optical_flow_imu_prediction = true;
+  expected.vio_imu_consistency_enabled = true;
+  expected.vio_imu_consistency_std_px = 2.5;
+  expected.vio_imu_consistency_chi2_thresh = 7.5;
+  expected.vio_track_static_ema = 0.7;
+  expected.vio_track_min_static_weight = 0.3;
+  expected.vio_camera_reliability_min_inliers = 17;
+  expected.vio_camera_reliability_min_inlier_ratio = 0.4;
+  expected.vio_camera_reliability_min_coverage = 0.35;
+  expected.vio_camera_reliability_enable_frames = 6;
+  expected.vio_camera_reliability_disable_frames = 4;
+  expected.vio_imu_coast_max_s = 0.25;
+  expected.vio_visual_update_guard_enabled = true;
+  expected.vio_visual_update_guard_max_translation_m = 0.4;
+  expected.vio_visual_update_guard_max_rotation_deg = 8.0;
+  expected.vio_visual_update_guard_max_gyro_bias_delta = 0.04;
+  expected.vio_visual_update_guard_max_accel_bias_delta = 0.4;
+  expected.save(path);
+
+  basalt::VioConfig actual;
+  actual.load(path);
+  EXPECT_TRUE(actual.optical_flow_imu_prediction);
+  EXPECT_TRUE(actual.vio_imu_consistency_enabled);
+  EXPECT_DOUBLE_EQ(actual.vio_imu_consistency_std_px, 2.5);
+  EXPECT_DOUBLE_EQ(actual.vio_imu_consistency_chi2_thresh, 7.5);
+  EXPECT_DOUBLE_EQ(actual.vio_track_static_ema, 0.7);
+  EXPECT_DOUBLE_EQ(actual.vio_track_min_static_weight, 0.3);
+  EXPECT_EQ(actual.vio_camera_reliability_min_inliers, 17);
+  EXPECT_DOUBLE_EQ(actual.vio_camera_reliability_min_inlier_ratio, 0.4);
+  EXPECT_DOUBLE_EQ(actual.vio_camera_reliability_min_coverage, 0.35);
+  EXPECT_EQ(actual.vio_camera_reliability_enable_frames, 6);
+  EXPECT_EQ(actual.vio_camera_reliability_disable_frames, 4);
+  EXPECT_DOUBLE_EQ(actual.vio_imu_coast_max_s, 0.25);
+  EXPECT_TRUE(actual.vio_visual_update_guard_enabled);
+  EXPECT_DOUBLE_EQ(actual.vio_visual_update_guard_max_translation_m, 0.4);
+  EXPECT_DOUBLE_EQ(actual.vio_visual_update_guard_max_rotation_deg, 8.0);
+  EXPECT_DOUBLE_EQ(actual.vio_visual_update_guard_max_gyro_bias_delta, 0.04);
+  EXPECT_DOUBLE_EQ(actual.vio_visual_update_guard_max_accel_bias_delta, 0.4);
+  std::remove(path.c_str());
 }
 
 TEST(X3OffsetRemap, McapImuNoiseConfigIsOptional) {

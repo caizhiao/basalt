@@ -413,6 +413,121 @@ def check_apriltag_outputs(
     return cache_path
 
 
+def _config_root(document: Dict[str, object]) -> Dict[str, object]:
+    root = document.get("value0", document)
+    if not isinstance(root, dict):
+        raise PipelineError("invalid VIO config root")
+    return root
+
+
+def canonical_tag_guard_enabled(config_paths: Sequence[Path]) -> bool:
+    enabled = []
+    for path in config_paths:
+        document = json.loads(path.read_text(encoding="utf-8"))
+        enabled.append(
+            bool(_config_root(document).get(
+                "config.apriltag_canonical_enabled", False
+            ))
+        )
+    if any(enabled) and not all(enabled):
+        raise PipelineError(
+            "canonical AprilTag guard must be enabled consistently for all groups"
+        )
+    return bool(enabled) and all(enabled)
+
+
+def apriltag_confirmation_evidence(
+    cache_path: Path, min_frames: int
+) -> Dict[int, Dict[str, int]]:
+    """Return per-ID distinct-frame count and min_frames confirmation time."""
+    frames_by_id: Dict[int, set[int]] = {}
+    try:
+        with cache_path.open("r", encoding="utf-8") as stream:
+            for line_number, line in enumerate(stream, 1):
+                if not line.strip() or line.startswith("#"):
+                    continue
+                fields = line.rstrip("\n").split(",")
+                if len(fields) < 3:
+                    raise PipelineError(
+                        f"invalid AprilTag cache row {cache_path}:{line_number}"
+                    )
+                try:
+                    t_ns = int(fields[0])
+                    tag_id = int(fields[2])
+                except ValueError as exc:
+                    raise PipelineError(
+                        f"invalid AprilTag cache row {cache_path}:{line_number}"
+                    ) from exc
+                frames_by_id.setdefault(tag_id, set()).add(t_ns)
+    except OSError as exc:
+        raise PipelineError(f"unable to read AprilTag cache {cache_path}: {exc}") \
+            from exc
+
+    evidence: Dict[int, Dict[str, int]] = {}
+    for tag_id, frames in frames_by_id.items():
+        ordered = sorted(frames)
+        if len(ordered) >= min_frames:
+            evidence[tag_id] = {
+                "frame_count": len(ordered),
+                "confirmation_t_ns": ordered[min_frames - 1],
+                "first_t_ns": ordered[0],
+                "last_t_ns": ordered[-1],
+            }
+    return evidence
+
+
+def resolve_canonical_tag_ids(
+    cache_paths: Dict[str, Path], min_frames: int = 3
+) -> Tuple[List[int], Dict[str, object]]:
+    if min_frames < 1:
+        raise PipelineError("canonical AprilTag min_frames must be >= 1")
+    by_group = {
+        group: apriltag_confirmation_evidence(path, min_frames)
+        for group, path in cache_paths.items()
+    }
+    required_groups = 1 if len(by_group) == 1 else 2
+    candidates = []
+    all_ids = sorted({tag_id for values in by_group.values() for tag_id in values})
+    for tag_id in all_ids:
+        confirmations = sorted(
+            (values[tag_id]["confirmation_t_ns"], group)
+            for group, values in by_group.items() if tag_id in values
+        )
+        if len(confirmations) < required_groups:
+            continue
+        score_t_ns = confirmations[required_groups - 1][0]
+        candidates.append((score_t_ns, tag_id, confirmations))
+    candidates.sort(key=lambda item: (item[0], item[1]))
+    selected_ids = [item[1] for item in candidates[:2]]
+    if len(selected_ids) != 2:
+        raise PipelineError(
+            "canonical AprilTag guard requires two IDs stable in "
+            f"at least {required_groups} sensor group(s)"
+        )
+    report: Dict[str, object] = {
+        "format": "basalt_apriltag_canonical_selection_v1",
+        "selection_rule": "earliest_min_frames_confirmation",
+        "min_frames": min_frames,
+        "required_sensor_groups": required_groups,
+        "selected_ids": selected_ids,
+        "groups": by_group,
+        "candidate_scores": [
+            {"tag_id": item[1], "score_t_ns": item[0]} for item in candidates
+        ],
+    }
+    return selected_ids, report
+
+
+def configure_canonical_tag_ids(
+    config_paths: Sequence[Path], selected_ids: Sequence[int]
+) -> None:
+    for path in config_paths:
+        document = json.loads(path.read_text(encoding="utf-8"))
+        root = _config_root(document)
+        root["config.apriltag_canonical_ids"] = list(selected_ids)
+        path.write_text(json.dumps(document, indent=2) + "\n", encoding="utf-8")
+
+
 def require_directory(path: Path, description: str) -> Path:
     if not path.is_dir():
         raise PipelineError(f"missing {description}: {path}")
@@ -718,6 +833,7 @@ def build_mapper_command(
     config_path: Optional[Path] = None,
     apriltag_size_manifest: Optional[Path] = None,
     apriltag_cache: Optional[Path] = None,
+    canonical_tags: Optional[Path] = None,
 ) -> List[str]:
     command = [
         str(options.binary("basalt_mapper")),
@@ -735,6 +851,8 @@ def build_mapper_command(
     command += ["--map-output", str(vio_run / "mapper_map.cereal")]
     if apriltag_cache is not None:
         command += ["--apriltag-cache-path", str(apriltag_cache)]
+    if canonical_tags is not None:
+        command += ["--apriltag-canonical-tags", str(canonical_tags)]
     if apriltag_size_manifest is not None:
         command += [
             "--apriltag-size-manifest", str(apriltag_size_manifest)
@@ -849,6 +967,7 @@ def write_session_manifest(
     options: PipelineOptions, group: str, run_dir: Path, vio_run: Path,
     image_dataset_path: Path, apriltag_cache: Path, effective_config: Path,
     apriltag_size_manifest: Optional[Path] = None,
+    canonical_tags: Optional[Path] = None,
 ) -> Path:
     camera_order = (
         ["back", "front"]
@@ -879,6 +998,9 @@ def write_session_manifest(
                 if apriltag_size_manifest is not None else None
             ),
             "effective_config": str(effective_config),
+            "apriltag_canonical_tags": (
+                str(canonical_tags) if canonical_tags is not None else None
+            ),
         },
     }
     output_path = run_dir / group / "session.json"
@@ -974,6 +1096,30 @@ def run_pipeline(
                     size_manifest_paths[group],
                 )
 
+        canonical_guard = canonical_tag_guard_enabled(
+            list(effective_configs.values())
+        )
+        canonical_selection_path: Optional[Path] = None
+        if canonical_guard:
+            first_config = json.loads(
+                next(iter(effective_configs.values())).read_text(encoding="utf-8")
+            )
+            min_frames = int(_config_root(first_config).get(
+                "config.apriltag_canonical_min_frames", 3
+            ))
+            selected_ids, selection_report = resolve_canonical_tag_ids(
+                cache_paths, min_frames
+            )
+            configure_canonical_tag_ids(
+                list(effective_configs.values()), selected_ids
+            )
+            canonical_selection_path = run_dir / "apriltag_canonical_selection.json"
+            canonical_selection_path.write_text(
+                json.dumps(selection_report, indent=2) + "\n", encoding="utf-8"
+            )
+            parameters["apriltag_canonical_ids"] = selected_ids
+            recorder.set_output("apriltag_canonical_selection", canonical_selection_path)
+
         for group in groups:
             output_base = (run_dir / group / "vio").resolve()
             vio_run = runner(
@@ -1002,11 +1148,17 @@ def run_pipeline(
                 prepared_cache if prepared_cache.is_file()
                 else cache_paths[group]
             )
+            canonical_tags = (
+                require_file(
+                    vio_run / "apriltag_canonical_tags.json",
+                    f"{group} VIO canonical AprilTag registry",
+                ) if canonical_guard else None
+            )
             runner(
                 recorder, f"mapper_{group}",
                 build_mapper_command(
                     options, group, vio_run, effective_configs[group],
-                    size_manifest_paths[group], mapper_cache,
+                    size_manifest_paths[group], mapper_cache, canonical_tags,
                 ),
                 logs_dir / f"{stage_index:02d}_mapper_{group}.log",
                 options.repo_root,
@@ -1016,7 +1168,7 @@ def run_pipeline(
             session_path = write_session_manifest(
                 options, group, run_dir, vio_run, image_dataset_path,
                 cache_paths[group], effective_configs[group],
-                size_manifest_paths[group],
+                size_manifest_paths[group], canonical_tags,
             )
             recorder.set_output(f"mapper_map_{group}", vio_run / "mapper_map.cereal")
             recorder.set_output(

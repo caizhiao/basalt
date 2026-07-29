@@ -117,12 +117,14 @@ std::string vio_trajectory_path;
 std::string image_timestamps_path;
 bool image_timestamps_explicit = false;
 std::string vio_apriltag_corners_path;
+std::string apriltag_canonical_tags_path;
 std::unique_ptr<basalt::MapperApriltagDiagnostics> apriltag_diagnostics;
 
 void draw_image_overlay(pangolin::View& v, size_t cam_id);
 void draw_scene();
 void load_data(const std::string& calib_path, const std::string& marg_data_path,
                bool retain_images);
+void loadApriltagCanonicalPoses();
 void detect_streaming_images(const std::string& cache_path);
 void runSegmentedInitialization(size_t core_keyframes,
                                 size_t overlap_keyframes);
@@ -268,6 +270,9 @@ int main(int argc, char** argv) {
   app.add_option("--vio-apriltag-corners", vio_apriltag_corners_path,
                  "Optional VIO AprilTag world-corner CSV; defaults to "
                  "apriltag_localmap_corners.csv beside --marg-data.");
+  app.add_option("--apriltag-canonical-tags", apriltag_canonical_tags_path,
+                 "VIO canonical AprilTag JSON registry used to reject "
+                 "same-ID observations at inconsistent world positions.");
   app.add_option("--x3-mcap-sensor-group", x3_mcap_sensor_group,
                  "Optional X3 feature-mask sensor group: left, head, or right.");
   app.add_option("--x3-mcap-camera-order", x3_mcap_camera_order,
@@ -481,6 +486,13 @@ int main(int argc, char** argv) {
   }
 
   load_data(cam_calib_path, marg_data_path, show_gui);
+  try {
+    loadApriltagCanonicalPoses();
+  } catch (const std::exception& e) {
+    std::cerr << "Failed to load canonical AprilTag registry: " << e.what()
+              << std::endl;
+    return 1;
+  }
   if (!show_gui) {
     try {
       detect_streaming_images(marg_data_path);
@@ -1333,6 +1345,78 @@ void load_data(const std::string& calib_path, const std::string& cache_path,
 
   nrf_mapper->printFactorCovarianceStats();
   std::cout << "Loaded " << num_marg_data << " marg data." << std::endl;
+}
+
+void loadApriltagCanonicalPoses() {
+  if (!vio_config.apriltag_canonical_enabled) return;
+  if (apriltag_canonical_tags_path.empty()) {
+    throw std::runtime_error(
+        "config.apriltag_canonical_enabled requires "
+        "--apriltag-canonical-tags");
+  }
+  std::ifstream stream(apriltag_canonical_tags_path);
+  if (!stream.is_open()) {
+    throw std::runtime_error("unable to open " + apriltag_canonical_tags_path);
+  }
+  nlohmann::json document;
+  stream >> document;
+  if (document.value("format", std::string()) !=
+      "basalt_apriltag_canonical_tags_v1") {
+    throw std::runtime_error("unsupported canonical AprilTag registry format");
+  }
+  Eigen::aligned_map<int, Sophus::SE3d> poses;
+  const auto& tags = document.at("tags");
+  if (!tags.is_array()) {
+    throw std::runtime_error("canonical AprilTag tags must be an array");
+  }
+  for (const auto& tag : tags) {
+    const int tag_id = tag.at("id").get<int>();
+    if (std::find(vio_config.apriltag_canonical_ids.begin(),
+                  vio_config.apriltag_canonical_ids.end(), tag_id) ==
+        vio_config.apriltag_canonical_ids.end()) {
+      throw std::runtime_error("registry contains an unselected AprilTag ID");
+    }
+    const auto& values = tag.at("T_w_tag");
+    if (!values.is_array() || values.size() != 4) {
+      throw std::runtime_error("canonical T_w_tag must be a 4x4 matrix");
+    }
+    Eigen::Matrix4d matrix;
+    for (int row = 0; row < 4; ++row) {
+      if (!values[row].is_array() || values[row].size() != 4) {
+        throw std::runtime_error("canonical T_w_tag must be a 4x4 matrix");
+      }
+      for (int col = 0; col < 4; ++col) {
+        matrix(row, col) = values[row][col].get<double>();
+      }
+    }
+    if (!matrix.allFinite() ||
+        (matrix.row(3) - Eigen::RowVector4d(0, 0, 0, 1)).norm() > 1e-8) {
+      throw std::runtime_error("invalid canonical T_w_tag matrix");
+    }
+    const Eigen::Matrix3d raw_rotation = matrix.topLeftCorner<3, 3>();
+    Eigen::JacobiSVD<Eigen::Matrix3d> svd(
+        raw_rotation, Eigen::ComputeFullU | Eigen::ComputeFullV);
+    if ((svd.singularValues().array() - 1.0).abs().maxCoeff() > 1e-3) {
+      throw std::runtime_error("canonical T_w_tag rotation is not orthonormal");
+    }
+    Eigen::Matrix3d projected_rotation =
+        svd.matrixU() * svd.matrixV().transpose();
+    if (projected_rotation.determinant() < 0.0) {
+      Eigen::Matrix3d corrected_u = svd.matrixU();
+      corrected_u.col(2) *= -1.0;
+      projected_rotation = corrected_u * svd.matrixV().transpose();
+    }
+    const Sophus::SO3d rotation(projected_rotation);
+    if (!poses.emplace(tag_id, Sophus::SE3d(
+                                   rotation, matrix.topRightCorner<3, 1>()))
+             .second) {
+      throw std::runtime_error("duplicate canonical AprilTag ID");
+    }
+  }
+  if (poses.empty()) {
+    throw std::runtime_error("canonical AprilTag registry contains no poses");
+  }
+  nrf_mapper->setApriltagCanonicalPoses(poses);
 }
 
 void detect_streaming_images(const std::string& cache_path) {

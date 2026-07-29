@@ -35,6 +35,8 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 #pragma once
 
+#include <algorithm>
+#include <cmath>
 #include <thread>
 
 #include <sophus/se2.hpp>
@@ -169,9 +171,17 @@ class FrameToFrameOpticalFlow : public OpticalFlowBase {
       new_transforms->t_ns = t_ns;
 
       for (size_t i = 0; i < calib.intrinsics.size(); i++) {
-        trackPoints(old_pyramid->at(i), pyramid->at(i),
-                    transforms->observations[i],
-                    new_transforms->observations[i], i);
+        Sophus::SO3<Scalar> rotation_prediction;
+        const Sophus::SO3<Scalar>* rotation_prediction_ptr = nullptr;
+        if (config.optical_flow_imu_prediction &&
+            i < new_img_vec->rotation_prediction.size()) {
+          rotation_prediction =
+              new_img_vec->rotation_prediction[i].template cast<Scalar>();
+          rotation_prediction_ptr = &rotation_prediction;
+        }
+        trackPoints(
+            old_pyramid->at(i), pyramid->at(i), transforms->observations[i],
+            new_transforms->observations[i], i, rotation_prediction_ptr);
       }
 
       transforms = new_transforms;
@@ -194,8 +204,8 @@ class FrameToFrameOpticalFlow : public OpticalFlowBase {
       const Eigen::aligned_map<KeypointId, Eigen::AffineCompact2f>&
           transform_map_1,
       Eigen::aligned_map<KeypointId, Eigen::AffineCompact2f>& transform_map_2,
-      size_t target_cam_id) const {
-    static_cast<void>(target_cam_id);
+      size_t target_cam_id,
+      const Sophus::SO3<Scalar>* rotation_prediction = nullptr) const {
     size_t num_points = transform_map_1.size();
 
     std::vector<KeypointId> ids;
@@ -222,13 +232,53 @@ class FrameToFrameOpticalFlow : public OpticalFlowBase {
 
         const Eigen::AffineCompact2f& transform_1 = init_vec[r];
         Eigen::AffineCompact2f transform_2 = transform_1;
+        if (rotation_prediction) {
+          Vector4 bearing;
+          Vector2 predicted_px;
+          if (calib.intrinsics[target_cam_id].unproject(
+                  transform_1.translation(), bearing)) {
+            bearing.template head<3>() =
+                (*rotation_prediction) * bearing.template head<3>();
+            if (calib.intrinsics[target_cam_id].project(bearing,
+                                                        predicted_px) &&
+                predicted_px.array().isFinite().all()) {
+              transform_2.translation() = predicted_px;
+            }
+          }
+        }
 
-        bool valid = trackPoint(pyr_1, pyr_2, transform_1, transform_2);
+        int tracking_level = config.optical_flow_levels;
+        if (rotation_prediction) {
+          const Scalar displacement =
+              (transform_2.translation() - transform_1.translation()).norm();
+          const int predicted_level = static_cast<int>(std::ceil(
+              std::log2(std::max(Scalar(1), displacement / Scalar(4)))));
+          tracking_level =
+              std::clamp(predicted_level, std::min(2, config.optical_flow_levels),
+                         config.optical_flow_levels);
+        }
+        bool valid = trackPoint(pyr_1, pyr_2, transform_1, transform_2,
+                                tracking_level);
 
         if (valid) {
           Eigen::AffineCompact2f transform_1_recovered = transform_2;
+          if (rotation_prediction) {
+            Vector4 bearing;
+            Vector2 predicted_px;
+            if (calib.intrinsics[target_cam_id].unproject(
+                    transform_2.translation(), bearing)) {
+              bearing.template head<3>() =
+                  rotation_prediction->inverse() * bearing.template head<3>();
+              if (calib.intrinsics[target_cam_id].project(bearing,
+                                                          predicted_px) &&
+                  predicted_px.array().isFinite().all()) {
+                transform_1_recovered.translation() = predicted_px;
+              }
+            }
+          }
 
-          valid = trackPoint(pyr_2, pyr_1, transform_2, transform_1_recovered);
+          valid = trackPoint(pyr_2, pyr_1, transform_2,
+                             transform_1_recovered, tracking_level);
 
           if (valid) {
             Scalar dist2 = (transform_1.translation() -
@@ -255,12 +305,16 @@ class FrameToFrameOpticalFlow : public OpticalFlowBase {
   inline bool trackPoint(const basalt::ManagedImagePyr<uint16_t>& old_pyr,
                          const basalt::ManagedImagePyr<uint16_t>& pyr,
                          const Eigen::AffineCompact2f& old_transform,
-                         Eigen::AffineCompact2f& transform) const {
+                         Eigen::AffineCompact2f& transform,
+                         int max_level = -1) const {
     bool patch_valid = true;
 
     transform.linear().setIdentity();
 
-    for (int level = config.optical_flow_levels; level >= 0 && patch_valid;
+    const int first_level = max_level >= 0
+                                ? std::min(max_level, config.optical_flow_levels)
+                                : config.optical_flow_levels;
+    for (int level = first_level; level >= 0 && patch_valid;
          level--) {
       const Scalar scale = 1 << level;
 
@@ -373,7 +427,8 @@ class FrameToFrameOpticalFlow : public OpticalFlowBase {
     }
 
     if (calib.intrinsics.size() > 1) {
-      trackPoints(pyramid->at(0), pyramid->at(1), new_poses0, new_poses1, 1);
+      trackPoints(pyramid->at(0), pyramid->at(1), new_poses0, new_poses1, 1,
+                  nullptr);
 
       for (const auto& kv : new_poses1) {
         transforms->observations.at(1).emplace(kv);

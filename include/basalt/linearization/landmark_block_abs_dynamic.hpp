@@ -1,5 +1,6 @@
 #pragma once
 
+#include <algorithm>
 #include <atomic>
 #include <cmath>
 #include <fstream>
@@ -180,10 +181,12 @@ class LandmarkBlockAbsDynamic : public LandmarkBlock<Scalar> {
                 const Scalar res_squared = res.squaredNorm();
                 const auto [weighted_error, weight] =
                     compute_error_weight(res_squared);
+                const Scalar track_weight =
+                    std::clamp(lm_ptr->static_weight, Scalar(0), Scalar(1));
                 const Scalar sqrt_weight =
-                    std::sqrt(weight) / options_->obs_std_dev;
+                    std::sqrt(weight * track_weight) / options_->obs_std_dev;
 
-                error_sum += weighted_error /
+                error_sum += track_weight * weighted_error /
                              (options_->obs_std_dev * options_->obs_std_dev);
 
                 storage.template block<2, 3>(obs_idx, lm_idx) =

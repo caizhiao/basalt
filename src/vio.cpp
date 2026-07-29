@@ -589,6 +589,61 @@ void logX3CalibrationSanity() {
 }
 
 // Feed functions
+bool integrateGyroRotation(int64_t start_t_ns, int64_t end_t_ns,
+                           Sophus::SO3d& R_i0_i1) {
+  if (!vio_dataset || end_t_ns <= start_t_ns) return false;
+  const auto& gyro = vio_dataset->get_gyro_data();
+  if (gyro.size() < 2 || start_t_ns < gyro.front().timestamp_ns ||
+      end_t_ns > gyro.back().timestamp_ns) {
+    return false;
+  }
+
+  auto interpolate = [&](int64_t t_ns, Eigen::Vector3d& value) {
+    auto upper =
+        std::lower_bound(gyro.begin(), gyro.end(), t_ns,
+                         [](const basalt::GyroData& sample, int64_t t) {
+                           return sample.timestamp_ns < t;
+                         });
+    if (upper == gyro.begin()) {
+      value = upper->data;
+      return true;
+    }
+    if (upper == gyro.end()) return false;
+    if (upper->timestamp_ns == t_ns) {
+      value = upper->data;
+      return true;
+    }
+    const auto lower = std::prev(upper);
+    const double alpha =
+        static_cast<double>(t_ns - lower->timestamp_ns) /
+        static_cast<double>(upper->timestamp_ns - lower->timestamp_ns);
+    value = (1.0 - alpha) * lower->data + alpha * upper->data;
+    return true;
+  };
+
+  Eigen::Vector3d omega0;
+  if (!interpolate(start_t_ns, omega0)) return false;
+  int64_t segment_start = start_t_ns;
+  R_i0_i1 = Sophus::SO3d();
+  auto sample = std::upper_bound(gyro.begin(), gyro.end(), start_t_ns,
+                                 [](int64_t t, const basalt::GyroData& value) {
+                                   return t < value.timestamp_ns;
+                                 });
+  while (segment_start < end_t_ns) {
+    const int64_t segment_end = sample == gyro.end()
+                                    ? end_t_ns
+                                    : std::min(end_t_ns, sample->timestamp_ns);
+    Eigen::Vector3d omega1;
+    if (!interpolate(segment_end, omega1)) return false;
+    const double dt = static_cast<double>(segment_end - segment_start) * 1e-9;
+    if (!(dt >= 0.0) || dt > 0.01) return false;
+    R_i0_i1 *= Sophus::SO3d::exp(0.5 * (omega0 + omega1) * dt);
+    segment_start = segment_end;
+    omega0 = omega1;
+    if (sample != gyro.end() && sample->timestamp_ns <= segment_end) ++sample;
+  }
+  return R_i0_i1.matrix().array().isFinite().all();
+}
 void feed_images() {
   std::cout << "Started input_data thread " << std::endl;
 
@@ -609,6 +664,23 @@ void feed_images() {
 
     data->t_ns = vio_dataset->get_image_timestamps()[i];
     data->img_data = vio_dataset->get_image_data(data->t_ns);
+
+    if (vio_config.optical_flow_imu_prediction && i > start_frame) {
+      const int64_t previous_t_ns =
+          vio_dataset->get_image_timestamps()[i - 1] +
+          calib.cam_time_offset_ns;
+      const int64_t current_t_ns = data->t_ns + calib.cam_time_offset_ns;
+      Sophus::SO3d R_i_previous_i_current;
+      if (integrateGyroRotation(previous_t_ns, current_t_ns,
+                                R_i_previous_i_current)) {
+        data->rotation_prediction.reserve(calib.T_i_c.size());
+        for (const Sophus::SE3d& T_i_c : calib.T_i_c) {
+          data->rotation_prediction.emplace_back(
+              T_i_c.so3().inverse() * R_i_previous_i_current.inverse() *
+              T_i_c.so3());
+        }
+      }
+    }
 
     timestamp_to_id[data->t_ns] = i;
 

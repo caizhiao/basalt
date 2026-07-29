@@ -177,6 +177,71 @@ class X3McapDualPipelineTest(unittest.TestCase):
                 left_mapper[left_mapper_cache + 1], str(left_cache)
             )
 
+    def test_resolves_two_earliest_stable_tag_ids_across_groups(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+
+            def write_cache(path, rows):
+                path.write_text(
+                    "# basalt_apriltag_cache_v1\n"
+                    "# t_ns,cam_id,tag_id,corners...\n" +
+                    "".join(f"{t_ns},0,{tag_id}\n" for t_ns, tag_id in rows),
+                    encoding="utf-8",
+                )
+
+            caches = {}
+            for group, offset in (("left", 0), ("head", 10), ("right", 20)):
+                path = root / f"{group}.csv"
+                rows = []
+                for tag_id, start in ((100, 100), (101, 200),
+                                      (102, 10000), (103, 20000)):
+                    rows.extend(
+                        (start + offset + frame, tag_id) for frame in range(5)
+                    )
+                write_cache(path, rows)
+                caches[group] = path
+
+            selected, report = pipeline.resolve_canonical_tag_ids(caches, 3)
+
+            self.assertEqual(selected, [100, 101])
+            self.assertEqual(report["required_sensor_groups"], 2)
+            self.assertEqual(report["groups"]["left"][100]["frame_count"], 5)
+
+    def test_canonical_selection_is_written_to_effective_configs(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            paths = []
+            for group in ("left", "right"):
+                path = root / f"{group}.json"
+                path.write_text(
+                    json.dumps({"value0": {
+                        "config.apriltag_canonical_enabled": True
+                    }}),
+                    encoding="utf-8",
+                )
+                paths.append(path)
+
+            self.assertTrue(pipeline.canonical_tag_guard_enabled(paths))
+            pipeline.configure_canonical_tag_ids(paths, [100, 101])
+
+            for path in paths:
+                document = json.loads(path.read_text(encoding="utf-8"))
+                self.assertEqual(
+                    document["value0"]["config.apriltag_canonical_ids"],
+                    [100, 101],
+                )
+
+    def test_mapper_command_accepts_canonical_registry(self):
+        with tempfile.TemporaryDirectory() as directory:
+            options = self.make_options(Path(directory))
+            vio_run = options.output_root / "left" / "vio"
+            registry = vio_run / "apriltag_canonical_tags.json"
+            command = pipeline.build_mapper_command(
+                options, "left", vio_run, canonical_tags=registry
+            )
+            flag = command.index("--apriltag-canonical-tags")
+            self.assertEqual(command[flag + 1], str(registry))
+
     def test_mixed_tag_sizes_are_shared_by_all_apriltag_stages(self):
         with tempfile.TemporaryDirectory() as directory:
             options = replace(

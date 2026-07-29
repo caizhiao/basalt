@@ -922,10 +922,49 @@ void NfrMapper::computeRollPitch(double& roll_pitch_error, double weight,
   }
 }
 
+void NfrMapper::setApriltagCanonicalPoses(
+    const Eigen::aligned_map<int, Sophus::SE3d>& poses) {
+  apriltag_canonical_poses = poses;
+  std::cout << "Mapper loaded " << apriltag_canonical_poses.size()
+            << " canonical AprilTag poses" << std::endl;
+}
+
+bool NfrMapper::acceptCanonicalApriltagObservation(
+    const MapperApriltagObservation& observation) {
+  if (!config.apriltag_canonical_enabled) return true;
+  if (std::find(config.apriltag_canonical_ids.begin(),
+                config.apriltag_canonical_ids.end(), observation.tag_id) ==
+      config.apriltag_canonical_ids.end()) {
+    ++apriltag_canonical_rejected_id_count;
+    return false;
+  }
+  const auto canonical_it = apriltag_canonical_poses.find(observation.tag_id);
+  const auto frame_it = frame_poses.find(observation.t_ns);
+  if (canonical_it == apriltag_canonical_poses.end() ||
+      frame_it == frame_poses.end() ||
+      observation.cam_id >= calib.T_i_c.size()) {
+    ++apriltag_canonical_rejected_missing_pose_count;
+    return false;
+  }
+  const Sophus::SE3d T_w_tag_candidate =
+      frame_it->second.getPose() * calib.T_i_c[observation.cam_id] *
+      observation.T_c_tag;
+  if ((T_w_tag_candidate.translation() -
+       canonical_it->second.translation()).norm() >
+      config.apriltag_canonical_max_position_error_m) {
+    ++apriltag_canonical_rejected_position_count;
+    return false;
+  }
+  return true;
+}
+
 void NfrMapper::reset_apriltag_detection() {
   apriltag_observations.clear();
   apriltag_states.clear();
   apriltag_unmapped_detection_count = 0;
+  apriltag_canonical_rejected_id_count = 0;
+  apriltag_canonical_rejected_missing_pose_count = 0;
+  apriltag_canonical_rejected_position_count = 0;
 }
 
 void NfrMapper::add_apriltag_detections(int64_t t_ns, size_t cam_id,
@@ -963,6 +1002,9 @@ void NfrMapper::add_apriltag_detections(int64_t t_ns, size_t cam_id,
           (config.mapper_apriltag_init_max_reproj_error_px > 0.0 &&
            observation.init_reproj_rmse_px >
                config.mapper_apriltag_init_max_reproj_error_px)) {
+        continue;
+      }
+      if (!acceptCanonicalApriltagObservation(observation)) {
         continue;
       }
       apriltag_observations.emplace_back(std::move(observation));
@@ -1015,7 +1057,12 @@ void NfrMapper::finalize_apriltag_detection() {
 
     MapperApriltagState state;
     state.size_m = observations.front()->tag_size_m;
-    state.T_w_tag = robustApriltagWorldPose(observations, frame_poses, calib);
+    const auto canonical_it = apriltag_canonical_poses.find(tag_id);
+    state.T_w_tag =
+        config.apriltag_canonical_enabled &&
+                canonical_it != apriltag_canonical_poses.end()
+            ? canonical_it->second
+            : robustApriltagWorldPose(observations, frame_poses, calib);
     state.observation_count = observations.size();
     state.frame_count = frames.size();
     apriltag_states.emplace(tag_id, std::move(state));
@@ -1024,13 +1071,16 @@ void NfrMapper::finalize_apriltag_detection() {
   std::cout << "AprilTag mapper streaming detection: accepted "
             << apriltag_observations.size() << " unmapped "
             << apriltag_unmapped_detection_count << " active_tags "
-            << apriltag_states.size() << std::endl;
+            << apriltag_states.size() << " canonical_rejected_id "
+            << apriltag_canonical_rejected_id_count
+            << " canonical_rejected_missing_pose "
+            << apriltag_canonical_rejected_missing_pose_count
+            << " canonical_rejected_position "
+            << apriltag_canonical_rejected_position_count << std::endl;
 }
 
 void NfrMapper::detect_apriltags() {
-  apriltag_observations.clear();
-  apriltag_states.clear();
-  apriltag_unmapped_detection_count = 0;
+  reset_apriltag_detection();
   if (!config.mapper_apriltag_enabled) return;
   struct Job {
     int64_t t_ns;
@@ -1125,6 +1175,10 @@ void NfrMapper::detect_apriltags() {
     unmapped += result.unmapped;
     rejected += result.rejected;
     for (auto& obs : result.observations) {
+      if (!acceptCanonicalApriltagObservation(obs)) {
+        ++rejected;
+        continue;
+      }
       ++per_camera[obs.cam_id];
       apriltag_observations.emplace_back(std::move(obs));
     }
@@ -1145,8 +1199,12 @@ void NfrMapper::detect_apriltags() {
       continue;
     MapperApriltagState state;
     state.size_m = tag_kv.second.front()->tag_size_m;
+    const auto canonical_it = apriltag_canonical_poses.find(tag_kv.first);
     state.T_w_tag =
-        robustApriltagWorldPose(tag_kv.second, frame_poses, calib);
+        config.apriltag_canonical_enabled &&
+                canonical_it != apriltag_canonical_poses.end()
+            ? canonical_it->second
+            : robustApriltagWorldPose(tag_kv.second, frame_poses, calib);
     state.observation_count = tag_kv.second.size();
     state.frame_count = frames.size();
 

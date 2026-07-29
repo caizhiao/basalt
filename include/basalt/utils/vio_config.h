@@ -100,6 +100,9 @@ struct VioConfig {
   int optical_flow_levels;
   float optical_flow_epipolar_error;
   int optical_flow_skip_frames;
+  // Seed frame-to-frame tracking with the calibrated gyro rotation supplied
+  // by the dataset frontend.
+  bool optical_flow_imu_prediction;
   FeatureMaskPolygons feature_exclusion_polygons_normalized;
   FeatureMaskPaths feature_exclusion_mask_paths;
   double feature_exclusion_margin_px;
@@ -121,6 +124,24 @@ struct VioConfig {
   double vio_obs_std_dev;
   double vio_obs_huber_thresh;
   double vio_reprojection_outlier_threshold_px;
+  // Reject coherent moving-object tracks against the IMU-propagated state
+  // before they enter the sliding window.
+  bool vio_imu_consistency_enabled;
+  double vio_imu_consistency_std_px;
+  double vio_imu_consistency_chi2_thresh;
+  double vio_track_static_ema;
+  double vio_track_min_static_weight;
+  int vio_camera_reliability_min_inliers;
+  double vio_camera_reliability_min_inlier_ratio;
+  double vio_camera_reliability_min_coverage;
+  int vio_camera_reliability_enable_frames;
+  int vio_camera_reliability_disable_frames;
+  double vio_imu_coast_max_s;
+  bool vio_visual_update_guard_enabled;
+  double vio_visual_update_guard_max_translation_m;
+  double vio_visual_update_guard_max_rotation_deg;
+  double vio_visual_update_guard_max_gyro_bias_delta;
+  double vio_visual_update_guard_max_accel_bias_delta;
   double vio_min_triangulation_dist;
   double vio_init_imu_avg_window_s;
   std::string vio_init_algorithm;
@@ -187,6 +208,16 @@ struct VioConfig {
   double vio_apriltag_localmap_huber_thresh;
   double vio_apriltag_localmap_max_reproj_error_px;
   double vio_apriltag_localmap_max_pnp_rmse_px;
+  // Optional scene-level identity guard. The pipeline resolves the two
+  // canonical IDs before VIO starts; VIO fixes their world poses and rejects
+  // later same-ID detections whose inferred center is too far away.
+  bool apriltag_canonical_enabled;
+  std::vector<int> apriltag_canonical_ids;
+  int apriltag_canonical_min_frames;
+  double apriltag_canonical_cluster_radius_m;
+  double apriltag_canonical_second_max_initial_distance_m;
+  double apriltag_canonical_lateral_deadband_m;
+  double apriltag_canonical_max_position_error_m;
   // Runtime feature extraction used by feature-only marg-data output.
   bool vio_mapper_feature_output_enabled;
   bool vio_feature_localmap_enabled;

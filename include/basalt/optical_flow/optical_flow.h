@@ -56,6 +56,9 @@ struct OpticalFlowInput {
 
   int64_t t_ns;
   std::vector<ImageData> img_data;
+  // Optional rotations mapping previous-frame camera bearings into the
+  // current camera. Empty preserves the legacy same-pixel KLT seed.
+  Eigen::aligned_vector<Sophus::SO3d> rotation_prediction;
 };
 
 struct OpticalFlowResult {

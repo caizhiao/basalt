@@ -286,6 +286,10 @@ class NfrMapper : public ScBundleAdjustmentBase<double> {
   void add_apriltag_detections(
       int64_t t_ns, size_t cam_id,
       const std::vector<ApriltagDetection>& detections);
+  void setApriltagCanonicalPoses(
+      const Eigen::aligned_map<int, Sophus::SE3d>& poses);
+  bool acceptCanonicalApriltagObservation(
+      const MapperApriltagObservation& observation);
 
   void finalize_apriltag_detection();
 
@@ -331,6 +335,10 @@ class NfrMapper : public ScBundleAdjustmentBase<double> {
   Eigen::aligned_vector<MapperApriltagObservation> apriltag_observations;
   size_t apriltag_unmapped_detection_count = 0;
   Eigen::aligned_map<int, MapperApriltagState> apriltag_states;
+  Eigen::aligned_map<int, Sophus::SE3d> apriltag_canonical_poses;
+  size_t apriltag_canonical_rejected_id_count = 0;
+  size_t apriltag_canonical_rejected_missing_pose_count = 0;
+  size_t apriltag_canonical_rejected_position_count = 0;
 
   std::shared_ptr<HashBow<256>> hash_bow_database;
 

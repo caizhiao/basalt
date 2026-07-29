@@ -410,6 +410,14 @@ class SqrtKeypointVioEstimator : public VioEstimatorBase,
     Vec2 corner_px = Vec2::Zero();
   };
 
+  struct CanonicalTagSample {
+    int64_t t_ns = 0;
+    size_t cam_id = 0;
+    SE3 T_w_tag;
+
+    EIGEN_MAKE_ALIGNED_OPERATOR_NEW
+  };
+
   struct ApriltagLocalMapLinearization {
     MatX H;
     VecX b;
@@ -519,6 +527,14 @@ class SqrtKeypointVioEstimator : public VioEstimatorBase,
   void detectInitApriltags(const OpticalFlowResult::Ptr& frame);
   bool isApriltagCamAllowed(size_t cam_id) const;
   void buildApriltagLocalMap(const InitApriltagResult& apriltag_result);
+  bool isCanonicalTagId(int tag_id) const;
+  bool canonicalSecondGeometryValid(const SE3& T_w_tag) const;
+  void addCanonicalTagToLocalMap(int tag_id, const SE3& T_w_tag,
+                                 int64_t registered_t_ns,
+                                 const std::string& source);
+  bool updatePendingCanonicalTag(int tag_id, int64_t t_ns, size_t cam_id,
+                                 const SE3& T_w_tag);
+  void writeCanonicalTagRegistry() const;
   void writeApriltagLocalMapDebugCsv() const;
   void appendApriltagLocalMapObservations(
       const OpticalFlowResult::Ptr& active_opt_flow_meas);
@@ -605,6 +621,7 @@ class SqrtKeypointVioEstimator : public VioEstimatorBase,
                          const Vec3& bg, const Vec3& ba, size_t imu_init_count,
                          const Vec3& accel_init, const Vec3& gyro_mean,
                          bool static_bootstrap);
+  bool visualUpdateWithinGuard() const;
 
  private:
   bool take_kf;
@@ -681,11 +698,33 @@ class SqrtKeypointVioEstimator : public VioEstimatorBase,
   std::map<std::pair<int, int>, ApriltagLocalMapCorner>
       apriltag_localmap_corners;
   Eigen::aligned_map<int, SE3> apriltag_localmap_tag_poses;
+  std::map<int, Eigen::aligned_vector<CanonicalTagSample>>
+      apriltag_canonical_pending_samples;
+  std::map<int, int64_t> apriltag_canonical_registered_t_ns;
+  std::map<int, std::string> apriltag_canonical_sources;
+  int apriltag_canonical_primary_id = -1;
+  size_t apriltag_canonical_reference_cam = 0;
+  bool apriltag_canonical_reference_cam_valid = false;
+  size_t apriltag_canonical_rejected_id_count = 0;
+  size_t apriltag_canonical_rejected_position_count = 0;
+  size_t apriltag_canonical_rejected_geometry_count = 0;
+  size_t apriltag_canonical_pnp_failed_count = 0;
   std::map<int64_t, std::vector<ApriltagLocalMapObservation>>
       apriltag_localmap_observations;
   int64_t apriltag_localmap_pose_last_log_t_ns = 0;
   std::vector<char> init_active_cams;
   std::vector<char> backend_active_cams;
+  std::vector<int> camera_reliable_streak;
+  std::vector<int> camera_unreliable_streak;
+  std::vector<double> camera_reliability;
+  std::unordered_map<KeypointId, Scalar> track_static_probability;
+  bool visual_coasting = false;
+  int64_t visual_coast_start_t_ns = 0;
+  size_t visual_coast_frame_count = 0;
+  size_t visual_recovery_frame_count = 0;
+  PoseVelBiasState<Scalar> visual_guard_reference_state;
+  bool visual_guard_reference_valid = false;
+  size_t visual_update_guard_rejection_count = 0;
   int init_reference_cam = -1;
   VisualRigInitResult init_visual_result;
   InitMetricResult init_metric_result;

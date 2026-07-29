@@ -40,6 +40,7 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <set>
 #include <sstream>
 
 #include <cereal/archives/json.hpp>
@@ -61,6 +62,7 @@ VioConfig::VioConfig() {
   optical_flow_levels = 3;
   optical_flow_epipolar_error = 0.005;
   optical_flow_skip_frames = 1;
+  optical_flow_imu_prediction = false;
   feature_exclusion_polygons_normalized.clear();
   feature_exclusion_mask_paths.clear();
   feature_exclusion_margin_px = 8.0;
@@ -78,6 +80,22 @@ VioConfig::VioConfig() {
   vio_obs_std_dev = 0.5;
   vio_obs_huber_thresh = 1.0;
   vio_reprojection_outlier_threshold_px = 0.0;
+  vio_imu_consistency_enabled = false;
+  vio_imu_consistency_std_px = 2.0;
+  vio_imu_consistency_chi2_thresh = 9.21034;
+  vio_track_static_ema = 0.8;
+  vio_track_min_static_weight = 0.2;
+  vio_camera_reliability_min_inliers = 20;
+  vio_camera_reliability_min_inlier_ratio = 0.25;
+  vio_camera_reliability_min_coverage = 0.25;
+  vio_camera_reliability_enable_frames = 5;
+  vio_camera_reliability_disable_frames = 3;
+  vio_imu_coast_max_s = 0.3;
+  vio_visual_update_guard_enabled = false;
+  vio_visual_update_guard_max_translation_m = 0.5;
+  vio_visual_update_guard_max_rotation_deg = 10.0;
+  vio_visual_update_guard_max_gyro_bias_delta = 0.05;
+  vio_visual_update_guard_max_accel_bias_delta = 0.5;
   vio_min_triangulation_dist = 0.05;
   vio_init_imu_avg_window_s = 0.0;
   vio_init_algorithm = "legacy_buffered";
@@ -143,6 +161,13 @@ VioConfig::VioConfig() {
   vio_apriltag_localmap_huber_thresh = 5.0;
   vio_apriltag_localmap_max_reproj_error_px = 15.0;
   vio_apriltag_localmap_max_pnp_rmse_px = 0.3;
+  apriltag_canonical_enabled = false;
+  apriltag_canonical_ids.clear();
+  apriltag_canonical_min_frames = 3;
+  apriltag_canonical_cluster_radius_m = 0.25;
+  apriltag_canonical_second_max_initial_distance_m = 2.0;
+  apriltag_canonical_lateral_deadband_m = 0.15;
+  apriltag_canonical_max_position_error_m = 1.0;
   vio_mapper_feature_output_enabled = false;
   vio_feature_localmap_enabled = false;
   vio_feature_localmap_include_in_mapper_marg = false;
@@ -253,6 +278,38 @@ void VioConfig::save(const std::string& filename) {
         json.contains("value0") && json["value0"].is_object()
             ? json["value0"]
             : json;
+    root["config.optical_flow_imu_prediction"] =
+        optical_flow_imu_prediction;
+    root["config.vio_imu_consistency_enabled"] =
+        vio_imu_consistency_enabled;
+    root["config.vio_imu_consistency_std_px"] =
+        vio_imu_consistency_std_px;
+    root["config.vio_imu_consistency_chi2_thresh"] =
+        vio_imu_consistency_chi2_thresh;
+    root["config.vio_track_static_ema"] = vio_track_static_ema;
+    root["config.vio_track_min_static_weight"] =
+        vio_track_min_static_weight;
+    root["config.vio_camera_reliability_min_inliers"] =
+        vio_camera_reliability_min_inliers;
+    root["config.vio_camera_reliability_min_inlier_ratio"] =
+        vio_camera_reliability_min_inlier_ratio;
+    root["config.vio_camera_reliability_min_coverage"] =
+        vio_camera_reliability_min_coverage;
+    root["config.vio_camera_reliability_enable_frames"] =
+        vio_camera_reliability_enable_frames;
+    root["config.vio_camera_reliability_disable_frames"] =
+        vio_camera_reliability_disable_frames;
+    root["config.vio_imu_coast_max_s"] = vio_imu_coast_max_s;
+    root["config.vio_visual_update_guard_enabled"] =
+        vio_visual_update_guard_enabled;
+    root["config.vio_visual_update_guard_max_translation_m"] =
+        vio_visual_update_guard_max_translation_m;
+    root["config.vio_visual_update_guard_max_rotation_deg"] =
+        vio_visual_update_guard_max_rotation_deg;
+    root["config.vio_visual_update_guard_max_gyro_bias_delta"] =
+        vio_visual_update_guard_max_gyro_bias_delta;
+    root["config.vio_visual_update_guard_max_accel_bias_delta"] =
+        vio_visual_update_guard_max_accel_bias_delta;
     root["config.mapper_apriltag_bootstrap_enabled"] =
         mapper_apriltag_bootstrap_enabled;
     root["config.mapper_apriltag_joint_weight"] =
@@ -331,10 +388,42 @@ void VioConfig::load(const std::string& filename) {
     };
 
     read_string("config.optical_flow_rig_mode", optical_flow_rig_mode);
+    read_bool("config.optical_flow_imu_prediction",
+              optical_flow_imu_prediction);
     read_double("config.feature_exclusion_margin_px",
                 feature_exclusion_margin_px);
     read_double("config.vio_reprojection_outlier_threshold_px",
                 vio_reprojection_outlier_threshold_px);
+    read_bool("config.vio_imu_consistency_enabled",
+              vio_imu_consistency_enabled);
+    read_double("config.vio_imu_consistency_std_px",
+                vio_imu_consistency_std_px);
+    read_double("config.vio_imu_consistency_chi2_thresh",
+                vio_imu_consistency_chi2_thresh);
+    read_double("config.vio_track_static_ema", vio_track_static_ema);
+    read_double("config.vio_track_min_static_weight",
+                vio_track_min_static_weight);
+    read_int("config.vio_camera_reliability_min_inliers",
+             vio_camera_reliability_min_inliers);
+    read_double("config.vio_camera_reliability_min_inlier_ratio",
+                vio_camera_reliability_min_inlier_ratio);
+    read_double("config.vio_camera_reliability_min_coverage",
+                vio_camera_reliability_min_coverage);
+    read_int("config.vio_camera_reliability_enable_frames",
+             vio_camera_reliability_enable_frames);
+    read_int("config.vio_camera_reliability_disable_frames",
+             vio_camera_reliability_disable_frames);
+    read_double("config.vio_imu_coast_max_s", vio_imu_coast_max_s);
+    read_bool("config.vio_visual_update_guard_enabled",
+              vio_visual_update_guard_enabled);
+    read_double("config.vio_visual_update_guard_max_translation_m",
+                vio_visual_update_guard_max_translation_m);
+    read_double("config.vio_visual_update_guard_max_rotation_deg",
+                vio_visual_update_guard_max_rotation_deg);
+    read_double("config.vio_visual_update_guard_max_gyro_bias_delta",
+                vio_visual_update_guard_max_gyro_bias_delta);
+    read_double("config.vio_visual_update_guard_max_accel_bias_delta",
+                vio_visual_update_guard_max_accel_bias_delta);
     read_double("config.vio_init_imu_avg_window_s", vio_init_imu_avg_window_s);
     read_string("config.vio_init_algorithm", vio_init_algorithm);
     read_string("config.vio_init_mode", vio_init_mode);
@@ -438,6 +527,19 @@ void VioConfig::load(const std::string& filename) {
                 vio_apriltag_localmap_max_reproj_error_px);
     read_double("config.vio_apriltag_localmap_max_pnp_rmse_px",
                 vio_apriltag_localmap_max_pnp_rmse_px);
+    read_bool("config.apriltag_canonical_enabled",
+              apriltag_canonical_enabled);
+    read_int("config.apriltag_canonical_min_frames",
+             apriltag_canonical_min_frames);
+    read_double("config.apriltag_canonical_cluster_radius_m",
+                apriltag_canonical_cluster_radius_m);
+    read_double(
+        "config.apriltag_canonical_second_max_initial_distance_m",
+        apriltag_canonical_second_max_initial_distance_m);
+    read_double("config.apriltag_canonical_lateral_deadband_m",
+                apriltag_canonical_lateral_deadband_m);
+    read_double("config.apriltag_canonical_max_position_error_m",
+                apriltag_canonical_max_position_error_m);
     read_bool("config.vio_mapper_feature_output_enabled",
               vio_mapper_feature_output_enabled);
     read_bool("config.vio_feature_localmap_enabled",
@@ -641,6 +743,33 @@ void VioConfig::load(const std::string& filename) {
         }
       }
 
+      const auto canonical_ids_it =
+          root->find("config.apriltag_canonical_ids");
+      if (canonical_ids_it != root->end()) {
+        if (!canonical_ids_it->is_array()) {
+          std::cerr << "config.apriltag_canonical_ids must be an array"
+                    << std::endl;
+          std::abort();
+        }
+        apriltag_canonical_ids.clear();
+        std::set<int> unique_ids;
+        for (size_t i = 0; i < canonical_ids_it->size(); ++i) {
+          if (!(*canonical_ids_it)[i].is_number_integer()) {
+            std::cerr << "config.apriltag_canonical_ids[" << i
+                      << "] must be an integer" << std::endl;
+            std::abort();
+          }
+          const int tag_id = (*canonical_ids_it)[i].get<int>();
+          if (tag_id < 0 || !unique_ids.insert(tag_id).second) {
+            std::cerr << "config.apriltag_canonical_ids must contain unique "
+                         "non-negative IDs"
+                      << std::endl;
+            std::abort();
+          }
+          apriltag_canonical_ids.emplace_back(tag_id);
+        }
+      }
+
       const auto cams_it = root->find("config.x3_remap_virtual_cameras");
       if (cams_it != root->end()) {
         if (!cams_it->is_array()) {
@@ -833,6 +962,27 @@ void VioConfig::load(const std::string& filename) {
     std::abort();
   }
 
+  if (!(vio_imu_consistency_std_px > 0.0) ||
+      !(vio_imu_consistency_chi2_thresh > 0.0) ||
+      vio_track_static_ema < 0.0 || vio_track_static_ema >= 1.0 ||
+      vio_track_min_static_weight < 0.0 ||
+      vio_track_min_static_weight > 1.0 ||
+      vio_camera_reliability_min_inliers < 1 ||
+      vio_camera_reliability_min_inlier_ratio < 0.0 ||
+      vio_camera_reliability_min_inlier_ratio > 1.0 ||
+      vio_camera_reliability_min_coverage < 0.0 ||
+      vio_camera_reliability_min_coverage > 1.0 ||
+      vio_camera_reliability_enable_frames < 1 ||
+      vio_camera_reliability_disable_frames < 1 ||
+      vio_imu_coast_max_s < 0.0 ||
+      !(vio_visual_update_guard_max_translation_m > 0.0) ||
+      !(vio_visual_update_guard_max_rotation_deg > 0.0) ||
+      !(vio_visual_update_guard_max_gyro_bias_delta > 0.0) ||
+      !(vio_visual_update_guard_max_accel_bias_delta > 0.0)) {
+    std::cerr << "Invalid high-dynamic VIO configuration" << std::endl;
+    std::abort();
+  }
+
   if (vio_init_algorithm != "legacy_buffered" &&
       vio_init_algorithm != "orb_style_mono_inertial") {
     std::cerr << "Unsupported config.vio_init_algorithm "
@@ -899,6 +1049,16 @@ void VioConfig::load(const std::string& filename) {
       vio_apriltag_localmap_max_pnp_rmse_px < 0.0) {
     std::cerr << "config.vio_apriltag_localmap_max_pnp_rmse_px must be >= 0"
               << std::endl;
+    std::abort();
+  }
+  if (apriltag_canonical_enabled &&
+      (apriltag_canonical_ids.size() > 2 ||
+       apriltag_canonical_min_frames < 1 ||
+       !(apriltag_canonical_cluster_radius_m > 0.0) ||
+       !(apriltag_canonical_second_max_initial_distance_m > 0.0) ||
+       apriltag_canonical_lateral_deadband_m < 0.0 ||
+       !(apriltag_canonical_max_position_error_m > 0.0))) {
+    std::cerr << "Invalid canonical AprilTag configuration" << std::endl;
     std::abort();
   }
   if (vio_feature_localmap_max_points < 1 ||
@@ -1078,6 +1238,14 @@ void serialize(Archive& ar, basalt::VioConfig& config) {
   ar(CEREAL_NVP(config.vio_apriltag_localmap_huber_thresh));
   ar(CEREAL_NVP(config.vio_apriltag_localmap_max_reproj_error_px));
   ar(CEREAL_NVP(config.vio_apriltag_localmap_max_pnp_rmse_px));
+  ar(CEREAL_NVP(config.apriltag_canonical_enabled));
+  ar(CEREAL_NVP(config.apriltag_canonical_ids));
+  ar(CEREAL_NVP(config.apriltag_canonical_min_frames));
+  ar(CEREAL_NVP(config.apriltag_canonical_cluster_radius_m));
+  ar(CEREAL_NVP(
+      config.apriltag_canonical_second_max_initial_distance_m));
+  ar(CEREAL_NVP(config.apriltag_canonical_lateral_deadband_m));
+  ar(CEREAL_NVP(config.apriltag_canonical_max_position_error_m));
   ar(CEREAL_NVP(config.vio_no_overlap_reference_cam));
   ar(CEREAL_NVP(config.vio_no_overlap_secondary_start_frame));
   ar(CEREAL_NVP(config.vio_no_overlap_lock_selected_cam_after_init));
