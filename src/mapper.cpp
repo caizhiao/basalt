@@ -74,6 +74,7 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 #include <basalt/utils/mapper_apriltag_diagnostics.h>
 #include <basalt/utils/mapper_trajectory.h>
 #include <basalt/utils/nfr.h>
+#include <basalt/utils/trajectory_smoothness.h>
 #include <basalt/utils/vis_utils.h>
 #include <basalt/vi_estimator/nfr_mapper.h>
 #include <basalt/vi_estimator/vio_estimator.h>
@@ -104,6 +105,8 @@ Eigen::aligned_vector<Eigen::Vector3d> rel_edges_vis;
 Eigen::aligned_vector<Eigen::Vector3d> keyframe_trajectory_vis;
 Eigen::aligned_vector<Eigen::Vector3d> full_rate_trajectory_vis;
 basalt::PoseTrajectory vio_trajectory;
+basalt::PoseTrajectory optimized_keyframe_trajectory;
+basalt::PoseTrajectory recovered_unsmoothed_trajectory;
 basalt::PoseTrajectory vio_rate_trajectory;
 basalt::PoseTrajectory full_rate_trajectory;
 std::vector<int64_t> full_rate_image_timestamps;
@@ -124,6 +127,7 @@ void draw_image_overlay(pangolin::View& v, size_t cam_id);
 void draw_scene();
 void load_data(const std::string& calib_path, const std::string& marg_data_path,
                bool retain_images);
+void loadVioMapperTracks(const std::string& marg_data_path);
 void loadApriltagCanonicalPoses();
 void detect_streaming_images(const std::string& cache_path);
 void runSegmentedInitialization(size_t core_keyframes,
@@ -154,8 +158,7 @@ void saveFullRateTrajectory(bool tum_format);
 void saveTrajectorySmoothingDiagnostics();
 void initializeApriltagDiagnostics();
 void captureApriltagDiagnostics(const std::string& stage);
-void optimizeWithDiagnostics(
-    const std::string& stage,
+void optimizeWithDiagnostics(const std::string& stage,
     const basalt::MapperOptimizationOptions& options);
 void optimizeWithDiagnostics(const std::string& stage);
 void saveTrajectoryButton();
@@ -273,7 +276,8 @@ int main(int argc, char** argv) {
   app.add_option("--apriltag-canonical-tags", apriltag_canonical_tags_path,
                  "VIO canonical AprilTag JSON registry used to reject "
                  "same-ID observations at inconsistent world positions.");
-  app.add_option("--x3-mcap-sensor-group", x3_mcap_sensor_group,
+  app.add_option(
+      "--x3-mcap-sensor-group", x3_mcap_sensor_group,
                  "Optional X3 feature-mask sensor group: left, head, or right.");
   app.add_option("--x3-mcap-camera-order", x3_mcap_camera_order,
                  "Camera order for X3 feature masks: front,back or back,front.")
@@ -325,7 +329,8 @@ int main(int argc, char** argv) {
                  "Pose residual Huber threshold in standard deviations.");
   app.add_option("--trajectory-smoothing-accel-huber-delta",
                  trajectory_smoothing_options.accel_huber_delta,
-                 "Acceleration Huber threshold in standard deviations; 0 uses a quadratic regularizer.");
+                 "Acceleration Huber threshold in standard deviations; 0 uses "
+                 "a quadratic regularizer.");
   app.add_option("--trajectory-smoothing-max-iterations",
                  trajectory_smoothing_options.max_iterations,
                  "Maximum trajectory smoothing LM iterations per segment.");
@@ -428,8 +433,8 @@ int main(int argc, char** argv) {
       }
       std::cout << std::endl;
     } catch (const std::exception& e) {
-      std::cerr << "Mapper: unable to load AprilTag size manifest: "
-                << e.what() << std::endl;
+      std::cerr << "Mapper: unable to load AprilTag size manifest: " << e.what()
+                << std::endl;
       return 1;
     }
   }
@@ -485,7 +490,15 @@ int main(int argc, char** argv) {
     return 1;
   }
 
+  try {
   load_data(cam_calib_path, marg_data_path, show_gui);
+    if (vio_config.mapper_backend_mode == "vio_pose_graph") {
+      loadVioMapperTracks(marg_data_path);
+    }
+  } catch (const std::exception& e) {
+    std::cerr << "Failed to load Mapper input: " << e.what() << std::endl;
+    return 1;
+  }
   try {
     loadApriltagCanonicalPoses();
   } catch (const std::exception& e) {
@@ -657,8 +670,33 @@ int main(int argc, char** argv) {
     }
   } else {
     auto time_start = std::chrono::high_resolution_clock::now();
-    // optimize();
+    if (vio_config.mapper_backend_mode == "vio_pose_graph") {
+      std::cout << "Mapper backend: VIO-driven frozen-map pose graph"
+                << std::endl;
+      nrf_mapper->retain_raw_matches = false;
+      nrf_mapper->captureMotionPriorPoses();
+      replaceWithTemporalChainFactors();
+      nrf_mapper->installFrozenVioMap();
+      nrf_mapper->buildVioLoopClosureFactors();
+      captureApriltagDiagnostics("vio_pose_graph_initial");
+
+      basalt::MapperOptimizationOptions pose_graph_options =
+          jointMapperOptimizationOptions();
+      pose_graph_options.use_visual = false;
+      pose_graph_options.anchor_first_pose =
+          pose_graph_options.fixed_apriltag_id < 0;
+      optimizeWithDiagnostics("vio_pose_graph", pose_graph_options);
+
+      // Reinstalling keeps p_camera_host frozen while regenerating all world
+      // map points through the optimized T_world_imu host poses.
+      nrf_mapper->installFrozenVioMap();
+      nrf_mapper->get_current_points(mapper_points, mapper_point_ids);
+      computeEdgeVis();
+      captureApriltagDiagnostics("vio_pose_graph_frozen_map_final");
+    } else {
+      // Original full visual BA path, retained as an explicit fallback.
     nrf_mapper->retain_raw_matches = false;
+      nrf_mapper->captureMotionPriorPoses();
     const bool tag_first_mapper =
         vio_config.mapper_apriltag_enabled &&
         vio_config.mapper_apriltag_bootstrap_enabled &&
@@ -677,8 +715,7 @@ int main(int argc, char** argv) {
           vio_config.mapper_temporal_match_neighbors);
       nrf_mapper->reset_tracks_and_landmarks();
       tracks();
-      optimizeWithDiagnostics(
-          "temporal_seed_ba",
+        optimizeWithDiagnostics("temporal_seed_ba",
           jointMapperOptimizationOptions(
               vio_config.mapper_visual_seed_weight));
 
@@ -710,8 +747,9 @@ int main(int argc, char** argv) {
                             kReferenceMemoryBudgetGiB);
     const size_t budget_scaled_core = static_cast<size_t>(std::min(
         static_cast<double>(segment_core_keyframes), budget_limited_core));
-    const size_t effective_overlap = std::min(
-        static_cast<size_t>(segment_overlap_keyframes), budget_scaled_core / 3);
+      const size_t effective_overlap =
+          std::min(static_cast<size_t>(segment_overlap_keyframes),
+                   budget_scaled_core / 3);
 
     const size_t num_keyframes = nrf_mapper->getFramePoses().size();
     const size_t planned_segments =
@@ -751,6 +789,7 @@ int main(int argc, char** argv) {
     filter();
     captureApriltagDiagnostics("post_visual_filter");
     optimizeWithDiagnostics("global_ba_2");
+    }
 
     if (!mapper_map_output_path.empty()) {
       try {
@@ -875,6 +914,8 @@ void captureApriltagDiagnostics(const std::string& stage) {
 }
 
 void invalidateFullRateTrajectory() {
+  optimized_keyframe_trajectory.clear();
+  recovered_unsmoothed_trajectory.clear();
   vio_rate_trajectory.clear();
   full_rate_trajectory.clear();
   full_rate_trajectory_vis.clear();
@@ -889,37 +930,38 @@ void recoverFullRateTrajectory() {
                              vio_trajectory_path);
   }
 
-  basalt::PoseTrajectory optimized_keyframes;
-  optimized_keyframes.reserve(nrf_mapper->getFramePoses().size());
+  optimized_keyframe_trajectory.clear();
+  optimized_keyframe_trajectory.reserve(nrf_mapper->getFramePoses().size());
   for (const auto& kv : nrf_mapper->getFramePoses()) {
     basalt::TimedPose pose;
     pose.t_ns = kv.first;
     pose.T_w_i = kv.second.getPose();
-    optimized_keyframes.emplace_back(std::move(pose));
+    optimized_keyframe_trajectory.emplace_back(std::move(pose));
   }
 
   size_t num_anchors_used = 0;
-  const basalt::PoseTrajectory recovered_trajectory =
-      basalt::recoverFullRateTrajectory(
-          vio_trajectory, optimized_keyframes,
+  recovered_unsmoothed_trajectory = basalt::recoverFullRateTrajectory(
+      vio_trajectory, optimized_keyframe_trajectory,
           basalt::kMapperTrajectoryTimestampToleranceNs, &num_anchors_used);
   if (apriltag_diagnostics) {
-    apriltag_diagnostics->captureTrajectory(
-        "recovered_unsmoothed_vio_rate", recovered_trajectory, *nrf_mapper);
+    apriltag_diagnostics->captureTrajectory("recovered_unsmoothed_vio_rate",
+                                            recovered_unsmoothed_trajectory,
+                                            *nrf_mapper);
   }
   basalt::MapperTrajectoryProducts products = basalt::buildMapperTrajectories(
-      recovered_trajectory, optimized_keyframes, full_rate_image_timestamps,
-      trajectory_smoothing_enabled, trajectory_smoothing_options);
+      recovered_unsmoothed_trajectory, optimized_keyframe_trajectory,
+      full_rate_image_timestamps, trajectory_smoothing_enabled,
+      trajectory_smoothing_options);
   vio_rate_trajectory = std::move(products.vio_rate);
   full_rate_trajectory = std::move(products.image_rate);
   trajectory_smoothing_diagnostics = products.smoothing;
   trajectory_resampling_diagnostics = products.resampling;
   trajectory_smoothing_applied = trajectory_smoothing_enabled;
   if (apriltag_diagnostics) {
-    apriltag_diagnostics->captureTrajectory(
-        "smoothed_vio_rate", vio_rate_trajectory, *nrf_mapper);
-    apriltag_diagnostics->captureTrajectory(
-        "smoothed_image_rate", full_rate_trajectory, *nrf_mapper);
+    apriltag_diagnostics->captureTrajectory("smoothed_vio_rate",
+                                            vio_rate_trajectory, *nrf_mapper);
+    apriltag_diagnostics->captureTrajectory("smoothed_image_rate",
+                                            full_rate_trajectory, *nrf_mapper);
   }
 
   if (trajectory_smoothing_enabled) {
@@ -953,7 +995,8 @@ void recoverFullRateTrajectory() {
             << " image-rate poses (" << rate_hz
             << " Hz, method=" << trajectory_resampling_diagnostics.method
             << "), " << num_anchors_used << " keyframe anchors ("
-            << optimized_keyframes.size() << " mapper keyframes), skipped "
+            << optimized_keyframe_trajectory.size()
+            << " mapper keyframes), skipped "
             << trajectory_resampling_diagnostics.skipped_before_range
             << " before, "
             << trajectory_resampling_diagnostics.skipped_after_range
@@ -977,7 +1020,7 @@ void recoverFullRateTrajectoryButton() {
 void saveTrajectorySmoothingDiagnostics() {
   constexpr double kRadiansToDegrees = 57.295779513082320876;
   nlohmann::json report;
-  report["format"] = "basalt_mapper_trajectory_smoothing_v2";
+  report["format"] = "basalt_mapper_trajectory_smoothing_v3";
   report["enabled"] = trajectory_smoothing_enabled;
   report["applied"] = trajectory_smoothing_applied;
   report["options"] = {
@@ -1069,8 +1112,67 @@ void saveTrajectorySmoothingDiagnostics() {
       {"se3_interpolated_pose_count",
        trajectory_resampling_diagnostics.se3_interpolated_pose_count}};
   report["outputs"] = {
+      {"mapper_keyframe_trajectory.txt", optimized_keyframe_trajectory.size()},
+      {"mapper_recovered_unsmoothed_vio_rate_trajectory.txt",
+       recovered_unsmoothed_trajectory.size()},
       {"mapper_vio_rate_trajectory.txt", vio_rate_trajectory.size()},
       {"mapper_full_trajectory.txt", full_rate_trajectory.size()}};
+  report["mapper_prior_chain"] = {
+      {"mode", vio_config.mapper_bootstrap_prior_mode},
+      {"prior_weight", vio_config.mapper_prior_weight},
+      {"original_factor_count",
+       nrf_mapper->prior_chain_stats.original_factor_count},
+      {"chain_factor_count", nrf_mapper->prior_chain_stats.chain_factor_count},
+      {"covariance_factor_count",
+       nrf_mapper->prior_chain_stats.covariance_factor_count},
+      {"reversed_factor_count",
+       nrf_mapper->prior_chain_stats.reversed_factor_count},
+      {"fallback_factor_count",
+       nrf_mapper->prior_chain_stats.fallback_factor_count}};
+  report["mapper_dynamic_tracks"] = {
+      {"enabled", vio_config.mapper_dynamic_track_filter_enabled},
+      {"evaluated", nrf_mapper->dynamic_track_stats.evaluated},
+      {"insufficient", nrf_mapper->dynamic_track_stats.insufficient},
+      {"rejected", nrf_mapper->dynamic_track_stats.rejected},
+      {"weighted", nrf_mapper->dynamic_track_stats.weighted},
+      {"static", nrf_mapper->dynamic_track_stats.static_tracks}};
+  const auto stage_metrics = [&](const basalt::PoseTrajectory& trajectory) {
+    const basalt::TrajectorySmoothnessSeries smoothness =
+        basalt::analyzeTrajectorySmoothness(
+            trajectory, trajectory_smoothing_options.max_dt_factor);
+    const basalt::TrajectoryMetricStatistics translation =
+        basalt::trajectoryMetricStatistics(smoothness.translation_residual_m,
+                                           smoothness.valid);
+    const basalt::TrajectoryMetricStatistics rotation =
+        basalt::trajectoryMetricStatistics(smoothness.rotation_residual_deg,
+                                           smoothness.valid);
+    size_t jump_count = 0;
+    for (size_t i = 0; i < smoothness.valid.size(); ++i) {
+      if (smoothness.valid[i] &&
+          (smoothness.translation_residual_m[i] >
+               trajectory_smoothing_options
+                   .startup_translation_jump_threshold_m ||
+           smoothness.rotation_residual_deg[i] >
+               trajectory_smoothing_options
+                   .startup_rotation_jump_threshold_deg)) {
+        ++jump_count;
+      }
+    }
+    return nlohmann::json{{"pose_count", trajectory.size()},
+                          {"valid_cv_samples", translation.count},
+                          {"translation_cv_p95_m", translation.p95},
+                          {"translation_cv_p99_m", translation.p99},
+                          {"translation_cv_max_m", translation.max},
+                          {"rotation_cv_p95_deg", rotation.p95},
+                          {"rotation_cv_p99_deg", rotation.p99},
+                          {"rotation_cv_max_deg", rotation.max},
+                          {"jump_count", jump_count}};
+  };
+  report["trajectory_stages"] = {
+      {"raw_vio", stage_metrics(vio_trajectory)},
+      {"optimized_keyframes", stage_metrics(optimized_keyframe_trajectory)},
+      {"recovered_unsmoothed", stage_metrics(recovered_unsmoothed_trajectory)},
+      {"smoothed_vio_rate", stage_metrics(vio_rate_trajectory)}};
 
   const basalt::fs::path output_path =
       trajectory_output_dir / "mapper_trajectory_smoothing.json";
@@ -1085,7 +1187,9 @@ void saveTrajectorySmoothingDiagnostics() {
 }
 
 void saveFullRateTrajectory(bool tum_format) {
-  if (vio_rate_trajectory.empty() || full_rate_trajectory.empty()) {
+  if (optimized_keyframe_trajectory.empty() ||
+      recovered_unsmoothed_trajectory.empty() || vio_rate_trajectory.empty() ||
+      full_rate_trajectory.empty()) {
     throw std::runtime_error("Mapper trajectories have not been recovered");
   }
 
@@ -1095,17 +1199,35 @@ void saveFullRateTrajectory(bool tum_format) {
   const basalt::fs::path vio_output_path =
       trajectory_output_dir / (tum_format ? "mapper_vio_rate_trajectory.txt"
                                           : "mapper_vio_rate_trajectory.csv");
+  const basalt::fs::path keyframe_output_path =
+      trajectory_output_dir / (tum_format ? "mapper_keyframe_trajectory.txt"
+                                          : "mapper_keyframe_trajectory.csv");
+  const basalt::fs::path unsmoothed_output_path =
+      trajectory_output_dir /
+      (tum_format ? "mapper_recovered_unsmoothed_vio_rate_trajectory.txt"
+                  : "mapper_recovered_unsmoothed_vio_rate_trajectory.csv");
   if (tum_format) {
+    basalt::saveTumTrajectory(keyframe_output_path.string(),
+                              optimized_keyframe_trajectory);
+    basalt::saveTumTrajectory(unsmoothed_output_path.string(),
+                              recovered_unsmoothed_trajectory);
     basalt::saveTumTrajectory(full_output_path.string(), full_rate_trajectory);
     basalt::saveTumTrajectory(vio_output_path.string(), vio_rate_trajectory);
   } else {
+    basalt::saveEurocTrajectory(keyframe_output_path.string(),
+                                optimized_keyframe_trajectory);
+    basalt::saveEurocTrajectory(unsmoothed_output_path.string(),
+                                recovered_unsmoothed_trajectory);
     basalt::saveEurocTrajectory(full_output_path.string(),
                                 full_rate_trajectory);
     basalt::saveEurocTrajectory(vio_output_path.string(), vio_rate_trajectory);
   }
   saveTrajectorySmoothingDiagnostics();
-  std::cout << "Saved image-rate mapper trajectory in "
-            << full_output_path.string() << " and VIO-rate trajectory in "
+  std::cout << "Saved mapper keyframe trajectory in "
+            << keyframe_output_path.string() << ", unsmoothed trajectory in "
+            << unsmoothed_output_path.string() << ", image-rate trajectory in "
+            << full_output_path.string()
+            << " and smoothed VIO-rate trajectory in "
             << vio_output_path.string() << std::endl;
 }
 
@@ -1347,6 +1469,55 @@ void load_data(const std::string& calib_path, const std::string& cache_path,
   std::cout << "Loaded " << num_marg_data << " marg data." << std::endl;
 }
 
+void loadVioMapperTracks(const std::string& cache_path) {
+  const basalt::fs::path root(cache_path);
+  const basalt::fs::path track_dir = root / "vio_tracks";
+  if (!basalt::fs::is_directory(track_dir)) {
+    throw std::runtime_error(
+        "config.mapper_backend_mode=vio_pose_graph requires the versioned "
+        "vio_tracks sidecar; rerun VIO with track export enabled");
+  }
+
+  std::set<int64_t> expected_timestamps;
+  for (const auto& entry : basalt::fs::directory_iterator(root)) {
+    if (!basalt::fs::is_regular_file(entry.path())) continue;
+    const std::string stem = entry.path().stem().string();
+    if (!stem.empty() &&
+        std::all_of(stem.begin(), stem.end(),
+                    [](unsigned char c) { return std::isdigit(c); })) {
+      expected_timestamps.emplace(std::stoll(stem));
+    }
+  }
+  if (expected_timestamps.empty()) {
+    throw std::runtime_error("marg-data contains no timestamped records");
+  }
+
+  size_t loaded_tracks = 0;
+  for (const int64_t t_ns : expected_timestamps) {
+    const basalt::fs::path path =
+        track_dir / (std::to_string(t_ns) + ".cereal");
+    const basalt::VioMapperTrackPacket::Ptr packet =
+        basalt::loadVioMapperTrackPacket(path.string());
+    if (!packet) {
+      throw std::runtime_error("missing VIO mapper track sidecar " +
+                               path.string());
+    }
+    if (packet->marginalization_t_ns != t_ns) {
+      throw std::runtime_error("VIO mapper track timestamp mismatch in " +
+                               path.string());
+    }
+    loaded_tracks += packet->tracks.size();
+    nrf_mapper->addVioMapperTrackPacket(*packet);
+  }
+  if (loaded_tracks == 0) {
+    throw std::runtime_error(
+        "VIO mapper track sidecar contains no promoted static tracks");
+  }
+  std::cout << "Loaded " << expected_timestamps.size()
+            << " VIO mapper track packets with " << loaded_tracks << " tracks."
+            << std::endl;
+}
+
 void loadApriltagCanonicalPoses() {
   if (!vio_config.apriltag_canonical_enabled) return;
   if (apriltag_canonical_tags_path.empty()) {
@@ -1372,8 +1543,8 @@ void loadApriltagCanonicalPoses() {
   for (const auto& tag : tags) {
     const int tag_id = tag.at("id").get<int>();
     if (std::find(vio_config.apriltag_canonical_ids.begin(),
-                  vio_config.apriltag_canonical_ids.end(), tag_id) ==
-        vio_config.apriltag_canonical_ids.end()) {
+                  vio_config.apriltag_canonical_ids.end(),
+                  tag_id) == vio_config.apriltag_canonical_ids.end()) {
       throw std::runtime_error("registry contains an unselected AprilTag ID");
     }
     const auto& values = tag.at("T_w_tag");
@@ -1407,8 +1578,9 @@ void loadApriltagCanonicalPoses() {
       projected_rotation = corrected_u * svd.matrixV().transpose();
     }
     const Sophus::SO3d rotation(projected_rotation);
-    if (!poses.emplace(tag_id, Sophus::SE3d(
-                                   rotation, matrix.topRightCorner<3, 1>()))
+    if (!poses
+             .emplace(tag_id,
+                      Sophus::SE3d(rotation, matrix.topRightCorner<3, 1>()))
              .second) {
       throw std::runtime_error("duplicate canonical AprilTag ID");
     }
@@ -1436,6 +1608,8 @@ void detect_streaming_images(const std::string& cache_path) {
   const basalt::fs::path feature_dir =
       basalt::fs::path(cache_path) / "features";
   const bool feature_only = basalt::fs::is_directory(feature_dir);
+  const bool use_vio_tracks =
+      vio_config.mapper_backend_mode == "vio_pose_graph";
   if (feature_only && vio_config.mapper_apriltag_enabled && !apriltag_cache) {
     throw std::runtime_error(
         "feature-only marg-data requires --apriltag-cache-path when "
@@ -1461,19 +1635,24 @@ void detect_streaming_images(const std::string& cache_path) {
 
   const auto start = std::chrono::high_resolution_clock::now();
   size_t processed = 0;
-  for (const auto& [unused_timestamp, path] : visual_paths) {
-    (void)unused_timestamp;
+  for (const auto& [timestamp, path] : visual_paths) {
     int64_t t_ns = 0;
     size_t camera_count = 0;
     if (feature_only) {
+      if (use_vio_tracks) {
+        t_ns = timestamp;
+        camera_count = calib.intrinsics.size();
+      } else {
       const basalt::MapperFeatureFrame::Ptr frame =
         basalt::loadMapperFeatureFrame(path.string());
     if (!frame) {
-      throw std::runtime_error("failed to open mapper feature " + path.string());
+          throw std::runtime_error("failed to open mapper feature " +
+                                   path.string());
     }
       t_ns = frame->t_ns;
       camera_count = frame->cameras.size();
       nrf_mapper->add_precomputed_keypoints(*frame);
+      }
     } else {
       const basalt::OpticalFlowResult::Ptr result =
           basalt::loadOpticalFlowResult(path.string());
@@ -1483,7 +1662,9 @@ void detect_streaming_images(const std::string& cache_path) {
       }
       t_ns = result->t_ns;
       camera_count = result->input_images->img_data.size();
+      if (!use_vio_tracks) {
       nrf_mapper->detect_keypoints_for_image(t_ns, result->input_images);
+      }
       if (!apriltag_cache) {
         nrf_mapper->detect_apriltags_for_image(t_ns, result->input_images);
       }
@@ -1639,8 +1820,8 @@ void runSegmentedInitialization(size_t core_keyframes,
 
     basalt::MapperOptimizationOptions local_options =
         jointMapperOptimizationOptions();
-    if (local_mapper.apriltag_states.count(
-            local_options.fixed_apriltag_id) == 0) {
+    if (local_mapper.apriltag_states.count(local_options.fixed_apriltag_id) ==
+        0) {
       local_options.fixed_apriltag_id =
           local_mapper.apriltag_states.empty()
               ? -1
@@ -1687,61 +1868,30 @@ basalt::MapperOptimizationOptions jointMapperOptimizationOptions(
     double visual_weight) {
   basalt::MapperOptimizationOptions options;
   options.visual_weight = visual_weight;
+  options.prior_weight = vio_config.mapper_prior_weight;
+  options.prior_huber_thresh = vio_config.mapper_prior_huber_thresh;
   if (vio_config.mapper_apriltag_enabled &&
       !nrf_mapper->apriltag_states.empty()) {
     options.apriltag_weight = vio_config.mapper_apriltag_joint_weight;
     options.apriltag_huber_thresh_px =
         vio_config.mapper_apriltag_joint_huber_px;
-    options.prior_huber_thresh = vio_config.mapper_prior_huber_thresh;
-    options.fixed_apriltag_id = std::max_element(
-        nrf_mapper->apriltag_states.begin(),
+    options.fixed_apriltag_id =
+        std::max_element(nrf_mapper->apriltag_states.begin(),
         nrf_mapper->apriltag_states.end(),
         [](const auto& lhs, const auto& rhs) {
           if (lhs.second.frame_count != rhs.second.frame_count)
-            return lhs.second.frame_count < rhs.second.frame_count;
-          return lhs.second.observation_count < rhs.second.observation_count;
-        })->first;
+                             return lhs.second.frame_count <
+                                    rhs.second.frame_count;
+                           return lhs.second.observation_count <
+                                  rhs.second.observation_count;
+                         })
+            ->first;
   }
   return options;
 }
 
 void replaceWithTemporalChainFactors() {
-  const auto& poses = nrf_mapper->getFramePoses();
-  if (poses.size() < 2) return;
-  Eigen::aligned_vector<basalt::RelPoseFactor> chain;
-  chain.reserve(poses.size() - 1);
-  const double translation_information =
-      1.0 /
-      (vio_config.mapper_bootstrap_chain_translation_std_m *
-       vio_config.mapper_bootstrap_chain_translation_std_m);
-  const double rotation_std_rad =
-      vio_config.mapper_bootstrap_chain_rotation_std_deg * M_PI / 180.0;
-  const double rotation_information =
-      1.0 / (rotation_std_rad * rotation_std_rad);
-
-  auto previous = poses.begin();
-  for (auto current = std::next(previous); current != poses.end();
-       ++current, ++previous) {
-    basalt::RelPoseFactor factor;
-    factor.t_i_ns = previous->first;
-    factor.t_j_ns = current->first;
-    factor.T_i_j =
-        previous->second.getPose().inverse() * current->second.getPose();
-    factor.cov_inv.setZero();
-    factor.cov_inv.diagonal().head<3>().setConstant(translation_information);
-    factor.cov_inv.diagonal().tail<3>().setConstant(rotation_information);
-    chain.emplace_back(std::move(factor));
-  }
-  const size_t original_count = nrf_mapper->rel_pose_factors.size();
-  nrf_mapper->rel_pose_factors = std::move(chain);
-  std::cout << "Mapper prior graph: replaced " << original_count
-            << " correlated relative factors with "
-            << nrf_mapper->rel_pose_factors.size()
-            << " temporal-chain factors (translation std "
-            << vio_config.mapper_bootstrap_chain_translation_std_m
-            << " m, rotation std "
-            << vio_config.mapper_bootstrap_chain_rotation_std_deg
-            << " deg)." << std::endl;
+  nrf_mapper->replaceWithTemporalChainFactors();
 }
 
 void runGlobalPoseGraphOptimization() {
@@ -1877,8 +2027,7 @@ void optimize() {
   computeEdgeVis();
 }
 
-void optimizeWithDiagnostics(
-    const std::string& stage,
+void optimizeWithDiagnostics(const std::string& stage,
     const basalt::MapperOptimizationOptions& options) {
   invalidateFullRateTrajectory();
   nrf_mapper->optimize(num_opt_iter, options, [&](int iteration) {

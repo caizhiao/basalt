@@ -36,6 +36,8 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 #pragma once
 
 #include <chrono>
+#include <cstddef>
+#include <cstdint>
 #include <string>
 #include <unordered_map>
 #include <variant>
@@ -44,6 +46,19 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 #include <Eigen/Dense>
 
 namespace basalt {
+
+struct TimestampRange {
+  size_t begin_index = 0;
+  size_t end_index = 0;
+  int64_t start_t_ns = 0;
+  int64_t last_t_ns = 0;
+  int64_t deadline_t_ns = 0;
+  bool duration_limited = false;
+};
+
+TimestampRange selectTimestampRange(const std::vector<int64_t>& timestamps,
+                                    size_t start_frame, size_t max_frames,
+                                    double max_duration_s);
 
 template <class Clock = std::chrono::high_resolution_clock>
 class Timer {

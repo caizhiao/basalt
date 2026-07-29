@@ -45,6 +45,7 @@ void LandmarkDatabase<Scalar_>::addLandmark(KeypointId lm_id,
   auto& kpt = kpts[lm_id];
   kpt.direction = pos.direction;
   kpt.inv_dist = pos.inv_dist;
+  kpt.static_weight = pos.static_weight;
   kpt.host_kf_id = pos.host_kf_id;
 }
 

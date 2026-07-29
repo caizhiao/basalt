@@ -414,6 +414,7 @@ class SqrtKeypointVioEstimator : public VioEstimatorBase,
     int64_t t_ns = 0;
     size_t cam_id = 0;
     SE3 T_w_tag;
+    double pnp_rmse_px = std::numeric_limits<double>::infinity();
 
     EIGEN_MAKE_ALIGNED_OPERATOR_NEW
   };
@@ -534,20 +535,24 @@ class SqrtKeypointVioEstimator : public VioEstimatorBase,
                                  const std::string& source);
   bool updatePendingCanonicalTag(int tag_id, int64_t t_ns, size_t cam_id,
                                  const SE3& T_w_tag);
+  bool updatePendingApriltagTag(int tag_id, int64_t t_ns, size_t cam_id,
+                                 const SE3& T_w_tag, double pnp_rmse_px);
   void writeCanonicalTagRegistry() const;
+  void writeApriltagLocalMapRegistry() const;
   void writeApriltagLocalMapDebugCsv() const;
   void appendApriltagLocalMapObservations(
       const OpticalFlowResult::Ptr& active_opt_flow_meas);
-  void linearizeApriltagLocalMap(
-      const AbsOrderMap& aom, bool build_normal_equations,
-      bool build_sqrt_system, ApriltagLocalMapLinearization& lin) const;
+  void linearizeApriltagLocalMap(const AbsOrderMap& aom,
+                                 bool build_normal_equations,
+                                 bool build_sqrt_system,
+                                 ApriltagLocalMapLinearization& lin) const;
   Scalar computeApriltagLocalMapModelCostChange(
       const ApriltagLocalMapLinearization& lin, const VecX& inc) const;
   bool estimateApriltagT_c_tagFromCorners(
-      size_t cam_id, double tag_size_m,
-      const std::array<Vec2, 4>& corners_px, SE3& T_c_tag,
-      double& reprojection_rmse_px, double* normalized_rmse = nullptr,
-      int* solution_count = nullptr, int* best_solution_idx = nullptr) const;
+      size_t cam_id, double tag_size_m, const std::array<Vec2, 4>& corners_px,
+      SE3& T_c_tag, double& reprojection_rmse_px,
+      double* normalized_rmse = nullptr, int* solution_count = nullptr,
+      int* best_solution_idx = nullptr) const;
   void computeApriltagCornerVisualization(
       int64_t t_ns,
       std::vector<Eigen::aligned_vector<ApriltagCornerVisualization>>&
@@ -581,9 +586,9 @@ class SqrtKeypointVioEstimator : public VioEstimatorBase,
   bool estimateVisualRelativePose(size_t idx0, size_t idx1, int cam_id,
                                   SE3& T_i0_i1, size_t& inlier_count,
                                   InitRelativePoseDebug* debug = nullptr) const;
-  bool estimateVisualRelativePoseUncached(
-      size_t idx0, size_t idx1, int cam_id, SE3& T_i0_i1,
-      size_t& inlier_count, InitRelativePoseDebug* debug) const;
+  bool estimateVisualRelativePoseUncached(size_t idx0, size_t idx1, int cam_id,
+                                          SE3& T_i0_i1, size_t& inlier_count,
+                                          InitRelativePoseDebug* debug) const;
   bool integrateInitImuInterval(int64_t start_t_ns, int64_t end_t_ns,
                                 const Vec3& bg, const Vec3& ba,
                                 IntegratedImuMeasurement<Scalar>& meas) const;
@@ -608,8 +613,7 @@ class SqrtKeypointVioEstimator : public VioEstimatorBase,
   void runOrbStyleInitialFullBa();
   void recordVisualInitDiagnostics(const VisualRigInitResult& result,
                                    int cam_id);
-  void writeVisualInitDebugCsv(const VisualRigInitResult& result,
-                               int cam_id);
+  void writeVisualInitDebugCsv(const VisualRigInitResult& result, int cam_id);
   bool setupInitialWindowState(const InitMetricResult& metric_result,
                                size_t imu_init_count, const Vec3& accel_init,
                                const Vec3& gyro_mean);
@@ -695,11 +699,18 @@ class SqrtKeypointVioEstimator : public VioEstimatorBase,
   std::map<int64_t, std::vector<FeatureLocalMapObservation>>
       feature_localmap_observations;
   size_t next_feature_localmap_point_id = 0;
+  Eigen::aligned_vector<VioMapperTrack> pending_mapper_track_exports;
+  int64_t next_vio_mapper_export_id = 0;
   std::map<std::pair<int, int>, ApriltagLocalMapCorner>
       apriltag_localmap_corners;
   Eigen::aligned_map<int, SE3> apriltag_localmap_tag_poses;
   std::map<int, Eigen::aligned_vector<CanonicalTagSample>>
       apriltag_canonical_pending_samples;
+  std::map<int, Eigen::aligned_vector<CanonicalTagSample>>
+      apriltag_localmap_pending_samples;
+  std::map<int, size_t> apriltag_localmap_registration_frame_counts;
+  std::map<int, std::map<size_t, size_t>>
+      apriltag_localmap_registration_camera_counts;
   std::map<int, int64_t> apriltag_canonical_registered_t_ns;
   std::map<int, std::string> apriltag_canonical_sources;
   int apriltag_canonical_primary_id = -1;

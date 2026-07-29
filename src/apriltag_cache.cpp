@@ -14,6 +14,7 @@ https://gitlab.com/VladyslavUsenko/basalt.git
 #include <basalt/utils/apriltag_cache.h>
 #include <basalt/utils/apriltag_size_manifest.h>
 #include <basalt/utils/filesystem.h>
+#include <basalt/utils/time_utils.hpp>
 #include <basalt/utils/vio_config.h>
 #include <basalt/serialization/headers_serialization.h>
 
@@ -22,6 +23,7 @@ https://gitlab.com/VladyslavUsenko/basalt.git
 #include <opencv2/core/utility.hpp>
 
 #include <algorithm>
+#include <cmath>
 #include <cctype>
 #include <condition_variable>
 #include <cstddef>
@@ -92,6 +94,7 @@ int main(int argc, char** argv) {
   int x3_cam_index = -1;
   size_t start_frame = 0;
   size_t max_frames = 0;
+  double max_duration_s = 0.0;
   size_t stride = 1;
   bool overwrite = false;
   int apriltag_threads = 1;
@@ -136,6 +139,10 @@ int main(int argc, char** argv) {
   app.add_option("--max-frames", max_frames,
                  "Limit number of frames to process after --start-frame (0 means unlimited).")
       ->default_val(max_frames);
+  app.add_option("--max-duration-s", max_duration_s,
+                 "Limit processing time from --start-frame using image "
+                 "timestamps in seconds (0 means unlimited).")
+      ->default_val(max_duration_s);
   app.add_option("--stride", stride, "Process every Nth image frame.")
       ->default_val(stride);
   app.add_flag("--overwrite", overwrite, "Overwrite an existing output CSV.");
@@ -173,6 +180,16 @@ int main(int argc, char** argv) {
 
   if (stride == 0) {
     std::cerr << "--stride must be >= 1" << std::endl;
+    return 1;
+  }
+  if (!std::isfinite(max_duration_s) || max_duration_s < 0.0) {
+    std::cerr << "--max-duration-s must be finite and non-negative"
+              << std::endl;
+    return 1;
+  }
+  if (max_duration_s > 0.0 && dataset_type != "x3_mcap") {
+    std::cerr << "--max-duration-s currently supports only x3_mcap"
+              << std::endl;
     return 1;
   }
   std::vector<std::string> x3_mcap_camera_order_parsed;
@@ -360,16 +377,17 @@ int main(int argc, char** argv) {
     basalt::VioDatasetPtr dataset = dataset_io->get_data();
     std::vector<int64_t>& timestamps = dataset->get_image_timestamps();
 
-    if (start_frame >= timestamps.size()) {
-      std::cerr << "--start-frame " << start_frame
-                << " is outside dataset frame count " << timestamps.size()
-                << std::endl;
-      return 1;
+    const basalt::TimestampRange processing_range =
+        basalt::selectTimestampRange(timestamps, start_frame, max_frames,
+                                     max_duration_s);
+    const size_t end_frame = processing_range.end_index;
+    std::cout << "AprilTag processing range: frames [" << start_frame << ", "
+              << end_frame << ") t_ns=[" << processing_range.start_t_ns
+              << ", " << processing_range.last_t_ns << "]";
+    if (processing_range.duration_limited) {
+      std::cout << " deadline_t_ns=" << processing_range.deadline_t_ns;
     }
-
-    const size_t end_frame =
-        max_frames == 0 ? timestamps.size()
-                        : std::min(timestamps.size(), start_frame + max_frames);
+    std::cout << std::endl;
 
     size_t effective_start_frame = start_frame;
     if (output_exists && !overwrite) {

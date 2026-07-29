@@ -167,6 +167,11 @@ basalt::MapAlignmentOptions syntheticAlignmentOptions() {
   options.ransac_inlier_threshold_m = 0.02;
   options.feature_reprojection_gate_px = 12.0;
   options.feature_inlier_threshold_px = 8.0;
+  options.min_common_apriltags = 1;
+  options.min_projective_inliers = 6;
+  options.min_projective_keyframes = 1;
+  options.max_projective_observations_per_landmark = 3;
+  options.min_projective_frame_separation_ns = 0;
   return options;
 }
 
@@ -234,18 +239,47 @@ TEST(MapAlignment, StrongApriltagWeightDominatesBiasedFeatures) {
             weak.combined_apriltag_reprojection.rmse_px);
 }
 
-TEST(MapAlignment, PreservesLandmarkRansacWithoutApriltags) {
+TEST(MapAlignment, RequiresApriltagInitializationWithoutLegacyFallback) {
   const SyntheticAlignmentMaps maps =
       makeSyntheticAlignmentMaps(false, 0.0, false);
   basalt::MapAlignmentOptions options = syntheticAlignmentOptions();
   options.use_apriltags = false;
-  const basalt::MapAlignmentResult result =
-      basalt::alignMapperMaps(maps.reference, maps.target, options);
+  EXPECT_THROW(basalt::alignMapperMaps(maps.reference, maps.target, options),
+               std::runtime_error);
+}
 
-  expectPoseNear(result.T_reference_from_target, maps.T_reference_from_target,
-                 1e-6);
-  EXPECT_EQ(result.combined_feature_reprojection.correspondences, 0u);
-  EXPECT_EQ(result.alignment_method, "landmarks");
+TEST(MapAlignment, JointlyAlignsThreeMapsAndSharedTagPoses) {
+  SyntheticAlignmentMaps maps = makeSyntheticAlignmentMaps(false, 0.0, true);
+  basalt::MapperMap third = maps.reference;
+  const Sophus::SE3d T_reference_from_third(
+      Sophus::SO3d::exp(Eigen::Vector3d(-0.03, 0.02, -0.06)),
+      Eigen::Vector3d(-0.18, 0.09, 0.04));
+  for (auto& keyframe : third.keyframes)
+    keyframe.T_w_i = T_reference_from_third.inverse() * keyframe.T_w_i;
+  for (auto& landmark : third.landmarks)
+    landmark.p_w = T_reference_from_third.inverse() * landmark.p_w;
+  for (auto& tag : third.apriltags)
+    tag.T_w_tag = T_reference_from_third.inverse() * tag.T_w_tag;
+
+  const std::vector<basalt::NamedMapperMap> inputs = {
+      {"head", std::cref(maps.reference)},
+      {"left", std::cref(maps.target)},
+      {"right", std::cref(third)}};
+  const basalt::MultiMapAlignmentResult result =
+      basalt::alignMapperMapSet(inputs, "head", syntheticAlignmentOptions());
+
+  expectPoseNear(result.T_reference_from_group.at("head"), Sophus::SE3d());
+  expectPoseNear(result.T_reference_from_group.at("left"),
+                 maps.T_reference_from_target, 1e-6);
+  expectPoseNear(result.T_reference_from_group.at("right"),
+                 T_reference_from_third, 1e-6);
+  ASSERT_EQ(result.T_reference_tag.size(), 1u);
+  ASSERT_EQ(result.pairs.size(), 3u);
+  EXPECT_EQ(result.pairs.at({"head", "left"}).alignment_method,
+            "apriltag+global-projective-ba");
+  EXPECT_GT(
+      result.pairs.at({"head", "left"}).combined_feature_reprojection.inliers,
+      0u);
 }
 
 TEST(MapAlignment, WeightedEstimateSuppressesBadCorrespondence) {

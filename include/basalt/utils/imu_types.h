@@ -47,6 +47,7 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 #include <basalt/optical_flow/optical_flow.h>
 #include <basalt/utils/common_types.h>
 #include <basalt/utils/mapper_feature_data.h>
+#include <basalt/utils/vio_mapper_tracks.h>
 #include <basalt/utils/sophus_utils.hpp>
 
 #include <cereal/cereal.hpp>
@@ -346,6 +347,7 @@ struct MargData {
   std::vector<OpticalFlowResult::Ptr> opt_flow_res;
   // Runtime-only data, intentionally omitted from prior serialization.
   std::vector<MapperFeatureFrame::Ptr> mapper_feature_res;
+  VioMapperTrackPacket::Ptr mapper_track_packet;
 };
 
 struct RelPoseFactor {

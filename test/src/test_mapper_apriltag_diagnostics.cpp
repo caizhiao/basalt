@@ -93,6 +93,12 @@ TEST(MapperApriltagDiagnostics, WritesRawStageAndGroupedStatistics) {
   const std::filesystem::path corners_path = directory / "corners.csv";
   writeCorners(corners_path, data.mapper.apriltag_states.at(7));
 
+  basalt::MapperApriltagObservation revisit =
+      data.mapper.apriltag_observations.front();
+  revisit.t_ns += 31000000000LL;
+  revisit.cam_id = 1;
+  data.mapper.apriltag_observations.push_back(revisit);
+
   basalt::PoseTrajectory trajectory = {{1000, Sophus::SE3d()}};
   basalt::MapperApriltagDiagnostics diagnostics(
       data.calibration, data.mapper.apriltag_observations, directory.string());
@@ -109,6 +115,14 @@ TEST(MapperApriltagDiagnostics, WritesRawStageAndGroupedStatistics) {
   const nlohmann::json report = nlohmann::json::parse(report_stream);
   EXPECT_EQ(report.at("format"),
             "basalt_mapper_apriltag_reprojection_diagnostics_v1");
+  ASSERT_EQ(report.at("tag_observations").size(), 1);
+  const auto& observation_summary = report.at("tag_observations").at(0);
+  EXPECT_EQ(observation_summary.at("tag_id"), 7);
+  EXPECT_EQ(observation_summary.at("frame_count"), 2);
+  EXPECT_TRUE(observation_summary.at("long_range_revisit").get<bool>());
+  EXPECT_DOUBLE_EQ(observation_summary.at("time_span_s").get<double>(), 31.0);
+  ASSERT_EQ(observation_summary.at("by_camera").size(), 2);
+  EXPECT_EQ(observation_summary.at("by_camera").at(0).at("cam_id"), 0);
   ASSERT_EQ(report.at("snapshots").size(), 3);
   const auto& exact = report.at("snapshots").at(1);
   EXPECT_EQ(exact.at("stage"), "exact");

@@ -9,6 +9,15 @@
 
 namespace {
 
+Eigen::Matrix3d frontRotationFromOriginRotation(
+    const Eigen::Matrix3d& R_world_origin) {
+  Eigen::Matrix3d R_camera_origin;
+  R_camera_origin.col(0) = Eigen::Vector3d::UnitZ();
+  R_camera_origin.col(1) = -Eigen::Vector3d::UnitX();
+  R_camera_origin.col(2) = -Eigen::Vector3d::UnitY();
+  return R_world_origin * R_camera_origin.transpose();
+}
+
 void expectInsideView(const basalt::MapAlignmentCameraView& view,
                       const Eigen::Vector3d& point, double aspect,
                       double margin) {
@@ -86,6 +95,60 @@ TEST(MapAlignmentVideo, ValidatesCameraModelView) {
   Eigen::Matrix4d invalid_last_row = T_view_from_world;
   invalid_last_row(3, 0) = 1.0;
   EXPECT_FALSE(basalt::isValidCameraModelView(invalid_last_row));
+}
+
+TEST(MapAlignmentVideo, HeadFollowUsesCameraHeadingAndWorldUp) {
+  Eigen::Matrix4d T_world_head = Eigen::Matrix4d::Identity();
+  T_world_head.topRightCorner<3, 1>() = Eigen::Vector3d(1.0, -2.0, 1.5);
+
+  const Eigen::Matrix3d yaw =
+      Eigen::AngleAxisd(0.7, Eigen::Vector3d::UnitZ()).toRotationMatrix();
+  const Eigen::Matrix3d tilt =
+      Eigen::AngleAxisd(-0.4, Eigen::Vector3d::UnitY()).toRotationMatrix();
+  Eigen::Matrix4d T_world_front = Eigen::Matrix4d::Identity();
+  T_world_front.topLeftCorner<3, 3>() =
+      frontRotationFromOriginRotation(yaw * tilt);
+
+  const auto frame =
+      basalt::computeMapAlignmentHeadFollowFrame(T_world_head, T_world_front);
+  const Eigen::Matrix3d rotation = frame.T_world_follow.topLeftCorner<3, 3>();
+  EXPECT_NEAR((frame.T_world_follow.topRightCorner<3, 1>() -
+               T_world_head.topRightCorner<3, 1>())
+                  .norm(),
+              0.0, 1e-12);
+  EXPECT_NEAR((rotation.col(2) - Eigen::Vector3d::UnitZ()).norm(), 0.0, 1e-12);
+  EXPECT_NEAR(rotation.determinant(), 1.0, 1e-12);
+  EXPECT_NEAR(std::atan2(frame.heading_world.y(), frame.heading_world.x()), 0.7,
+              1e-12);
+  EXPECT_FALSE(frame.used_fallback_heading);
+
+  const auto view = basalt::computeMapAlignmentHeadTopDownView(frame, 2.5);
+  EXPECT_NEAR((view.target_world - T_world_head.topRightCorner<3, 1>()).norm(),
+              0.0, 1e-12);
+  EXPECT_NEAR((view.eye_world - view.target_world).norm(), 2.5, 1e-12);
+  EXPECT_NEAR((view.up_world - frame.heading_world).norm(), 0.0, 1e-12);
+}
+
+TEST(MapAlignmentVideo, HeadFollowKeepsPreviousYawWhenClosestYawIsDegenerate) {
+  Eigen::Matrix4d T_world_head = Eigen::Matrix4d::Identity();
+  Eigen::Matrix4d T_world_front = Eigen::Matrix4d::Identity();
+  const Eigen::Matrix3d upside_down =
+      Eigen::AngleAxisd(std::acos(-1.0), Eigen::Vector3d::UnitY())
+          .toRotationMatrix();
+  T_world_front.topLeftCorner<3, 3>() =
+      frontRotationFromOriginRotation(upside_down);
+  const Eigen::Vector3d previous_heading =
+      Eigen::Vector3d(1.0, 2.0, 0.0).normalized();
+
+  const auto frame = basalt::computeMapAlignmentHeadFollowFrame(
+      T_world_head, T_world_front, previous_heading);
+  EXPECT_TRUE(frame.used_fallback_heading);
+  EXPECT_NEAR((frame.heading_world - previous_heading).norm(), 0.0, 1e-12);
+  EXPECT_THROW(basalt::computeMapAlignmentHeadFollowFrame(
+                   T_world_head, T_world_front, Eigen::Vector3d::UnitZ()),
+               std::runtime_error);
+  EXPECT_THROW(basalt::computeMapAlignmentHeadTopDownView(frame, 0.0),
+               std::runtime_error);
 }
 
 TEST(MapAlignmentVideo, EstimatesMedianTimelineFps) {

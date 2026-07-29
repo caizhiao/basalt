@@ -553,9 +553,9 @@ Sophus::SE3d estimateRigidTransform(
   return Sophus::SE3d(rotation, translation);
 }
 
-MapAlignmentResult alignMapperMaps(const MapperMap& reference,
-                                   const MapperMap& target,
-                                   const MapAlignmentOptions& options) {
+MapAlignmentResult alignMapperMapsLegacy(const MapperMap& reference,
+                                         const MapperMap& target,
+                                         const MapAlignmentOptions& options) {
   validateMapperMap(reference, "reference map");
   validateMapperMap(target, "target map");
   if (options.ransac_iterations == 0 ||

@@ -55,6 +55,19 @@ if(BASALT_BUILD_TESTS OR BASALT_BUILD_X3_TESTS)
     PRIVATE ${BASALT_TEST_INCLUDE_DIRS})
   gtest_add_tests(TARGET test_mapper_trajectory AUTO)
 
+  add_executable(test_time_utils src/test_time_utils.cpp)
+  target_link_libraries(test_time_utils GTest::gtest GTest::gtest_main basalt)
+  target_include_directories(test_time_utils
+    PRIVATE ${BASALT_TEST_INCLUDE_DIRS})
+  gtest_add_tests(TARGET test_time_utils AUTO)
+
+  add_executable(test_mapper_robustness src/test_mapper_robustness.cpp)
+  target_link_libraries(test_mapper_robustness
+    GTest::gtest GTest::gtest_main basalt apriltag)
+  target_include_directories(test_mapper_robustness
+    PRIVATE ${BASALT_TEST_INCLUDE_DIRS})
+  gtest_add_tests(TARGET test_mapper_robustness AUTO)
+
   add_executable(test_map_alignment src/test_map_alignment.cpp)
   target_link_libraries(test_map_alignment
     GTest::gtest GTest::gtest_main basalt)

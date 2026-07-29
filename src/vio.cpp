@@ -45,6 +45,7 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 #include <fstream>
 #include <iomanip>
 #include <iostream>
+#include <limits>
 #include <map>
 #include <memory>
 #include <optional>
@@ -116,8 +117,8 @@ basalt::VioVisualizationData::Ptr make_lightweight_vis_data(
 void store_vis_data_snapshot(const basalt::VioVisualizationData::Ptr& data);
 void select_single_camera_calibration(size_t cam_id);
 std::vector<std::string> parseX3McapCameraOrder(const std::string& value);
-bool configureX3McapFeatureMasks(
-    const std::string& config_path, const std::string& sensor_group,
+bool configureX3McapFeatureMasks(const std::string& config_path,
+                                 const std::string& sensor_group,
     const std::vector<std::string>& camera_order);
 void validate_two_camera_calibration_for_x3_mcap();
 std::vector<basalt::X3DoubleSphere> getCalibrationDsCameras();
@@ -152,8 +153,9 @@ std::string timestampString() {
 }
 
 basalt::fs::path createRunOutputDir(const std::string& output_path) {
-  const basalt::fs::path base_dir =
-      output_path.empty() ? basalt::fs::path(".") : basalt::fs::path(output_path);
+  const basalt::fs::path base_dir = output_path.empty()
+                                        ? basalt::fs::path(".")
+                                        : basalt::fs::path(output_path);
   basalt::fs::create_directories(base_dir);
 
   const std::string base_name = "basalt_vio-" + timestampString();
@@ -183,12 +185,21 @@ void createParentDirectory(const basalt::fs::path& path) {
   if (!parent.empty()) basalt::fs::create_directories(parent);
 }
 
-void saveFullRateImageTimestamps(
-    const basalt::fs::path& path, const std::vector<int64_t>& timestamps,
-    const std::string& sensor_group, const std::string& camera_order) {
+size_t saveFullRateImageTimestamps(const basalt::fs::path& path,
+                                   const std::vector<int64_t>& timestamps,
+                                   int64_t first_t_ns, int64_t last_t_ns,
+                                   const std::string& sensor_group,
+                                   const std::string& camera_order) {
   if (timestamps.empty()) {
     throw std::runtime_error(
         "X3 MCAP dataset did not provide full-rate image timestamps");
+  }
+  const auto begin = std::lower_bound(timestamps.begin(), timestamps.end(),
+                                      first_t_ns);
+  const auto end = std::upper_bound(begin, timestamps.end(), last_t_ns);
+  if (begin == end) {
+    throw std::runtime_error(
+        "X3 MCAP processing range contains no full-rate image timestamps");
   }
   std::ofstream stream(path);
   if (!stream.is_open()) {
@@ -199,12 +210,15 @@ void saveFullRateImageTimestamps(
          << "# unit: ns\n"
          << "# scope: x3_mcap_strict_stereo_common_raw_frames\n"
          << "# sensor_group: " << sensor_group << "\n"
-         << "# camera_order: " << camera_order << "\n";
-  for (const int64_t t_ns : timestamps) stream << t_ns << '\n';
+         << "# camera_order: " << camera_order << "\n"
+         << "# selected_start_t_ns: " << first_t_ns << "\n"
+         << "# selected_last_t_ns: " << last_t_ns << "\n";
+  for (auto it = begin; it != end; ++it) stream << *it << '\n';
   if (!stream) {
     throw std::runtime_error("Failed to write image timestamps: " +
                              path.string());
   }
+  return static_cast<size_t>(std::distance(begin, end));
 }
 
 bool isApriltagCamAllowed(const std::vector<int>& allowed_cams, int cam_id) {
@@ -222,7 +236,8 @@ double apriltagObservedPerimeter(
   return perimeter;
 }
 
-bool isInsideImage(const Eigen::Vector2d& uv, const Eigen::Vector2i& resolution) {
+bool isInsideImage(const Eigen::Vector2d& uv,
+                   const Eigen::Vector2i& resolution) {
   constexpr double kEps = 1e-6;
   return uv.allFinite() && resolution.x() > 0 && resolution.y() > 0 &&
          uv.x() >= -kEps && uv.y() >= -kEps &&
@@ -252,9 +267,9 @@ bool remapApriltagDetectionToActiveCamera(
 }
 
 void prepareApriltagCacheForVio(
-    basalt::VioConfig& config,
-    bool remap_raw_cache_to_active_calib,
-    const Eigen::aligned_vector<basalt::GenericCamera<double>>& source_intrinsics,
+    basalt::VioConfig& config, bool remap_raw_cache_to_active_calib,
+    const Eigen::aligned_vector<basalt::GenericCamera<double>>&
+        source_intrinsics,
     const basalt::Calibration<double>& active_calib) {
   if (!config.vio_init_apriltag_enabled ||
       config.vio_init_apriltag_cache_path.empty()) {
@@ -295,7 +310,8 @@ void prepareApriltagCacheForVio(
     }
 
     if (remap_raw_cache_to_active_calib &&
-        (cam_id < 0 || static_cast<size_t>(cam_id) >= source_intrinsics.size())) {
+        (cam_id < 0 ||
+         static_cast<size_t>(cam_id) >= source_intrinsics.size())) {
       dropped_by_remap += kv.second.size();
       continue;
     }
@@ -318,12 +334,12 @@ void prepareApriltagCacheForVio(
     }
   }
 
-  const basalt::fs::path prepared_path = pathInRunOutputDir("apriltag_detections_vio.csv");
+  const basalt::fs::path prepared_path =
+      pathInRunOutputDir("apriltag_detections_vio.csv");
   output_cache.writeCsv(prepared_path.string());
   std::cout << "Prepared AprilTag detection cache for VIO: source="
             << config.vio_init_apriltag_cache_path
-            << " output=" << prepared_path.string()
-            << " kept=" << kept
+            << " output=" << prepared_path.string() << " kept=" << kept
             << " skipped_by_cam=" << skipped_by_cam
             << " dropped_by_remap=" << dropped_by_remap
             << " remap=" << (remap_raw_cache_to_active_calib ? "true" : "false")
@@ -396,9 +412,8 @@ std::unique_ptr<ScopedSpdlogStreams> initLogging(
     const basalt::fs::path& output_dir) {
   const basalt::fs::path log_path = output_dir / "basalt_vio.log";
 
-  auto file_sink =
-      std::make_shared<spdlog::sinks::basic_file_sink_mt>(log_path.string(),
-                                                          true);
+  auto file_sink = std::make_shared<spdlog::sinks::basic_file_sink_mt>(
+      log_path.string(), true);
   file_sink->set_pattern("[%Y-%m-%d %H:%M:%S.%e] [%l] %v");
 
   auto stdout_sink = std::make_shared<spdlog::sinks::stdout_color_sink_mt>();
@@ -437,7 +452,8 @@ pangolin::Var<int> show_frame("ui.show_frame", 0, 0, 1500);
 
 pangolin::Var<bool> show_flow("ui.show_flow", false, true);
 pangolin::Var<bool> show_obs("ui.show_obs", true, true);
-pangolin::Var<bool> show_apriltag_overlay("ui.show_apriltag_overlay", true, true);
+pangolin::Var<bool> show_apriltag_overlay("ui.show_apriltag_overlay", true,
+                                          true);
 pangolin::Var<bool> show_ids("ui.show_ids", false, true);
 
 pangolin::Var<bool> show_est_pos("ui.show_est_pos", true, true);
@@ -500,6 +516,8 @@ std::condition_variable input_cv;
 bool step_by_step = false;
 size_t start_frame = 0;
 size_t max_frames = 0;
+double max_duration_s = 0.0;
+basalt::TimestampRange processing_range;
 std::mutex vio_state_mutex;
 tbb::concurrent_bounded_queue<std::vector<float>> vio_plot_queue;
 
@@ -543,8 +561,8 @@ double estimateImuUpdateRateHz(const basalt::VioDatasetPtr& dataset) {
 void logX3CalibrationSanity() {
   std::cout << "X3IO: calibration cameras=" << calib.intrinsics.size();
   for (size_t i = 0; i < calib.resolution.size(); ++i) {
-    std::cout << " cam" << i << "_resolution=" << calib.resolution[i].x()
-              << "x" << calib.resolution[i].y();
+    std::cout << " cam" << i << "_resolution=" << calib.resolution[i].x() << "x"
+              << calib.resolution[i].y();
   }
   std::cout << std::endl;
 
@@ -554,9 +572,8 @@ void logX3CalibrationSanity() {
     const Eigen::Quaterniond q_i_c(T_i_c.so3().matrix());
     std::cout << "X3IO: calibration T_imu_cam" << i
               << " translation_imu=" << T_i_c.translation().transpose()
-              << " q_xyzw=" << q_i_c.x() << " " << q_i_c.y() << " "
-              << q_i_c.z() << " " << q_i_c.w()
-              << " rot_deg_from_identity="
+              << " q_xyzw=" << q_i_c.x() << " " << q_i_c.y() << " " << q_i_c.z()
+              << " " << q_i_c.w() << " rot_deg_from_identity="
               << T_i_c.so3().log().norm() * rad_to_deg << std::endl;
   }
 
@@ -568,20 +585,16 @@ void logX3CalibrationSanity() {
   }
 
   if (calib.T_i_c.size() >= 2) {
-    const Sophus::SE3d T_cam0_cam1 =
-        calib.T_i_c[0].inverse() * calib.T_i_c[1];
-    const Sophus::SE3d T_cam1_cam0 =
-        calib.T_i_c[1].inverse() * calib.T_i_c[0];
+    const Sophus::SE3d T_cam0_cam1 = calib.T_i_c[0].inverse() * calib.T_i_c[1];
+    const Sophus::SE3d T_cam1_cam0 = calib.T_i_c[1].inverse() * calib.T_i_c[0];
     const double baseline_m = T_cam0_cam1.translation().norm();
-    const double rotation_deg =
-        T_cam0_cam1.so3().log().norm() * rad_to_deg;
+    const double rotation_deg = T_cam0_cam1.so3().log().norm() * rad_to_deg;
     std::cout << "X3IO: calibration T_cam0_cam1 baseline=" << baseline_m
               << " m relative_rotation=" << rotation_deg << " deg"
               << " translation_cam0=" << T_cam0_cam1.translation().transpose()
               << std::endl;
     std::cout << "X3IO: calibration T_cam1_cam0 baseline="
-              << T_cam1_cam0.translation().norm()
-              << " m relative_rotation="
+              << T_cam1_cam0.translation().norm() << " m relative_rotation="
               << T_cam1_cam0.so3().log().norm() * rad_to_deg << " deg"
               << " translation_cam1=" << T_cam1_cam0.translation().transpose()
               << std::endl;
@@ -647,17 +660,14 @@ bool integrateGyroRotation(int64_t start_t_ns, int64_t end_t_ns,
 void feed_images() {
   std::cout << "Started input_data thread " << std::endl;
 
-  for (size_t i = start_frame; i < vio_dataset->get_image_timestamps().size(); i++) {
-    const size_t processed_frames = i - start_frame;
-    if (vio->finished || terminate ||
-        (max_frames > 0 && processed_frames >= max_frames)) {
-      // stop loop early if we set a limit on number of frames to process
-      break;
-    }
+  for (size_t i = processing_range.begin_index;
+       i < processing_range.end_index; i++) {
+    if (vio->finished || terminate) break;
 
     if (step_by_step) {
       std::unique_lock<std::mutex> lk(m);
-      input_cv.wait(lk, [&]() { return !step_by_step || show_frame >= int(i); });
+      input_cv.wait(lk,
+                    [&]() { return !step_by_step || show_frame >= int(i); });
     }
 
     basalt::OpticalFlowInput::Ptr data(new basalt::OpticalFlowInput);
@@ -667,8 +677,7 @@ void feed_images() {
 
     if (vio_config.optical_flow_imu_prediction && i > start_frame) {
       const int64_t previous_t_ns =
-          vio_dataset->get_image_timestamps()[i - 1] +
-          calib.cam_time_offset_ns;
+          vio_dataset->get_image_timestamps()[i - 1] + calib.cam_time_offset_ns;
       const int64_t current_t_ns = data->t_ns + calib.cam_time_offset_ns;
       Sophus::SO3d R_i_previous_i_current;
       if (integrateGyroRotation(previous_t_ns, current_t_ns,
@@ -694,7 +703,21 @@ void feed_images() {
 }
 
 void feed_imu() {
-  const int64_t first_image_t_ns = vio_dataset->get_image_timestamps()[start_frame];
+  const int64_t first_image_t_ns =
+      vio_dataset->get_image_timestamps()[start_frame];
+  int64_t last_required_imu_t_ns = processing_range.last_t_ns;
+  if (calib.cam_time_offset_ns > 0 &&
+      last_required_imu_t_ns >
+          std::numeric_limits<int64_t>::max() - calib.cam_time_offset_ns) {
+    last_required_imu_t_ns = std::numeric_limits<int64_t>::max();
+  } else if (calib.cam_time_offset_ns < 0 &&
+             last_required_imu_t_ns <
+                 std::numeric_limits<int64_t>::min() -
+                     calib.cam_time_offset_ns) {
+    last_required_imu_t_ns = std::numeric_limits<int64_t>::min();
+  } else {
+    last_required_imu_t_ns += calib.cam_time_offset_ns;
+  }
 
   for (size_t i = 0; i < vio_dataset->get_gyro_data().size(); i++) {
     if (vio->finished || terminate) {
@@ -711,6 +734,7 @@ void feed_imu() {
     data->gyro = vio_dataset->get_gyro_data()[i].data;
 
     vio->imu_data_queue.push(data);
+    if (data->t_ns >= last_required_imu_t_ns) break;
   }
   vio->imu_data_queue.push(nullptr);
 }
@@ -769,7 +793,8 @@ int main(int argc, char** argv) {
   app.add_option("--dataset-path", dataset_path, "Path to dataset.")
       ->required();
 
-  app.add_option("--dataset-type", dataset_type, "Dataset type <euroc, bag, x3, x3_jpeg, x3_mcap>.")
+  app.add_option("--dataset-type", dataset_type,
+                 "Dataset type <euroc, bag, x3, x3_jpeg, x3_mcap>.")
       ->required();
 
   app.add_option("--marg-data", marg_data_path,
@@ -799,16 +824,17 @@ int main(int argc, char** argv) {
                  "In addition to trajectory, save also ground turth");
   app.add_option("--use-imu", use_imu, "Use IMU.");
   app.add_option("--use-double", use_double, "Use double not float.");
-  app.add_option(
-      "--gui-vis-history", gui_vis_history_arg,
+  app.add_option("--gui-vis-history", gui_vis_history_arg,
                  "Number of recent GUI visualization snapshots to keep. 0 "
                  "keeps all snapshots.");
   app.add_option("--start-frame", start_frame,
                  "First dataset image frame index to process");
-  app.add_option(
-      "--max-frames", max_frames,
+  app.add_option("--max-frames", max_frames,
                  "Limit number of frames to process after --start-frame (0 "
                  "means unlimited)");
+  app.add_option("--max-duration-s", max_duration_s,
+                 "Limit processing time from --start-frame using image "
+                 "timestamps in seconds (0 means unlimited)");
   app.add_option("--x3-cam-index", x3_cam_index,
                  "X3 physical lens index to read for dataset-type x3 or "
                  "x3_jpeg (0 or 1; -1 means all cameras for x3_jpeg).");
@@ -826,7 +852,8 @@ int main(int argc, char** argv) {
   app.add_option("--x3-mcap-resize-ratio", x3_mcap_resize_ratio,
                  "Image resize ratio for dataset-type x3_mcap; default 0.375 "
                  "gives 720x720 for 1920x1920 H264 frames.");
-  app.add_option("--x3-mcap-cache-dir", x3_mcap_cache_dir,
+  app.add_option(
+      "--x3-mcap-cache-dir", x3_mcap_cache_dir,
                  "Optional cache directory for x3_mcap temporary H264 streams.");
   app.add_option("--x3-time-reference", x3_time_reference,
                  "X3 image timestamp mode: exposure_center or frame_pts.");
@@ -838,11 +865,14 @@ int main(int argc, char** argv) {
                  "config.x3_remap_virtual_cameras before VIO.");
   app.add_option("--x3-remap-model", x3_remap_model,
                  "Deprecated. Use --x3-remap true instead of ds_remap.");
-  app.add_option("--x3-ds-width", x3_ds_width,
+  app.add_option(
+      "--x3-ds-width", x3_ds_width,
                  "Virtual DoubleSphere remap image width for --x3-remap-model=ds_remap.");
-  app.add_option("--x3-ds-height", x3_ds_height,
+  app.add_option(
+      "--x3-ds-height", x3_ds_height,
                  "Virtual DoubleSphere remap image height for --x3-remap-model=ds_remap.");
-  app.add_option("--x3-ds-mode", x3_ds_mode,
+  app.add_option(
+      "--x3-ds-mode", x3_ds_mode,
                  "Virtual DS parameter mode: ucm_like, safe_default, or manual.");
   app.add_option("--x3-ds-xi", x3_ds_xi,
                  "Manual virtual DS xi when --x3-ds-mode=manual.");
@@ -867,6 +897,16 @@ int main(int argc, char** argv) {
 
   if (x3_downsample < 1) {
     std::cerr << "--x3-downsample must be >= 1" << std::endl;
+    return 1;
+  }
+  if (!std::isfinite(max_duration_s) || max_duration_s < 0.0) {
+    std::cerr << "--max-duration-s must be finite and non-negative"
+              << std::endl;
+    return 1;
+  }
+  if (max_duration_s > 0.0 && dataset_type != "x3_mcap") {
+    std::cerr << "--max-duration-s currently supports only x3_mcap"
+              << std::endl;
     return 1;
   }
   if (marg_image_format != "raw" && marg_image_format != "jpeg" &&
@@ -917,7 +957,8 @@ int main(int argc, char** argv) {
   }
 
   if (!result_path.empty()) {
-    const basalt::fs::path resolved_result_path = resolveOutputPath(result_path);
+    const basalt::fs::path resolved_result_path =
+        resolveOutputPath(result_path);
     createParentDirectory(resolved_result_path);
     result_path = resolved_result_path.string();
   }
@@ -1126,12 +1167,10 @@ int main(int argc, char** argv) {
               basalt::defaultApriltagCachePath(cache_options);
         }
 
-        const std::string& cache_path =
-            vio_config.vio_init_apriltag_cache_path;
+        const std::string& cache_path = vio_config.vio_init_apriltag_cache_path;
         if (!basalt::fs::exists(cache_path)) {
           if (vio_config.vio_apriltag_localmap_enabled) {
-            std::cerr
-                << "AprilTag local-map is enabled, but no matching MCAP "
+            std::cerr << "AprilTag local-map is enabled, but no matching MCAP "
                    "detection cache exists at "
                 << cache_path
                 << "\nGenerate it with:\n  basalt_apriltag_cache "
@@ -1229,6 +1268,25 @@ int main(int argc, char** argv) {
 
     vio_dataset = dataset_io->get_data();
 
+    try {
+      processing_range = basalt::selectTimestampRange(
+          vio_dataset->get_image_timestamps(), start_frame, max_frames,
+          max_duration_s);
+    } catch (const std::exception& e) {
+      std::cerr << "Unable to select VIO processing range: " << e.what()
+                << std::endl;
+      return 1;
+    }
+    std::cout << "VIO processing range: frames ["
+              << processing_range.begin_index << ", "
+              << processing_range.end_index << ") t_ns=["
+              << processing_range.start_t_ns << ", "
+              << processing_range.last_t_ns << "]";
+    if (processing_range.duration_limited) {
+      std::cout << " deadline_t_ns=" << processing_range.deadline_t_ns;
+    }
+    std::cout << std::endl;
+
     if (dataset_type == "x3_mcap") {
       const std::vector<int64_t>* full_rate_timestamps =
           vio_dataset->get_full_rate_image_timestamps();
@@ -1240,16 +1298,19 @@ int main(int argc, char** argv) {
       }
       const basalt::fs::path timestamps_path =
           pathInRunOutputDir("image_timestamps_ns.txt");
+      size_t saved_timestamp_count = 0;
       try {
-        saveFullRateImageTimestamps(timestamps_path, *full_rate_timestamps,
-                                    x3_mcap_sensor_group,
-                                    x3_mcap_camera_order);
+        saved_timestamp_count = saveFullRateImageTimestamps(
+            timestamps_path, *full_rate_timestamps,
+            processing_range.start_t_ns, processing_range.last_t_ns,
+            x3_mcap_sensor_group, x3_mcap_camera_order);
       } catch (const std::exception& e) {
         std::cerr << e.what() << std::endl;
         return 1;
       }
-      std::cout << "Saved " << full_rate_timestamps->size()
-                << " full-rate strict stereo-common image timestamps to "
+      std::cout << "Saved " << saved_timestamp_count
+                << " selected full-rate strict stereo-common image timestamps "
+                   "to "
                 << timestamps_path << std::endl;
     }
 
@@ -1305,24 +1366,12 @@ int main(int argc, char** argv) {
       }
     }
 
-    const size_t image_count = vio_dataset->get_image_timestamps().size();
-    if (image_count == 0) {
-      std::cerr << "Dataset contains no image frames" << std::endl;
-      return 1;
-    }
-    if (start_frame >= image_count) {
-      std::cerr << "--start-frame " << start_frame
-                << " is outside dataset image frame range [0, "
-                << (image_count - 1) << "]" << std::endl;
-      return 1;
-    }
-
     show_frame = static_cast<int>(start_frame);
-    show_frame.Meta().range[1] = image_count - 1;
+    show_frame.Meta().range[1] = processing_range.end_index - 1;
     show_frame.Meta().gui_changed = true;
 
-    prepareApriltagCacheForVio(
-        vio_config, dataset_type == "x3_jpeg" && x3_jpeg_cache_remap,
+    prepareApriltagCacheForVio(vio_config,
+                               dataset_type == "x3_jpeg" && x3_jpeg_cache_remap,
         x3_jpeg_cache_source_intrinsics, calib);
 
     opt_flow_ptr =
@@ -1334,7 +1383,7 @@ int main(int argc, char** argv) {
     }
   }
 
-  const int64_t start_t_ns = vio_dataset->get_image_timestamps()[start_frame];
+  const int64_t start_t_ns = processing_range.start_t_ns;
   const bool realtime_tum_trajectory = trajectory_fmt == "tum";
 
   std::shared_ptr<std::ofstream> realtime_trajectory_stream;
@@ -1351,8 +1400,8 @@ int main(int argc, char** argv) {
       return 1;
     }
 
-    *realtime_trajectory_stream
-        << "# timestamp tx ty tz qx qy qz qw" << std::endl;
+    *realtime_trajectory_stream << "# timestamp tx ty tz qx qy qz qw"
+                                << std::endl;
     realtime_trajectory_stream->flush();
 
     t6.reset(new std::thread([realtime_trajectory_stream]() {
@@ -1400,9 +1449,14 @@ int main(int argc, char** argv) {
           basalt::MargDataImageEncoding::RawCereal;
     }
     marg_data_options.jpeg_quality = marg_jpeg_quality;
+    marg_data_options.save_vio_mapper_tracks =
+        vio_config.vio_mapper_track_export_enabled;
     std::cout << "Marg-data image format: " << marg_image_format;
     if (marg_image_format == "jpeg") {
       std::cout << " quality=" << marg_jpeg_quality;
+    }
+    if (marg_data_options.save_vio_mapper_tracks) {
+      std::cout << " with VIO mapper tracks";
     }
     std::cout << std::endl;
     marg_data_saver.reset(
@@ -1611,8 +1665,8 @@ int main(int argc, char** argv) {
           img_vec = vio_dataset->get_image_data(timestamp);
         }
 
-        for (size_t cam_id = 0; cam_id < calib.intrinsics.size() &&
-                                cam_id < img_vec.size();
+        for (size_t cam_id = 0;
+             cam_id < calib.intrinsics.size() && cam_id < img_vec.size();
              cam_id++) {
           set_gui_image(img_view[cam_id], img_vec[cam_id]);
         }
@@ -1723,18 +1777,22 @@ int main(int argc, char** argv) {
   std::cout << "Total runtime: {:.3f}s\n"_format(duration_total);
 
   {
-    const size_t available_frames =
-        vio_dataset->get_image_timestamps().size() - start_frame;
-    const size_t processed_frame_limit =
-        max_frames > 0 ? std::min(max_frames, available_frames) : available_frames;
+    const size_t selected_frame_count =
+        processing_range.end_index - processing_range.begin_index;
+    const double selected_frame_span_s =
+        static_cast<double>(processing_range.last_t_ns -
+                            processing_range.start_t_ns) *
+        1e-9;
 
     basalt::ExecutionStats stats;
     stats.add("exec_time_s", duration_total);
     stats.add("ate_rmse", ate_rmse);
     stats.add("ate_num_kfs", vio_t_w_i.size());
     stats.add("start_frame", start_frame);
-    stats.add("num_frames", processed_frame_limit);
+    stats.add("num_frames", selected_frame_count);
     stats.add("num_dataset_frames", vio_dataset->get_image_timestamps().size());
+    stats.add("max_duration_s", max_duration_s);
+    stats.add("selected_frame_span_s", selected_frame_span_s);
 
     {
       basalt::MemoryInfo mi;
@@ -1752,8 +1810,7 @@ int main(int argc, char** argv) {
         saveTumGroundtruth();
       }
       std::cout << "Saved realtime trajectory in TUM RGB-D Dataset format in "
-                << pathInRunOutputDir("trajectory.txt").string()
-                << std::endl;
+                << pathInRunOutputDir("trajectory.txt").string() << std::endl;
     } else {
       std::cout << "Saving trajectory..." << std::endl;
 
@@ -1783,15 +1840,20 @@ int main(int argc, char** argv) {
     std::ofstream os(result_path);
     {
       cereal::JSONOutputArchive ar(os);
-      const size_t available_frames =
-          vio_dataset->get_image_timestamps().size() - start_frame;
-      const size_t processed_frame_limit =
-          max_frames > 0 ? std::min(max_frames, available_frames) : available_frames;
+      const size_t selected_frame_count =
+          processing_range.end_index - processing_range.begin_index;
       ar(cereal::make_nvp("rms_ate", error));
       ar(cereal::make_nvp("start_frame", start_frame));
-      ar(cereal::make_nvp("num_frames", processed_frame_limit));
+      ar(cereal::make_nvp("num_frames", selected_frame_count));
       ar(cereal::make_nvp("num_dataset_frames",
                           vio_dataset->get_image_timestamps().size()));
+      ar(cereal::make_nvp("max_duration_s", max_duration_s));
+      ar(cereal::make_nvp("selected_start_t_ns",
+                          processing_range.start_t_ns));
+      ar(cereal::make_nvp("selected_last_t_ns",
+                          processing_range.last_t_ns));
+      ar(cereal::make_nvp("selected_deadline_t_ns",
+                          processing_range.deadline_t_ns));
       ar(cereal::make_nvp("exec_time_ns", exec_time_ns.count()));
     }
     os.close();
@@ -1820,8 +1882,7 @@ void draw_image_overlay(pangolin::View& v, size_t cam_id) {
     glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
     glColor4f(1.0f, 0.35f, 0.05f, 0.15f);
     glBegin(GL_QUADS);
-    for (const FeatureMaskOverlayRun& run :
-         feature_mask_overlay_runs[cam_id]) {
+    for (const FeatureMaskOverlayRun& run : feature_mask_overlay_runs[cam_id]) {
       glVertex2f(run.x0 * width, run.y0 * height);
       glVertex2f(run.x1 * width, run.y0 * height);
       glVertex2f(run.x1 * width, run.y1 * height);
@@ -1957,8 +2018,8 @@ void draw_image_overlay(pangolin::View& v, size_t cam_id) {
         }
       }
 
-      const double mean_error = valid_projected > 0
-                                    ? error_sum / static_cast<double>(valid_projected)
+      const double mean_error =
+          valid_projected > 0 ? error_sum / static_cast<double>(valid_projected)
                                     : 0.0;
       glColor3f(0.0f, 1.0f, 0.7f);
       pangolin::default_font()
@@ -2075,15 +2136,14 @@ void load_data(const std::string& calib_path) {
   }
 }
 
-
 std::vector<std::string> parseX3McapCameraOrder(const std::string& value) {
   std::vector<std::string> result;
   std::stringstream ss(value);
   std::string item;
   while (std::getline(ss, item, ',')) {
-    item.erase(std::remove_if(item.begin(), item.end(), [](unsigned char c) {
-                 return std::isspace(c) != 0;
-               }),
+    item.erase(
+        std::remove_if(item.begin(), item.end(),
+                       [](unsigned char c) { return std::isspace(c) != 0; }),
                item.end());
     std::transform(item.begin(), item.end(), item.begin(), [](unsigned char c) {
       return static_cast<char>(std::tolower(c));
@@ -2102,8 +2162,8 @@ std::vector<std::string> parseX3McapCameraOrder(const std::string& value) {
   return result;
 }
 
-bool configureX3McapFeatureMasks(
-    const std::string& config_path, const std::string& sensor_group,
+bool configureX3McapFeatureMasks(const std::string& config_path,
+                                 const std::string& sensor_group,
     const std::vector<std::string>& camera_order) {
   if (config_path.empty()) {
     std::cout << "X3IO: no config path available for feature mask discovery; "
@@ -2156,14 +2216,12 @@ bool configureX3McapFeatureMasks(
       }
     }
 
-    const double excluded_fraction =
-        static_cast<double>(excluded_pixels) /
+    const double excluded_fraction = static_cast<double>(excluded_pixels) /
         static_cast<double>(mask.rows * mask.cols);
     std::cout << "X3IO: feature mask cam" << cam_id << " ("
               << camera_order[cam_id] << "): " << paths[cam_id] << " "
               << mask.cols << "x" << mask.rows << ", excluded "
-              << fmt::format("{:.1f}%", 100.0 * excluded_fraction)
-              << std::endl;
+              << fmt::format("{:.1f}%", 100.0 * excluded_fraction) << std::endl;
   }
 
   vio_config.feature_exclusion_mask_paths = std::move(paths);
@@ -2223,8 +2281,8 @@ void select_single_camera_calibration(size_t cam_id) {
     calib.vignette.swap(selected_vignette);
   }
 
-  std::cout << "Selected calibration camera " << cam_id
-            << " for mono VIO" << std::endl;
+  std::cout << "Selected calibration camera " << cam_id << " for mono VIO"
+            << std::endl;
 }
 
 std::vector<basalt::X3DoubleSphere> getCalibrationDsCameras() {
@@ -2248,9 +2306,8 @@ std::vector<basalt::X3DoubleSphere> getCalibrationDsCameras() {
 
     const Eigen::VectorXd params = calib.intrinsics[cam_id].getParam();
     if (params.size() != 6) {
-      std::cerr << "X3IO: DS calibration camera " << cam_id
-                << " has " << params.size() << " parameters, expected 6"
-                << std::endl;
+      std::cerr << "X3IO: DS calibration camera " << cam_id << " has "
+                << params.size() << " parameters, expected 6" << std::endl;
       std::abort();
     }
 
@@ -2300,8 +2357,7 @@ std::vector<basalt::X3DoubleSphere> getConfigDsCamerasForPhysicalCams(
   std::vector<basalt::X3DoubleSphere> result;
   result.reserve(physical_cam_indices.size());
   for (const int physical_cam : physical_cam_indices) {
-    if (physical_cam < 0 ||
-        static_cast<size_t>(physical_cam) >=
+    if (physical_cam < 0 || static_cast<size_t>(physical_cam) >=
             vio_config.x3_remap_virtual_cameras.size()) {
       std::cerr << "X3IO: physical cam " << physical_cam
                 << " has no config.x3_remap_virtual_cameras entry; got "
@@ -2408,7 +2464,8 @@ basalt::VioVisualizationData::Ptr make_lightweight_vis_data(
     const basalt::VioVisualizationData::Ptr& data) {
   if (!data) return nullptr;
 
-  basalt::VioVisualizationData::Ptr result(new basalt::VioVisualizationData(*data));
+  basalt::VioVisualizationData::Ptr result(
+      new basalt::VioVisualizationData(*data));
   if (data->opt_flow_res) {
     basalt::OpticalFlowResult::Ptr opt_flow(
         new basalt::OpticalFlowResult(*data->opt_flow_res));
@@ -2420,7 +2477,8 @@ basalt::VioVisualizationData::Ptr make_lightweight_vis_data(
 }
 
 void store_vis_data_snapshot(const basalt::VioVisualizationData::Ptr& data) {
-  basalt::VioVisualizationData::Ptr lightweight = make_lightweight_vis_data(data);
+  basalt::VioVisualizationData::Ptr lightweight =
+      make_lightweight_vis_data(data);
   if (!lightweight) return;
 
   std::lock_guard<std::mutex> lock(vis_map_mutex);
@@ -2529,8 +2587,8 @@ void writeTumTrajectoryPose(std::ostream& os, int64_t t_ns,
   const Eigen::Quaterniond q = pose.unit_quaternion();
   os << std::scientific << std::setprecision(18) << t_ns * 1e-9 << " "
      << pose.translation().x() << " " << pose.translation().y() << " "
-     << pose.translation().z() << " " << q.x() << " " << q.y() << " "
-     << q.z() << " " << q.w() << std::endl;
+     << pose.translation().z() << " " << q.x() << " " << q.y() << " " << q.z()
+     << " " << q.w() << std::endl;
 }
 
 void saveTumGroundtruth() {
@@ -2542,8 +2600,8 @@ void saveTumGroundtruth() {
 
   for (size_t i = 0; i < gt_t_ns.size(); i++) {
     const Eigen::Vector3d& pos = gt_t_w_i[i];
-    os << std::scientific << std::setprecision(18) << gt_t_ns[i] * 1e-9
-       << " " << pos.x() << " " << pos.y() << " " << pos.z() << " "
+    os << std::scientific << std::setprecision(18) << gt_t_ns[i] * 1e-9 << " "
+       << pos.x() << " " << pos.y() << " " << pos.z() << " "
        << "0 0 0 1" << std::endl;
   }
 
@@ -2561,7 +2619,8 @@ void saveTrajectoryButton() {
 
   if (tum_rgbd_fmt) {
     {
-      const basalt::fs::path trajectory_path = pathInRunOutputDir("trajectory.txt");
+      const basalt::fs::path trajectory_path =
+          pathInRunOutputDir("trajectory.txt");
       std::ofstream os(trajectory_path.string());
 
       os << "# timestamp tx ty tz qx qy qz qw" << std::endl;
@@ -2577,11 +2636,11 @@ void saveTrajectoryButton() {
       saveTumGroundtruth();
     }
 
-    std::cout
-        << "Saved trajectory in TUM RGB-D Dataset format in "
+    std::cout << "Saved trajectory in TUM RGB-D Dataset format in "
         << pathInRunOutputDir("trajectory.txt").string() << std::endl;
   } else if (euroc_fmt) {
-    const basalt::fs::path trajectory_path = pathInRunOutputDir("trajectory.csv");
+    const basalt::fs::path trajectory_path =
+        pathInRunOutputDir("trajectory.csv");
     std::ofstream os(trajectory_path.string());
 
     os << "#timestamp [ns],p_RS_R_x [m],p_RS_R_y [m],p_RS_R_z [m],q_RS_w "
@@ -2600,7 +2659,8 @@ void saveTrajectoryButton() {
     std::cout << "Saved trajectory in Euroc Dataset format in "
               << trajectory_path.string() << std::endl;
   } else {
-    const basalt::fs::path trajectory_path = pathInRunOutputDir("trajectory_kitti.txt");
+    const basalt::fs::path trajectory_path =
+        pathInRunOutputDir("trajectory_kitti.txt");
     std::ofstream os(trajectory_path.string());
 
     for (size_t i = 0; i < local_vio_t_ns.size(); i++) {
@@ -2611,8 +2671,7 @@ void saveTrajectoryButton() {
 
     os.close();
 
-    std::cout
-        << "Saved trajectory in KITTI Dataset format in "
+    std::cout << "Saved trajectory in KITTI Dataset format in "
         << trajectory_path.string() << std::endl;
   }
 }

@@ -149,6 +149,7 @@ VioConfig::VioConfig() {
   vio_init_apriltag_family = "tag36h11";
   vio_init_apriltag_size_m = 0.16;
   apriltag_sizes_m.clear();
+  apriltag_allowed_ids.clear();
   vio_init_apriltag_min_frames = 3;
   vio_init_apriltag_min_obs_per_tag = 3;
   vio_init_apriltag_max_reproj_error_px = 3.0;
@@ -161,6 +162,11 @@ VioConfig::VioConfig() {
   vio_apriltag_localmap_huber_thresh = 5.0;
   vio_apriltag_localmap_max_reproj_error_px = 15.0;
   vio_apriltag_localmap_max_pnp_rmse_px = 0.3;
+  vio_apriltag_localmap_online_registration_enabled = false;
+  vio_apriltag_localmap_registration_min_frames = 5;
+  vio_apriltag_localmap_registration_window_s = 1.0;
+  vio_apriltag_localmap_registration_cluster_radius_m = 0.15;
+  vio_apriltag_localmap_registration_max_rotation_deg = 10.0;
   apriltag_canonical_enabled = false;
   apriltag_canonical_ids.clear();
   apriltag_canonical_min_frames = 3;
@@ -169,6 +175,8 @@ VioConfig::VioConfig() {
   apriltag_canonical_lateral_deadband_m = 0.15;
   apriltag_canonical_max_position_error_m = 1.0;
   vio_mapper_feature_output_enabled = false;
+  vio_mapper_track_export_enabled = false;
+  vio_mapper_export_min_static_weight = 0.5;
   vio_feature_localmap_enabled = false;
   vio_feature_localmap_include_in_mapper_marg = false;
   vio_feature_localmap_max_points = 20000;
@@ -245,7 +253,9 @@ VioConfig::VioConfig() {
   mapper_apriltag_bootstrap_enabled = true;
   mapper_apriltag_joint_weight = 4.0;
   mapper_apriltag_joint_huber_px = 6.0;
+  mapper_prior_weight = 1.0;
   mapper_prior_huber_thresh = 3.0;
+  mapper_bootstrap_prior_mode = "fixed_chain";
   mapper_bootstrap_chain_translation_std_m = 0.05;
   mapper_bootstrap_chain_rotation_std_deg = 2.0;
   mapper_temporal_match_neighbors = 4;
@@ -254,11 +264,31 @@ VioConfig::VioConfig() {
   mapper_loop_translation_gate_deg = 20.0;
   mapper_loop_min_baseline_m = 0.1;
   mapper_visual_seed_weight = 0.25;
+  mapper_dynamic_track_filter_enabled = false;
+  mapper_dynamic_track_min_evidence = 3;
+  mapper_dynamic_track_reject_ratio = 0.25;
+  mapper_dynamic_track_min_static_weight = 0.2;
+  mapper_backend_mode = "legacy_full_ba";
+  mapper_loop_closure_enabled = true;
+  mapper_loop_min_time_separation_s = 5.0;
+  mapper_loop_pnp_min_inliers = 30;
+  mapper_loop_pnp_min_inlier_ratio = 0.35;
+  mapper_loop_pnp_reproj_threshold_px = 4.0;
+  mapper_loop_min_confirmed_keyframes = 3;
+  mapper_loop_confirmation_translation_m = 0.15;
+  mapper_loop_confirmation_rotation_deg = 5.0;
 
   x3_remap_virtual_cameras.clear();
   x3_mcap_T_imu_cam0 = X3McapImuCam0Config();
   x3_mcap_calib_crop = X3McapCalibrationCropConfig();
   x3_mcap_imu_noise = X3McapImuNoiseConfig();
+}
+
+bool VioConfig::isApriltagIdAllowed(int tag_id) const {
+  return tag_id >= 0 &&
+         (apriltag_allowed_ids.empty() ||
+          std::find(apriltag_allowed_ids.begin(), apriltag_allowed_ids.end(),
+                    tag_id) != apriltag_allowed_ids.end());
 }
 
 void VioConfig::save(const std::string& filename) {
@@ -274,21 +304,16 @@ void VioConfig::save(const std::string& filename) {
   nlohmann::json json = nlohmann::json::parse(input, nullptr, false);
   input.close();
   if (!json.is_discarded()) {
-    nlohmann::json& root =
-        json.contains("value0") && json["value0"].is_object()
+    nlohmann::json& root = json.contains("value0") && json["value0"].is_object()
             ? json["value0"]
             : json;
-    root["config.optical_flow_imu_prediction"] =
-        optical_flow_imu_prediction;
-    root["config.vio_imu_consistency_enabled"] =
-        vio_imu_consistency_enabled;
-    root["config.vio_imu_consistency_std_px"] =
-        vio_imu_consistency_std_px;
+    root["config.optical_flow_imu_prediction"] = optical_flow_imu_prediction;
+    root["config.vio_imu_consistency_enabled"] = vio_imu_consistency_enabled;
+    root["config.vio_imu_consistency_std_px"] = vio_imu_consistency_std_px;
     root["config.vio_imu_consistency_chi2_thresh"] =
         vio_imu_consistency_chi2_thresh;
     root["config.vio_track_static_ema"] = vio_track_static_ema;
-    root["config.vio_track_min_static_weight"] =
-        vio_track_min_static_weight;
+    root["config.vio_track_min_static_weight"] = vio_track_min_static_weight;
     root["config.vio_camera_reliability_min_inliers"] =
         vio_camera_reliability_min_inliers;
     root["config.vio_camera_reliability_min_inlier_ratio"] =
@@ -310,13 +335,25 @@ void VioConfig::save(const std::string& filename) {
         vio_visual_update_guard_max_gyro_bias_delta;
     root["config.vio_visual_update_guard_max_accel_bias_delta"] =
         vio_visual_update_guard_max_accel_bias_delta;
+    root["config.apriltag_allowed_ids"] = apriltag_allowed_ids;
+    root["config.vio_apriltag_localmap_online_registration_enabled"] =
+        vio_apriltag_localmap_online_registration_enabled;
+    root["config.vio_apriltag_localmap_registration_min_frames"] =
+        vio_apriltag_localmap_registration_min_frames;
+    root["config.vio_apriltag_localmap_registration_window_s"] =
+        vio_apriltag_localmap_registration_window_s;
+    root["config.vio_apriltag_localmap_registration_cluster_radius_m"] =
+        vio_apriltag_localmap_registration_cluster_radius_m;
+    root["config.vio_apriltag_localmap_registration_max_rotation_deg"] =
+        vio_apriltag_localmap_registration_max_rotation_deg;
     root["config.mapper_apriltag_bootstrap_enabled"] =
         mapper_apriltag_bootstrap_enabled;
-    root["config.mapper_apriltag_joint_weight"] =
-        mapper_apriltag_joint_weight;
+    root["config.mapper_apriltag_joint_weight"] = mapper_apriltag_joint_weight;
     root["config.mapper_apriltag_joint_huber_px"] =
         mapper_apriltag_joint_huber_px;
+    root["config.mapper_prior_weight"] = mapper_prior_weight;
     root["config.mapper_prior_huber_thresh"] = mapper_prior_huber_thresh;
+    root["config.mapper_bootstrap_prior_mode"] = mapper_bootstrap_prior_mode;
     root["config.mapper_bootstrap_chain_translation_std_m"] =
         mapper_bootstrap_chain_translation_std_m;
     root["config.mapper_bootstrap_chain_rotation_std_deg"] =
@@ -331,6 +368,35 @@ void VioConfig::save(const std::string& filename) {
         mapper_loop_translation_gate_deg;
     root["config.mapper_loop_min_baseline_m"] = mapper_loop_min_baseline_m;
     root["config.mapper_visual_seed_weight"] = mapper_visual_seed_weight;
+    root["config.mapper_dynamic_track_filter_enabled"] =
+        mapper_dynamic_track_filter_enabled;
+    root["config.mapper_dynamic_track_min_evidence"] =
+        mapper_dynamic_track_min_evidence;
+    root["config.mapper_dynamic_track_reject_ratio"] =
+        mapper_dynamic_track_reject_ratio;
+    root["config.mapper_dynamic_track_min_static_weight"] =
+        mapper_dynamic_track_min_static_weight;
+    root["config.vio_mapper_track_export_enabled"] =
+        vio_mapper_track_export_enabled;
+    root["config.vio_feature_localmap_enabled"] =
+        vio_feature_localmap_enabled;
+    root["config.vio_mapper_export_min_static_weight"] =
+        vio_mapper_export_min_static_weight;
+    root["config.mapper_backend_mode"] = mapper_backend_mode;
+    root["config.mapper_loop_closure_enabled"] = mapper_loop_closure_enabled;
+    root["config.mapper_loop_min_time_separation_s"] =
+        mapper_loop_min_time_separation_s;
+    root["config.mapper_loop_pnp_min_inliers"] = mapper_loop_pnp_min_inliers;
+    root["config.mapper_loop_pnp_min_inlier_ratio"] =
+        mapper_loop_pnp_min_inlier_ratio;
+    root["config.mapper_loop_pnp_reproj_threshold_px"] =
+        mapper_loop_pnp_reproj_threshold_px;
+    root["config.mapper_loop_min_confirmed_keyframes"] =
+        mapper_loop_min_confirmed_keyframes;
+    root["config.mapper_loop_confirmation_translation_m"] =
+        mapper_loop_confirmation_translation_m;
+    root["config.mapper_loop_confirmation_rotation_deg"] =
+        mapper_loop_confirmation_rotation_deg;
     std::ofstream output(filename);
     output << json.dump(4);
   }
@@ -447,7 +513,8 @@ void VioConfig::load(const std::string& filename) {
                 vio_init_static_accel_norm_tolerance);
     read_double("config.vio_init_max_bg_norm", vio_init_max_bg_norm);
     read_double("config.vio_init_max_ba_norm", vio_init_max_ba_norm);
-    read_int("config.vio_init_visual_min_landmarks", vio_init_visual_min_landmarks);
+    read_int("config.vio_init_visual_min_landmarks",
+             vio_init_visual_min_landmarks);
     read_double("config.vio_init_visual_min_positive_depth_ratio",
                 vio_init_visual_min_positive_depth_ratio);
     read_double("config.vio_init_visual_max_reproj_rmse_px",
@@ -475,8 +542,7 @@ void VioConfig::load(const std::string& filename) {
     read_double("config.vio_init_inertial_max_condition",
                 vio_init_inertial_max_condition);
     read_double("config.vio_init_orb_min_time_s", vio_init_orb_min_time_s);
-    read_int("config.vio_init_orb_min_keyframes",
-             vio_init_orb_min_keyframes);
+    read_int("config.vio_init_orb_min_keyframes", vio_init_orb_min_keyframes);
     read_int("config.vio_init_orb_min_matches", vio_init_orb_min_matches);
     read_double("config.vio_init_orb_min_parallax_deg",
                 vio_init_orb_min_parallax_deg);
@@ -499,12 +565,9 @@ void VioConfig::load(const std::string& filename) {
               vio_init_parallel_pair_estimation);
     read_string("config.vio_init_inertial_jacobian_mode",
                 vio_init_inertial_jacobian_mode);
-    read_bool("config.vio_init_apriltag_enabled",
-              vio_init_apriltag_enabled);
-    read_string("config.vio_init_apriltag_family",
-                vio_init_apriltag_family);
-    read_double("config.vio_init_apriltag_size_m",
-                vio_init_apriltag_size_m);
+    read_bool("config.vio_init_apriltag_enabled", vio_init_apriltag_enabled);
+    read_string("config.vio_init_apriltag_family", vio_init_apriltag_family);
+    read_double("config.vio_init_apriltag_size_m", vio_init_apriltag_size_m);
     read_int("config.vio_init_apriltag_min_frames",
              vio_init_apriltag_min_frames);
     read_int("config.vio_init_apriltag_min_obs_per_tag",
@@ -527,14 +590,22 @@ void VioConfig::load(const std::string& filename) {
                 vio_apriltag_localmap_max_reproj_error_px);
     read_double("config.vio_apriltag_localmap_max_pnp_rmse_px",
                 vio_apriltag_localmap_max_pnp_rmse_px);
-    read_bool("config.apriltag_canonical_enabled",
-              apriltag_canonical_enabled);
+    read_bool("config.vio_apriltag_localmap_online_registration_enabled",
+              vio_apriltag_localmap_online_registration_enabled);
+    read_int("config.vio_apriltag_localmap_registration_min_frames",
+             vio_apriltag_localmap_registration_min_frames);
+    read_double("config.vio_apriltag_localmap_registration_window_s",
+                vio_apriltag_localmap_registration_window_s);
+    read_double("config.vio_apriltag_localmap_registration_cluster_radius_m",
+                vio_apriltag_localmap_registration_cluster_radius_m);
+    read_double("config.vio_apriltag_localmap_registration_max_rotation_deg",
+                vio_apriltag_localmap_registration_max_rotation_deg);
+    read_bool("config.apriltag_canonical_enabled", apriltag_canonical_enabled);
     read_int("config.apriltag_canonical_min_frames",
              apriltag_canonical_min_frames);
     read_double("config.apriltag_canonical_cluster_radius_m",
                 apriltag_canonical_cluster_radius_m);
-    read_double(
-        "config.apriltag_canonical_second_max_initial_distance_m",
+    read_double("config.apriltag_canonical_second_max_initial_distance_m",
         apriltag_canonical_second_max_initial_distance_m);
     read_double("config.apriltag_canonical_lateral_deadband_m",
                 apriltag_canonical_lateral_deadband_m);
@@ -542,6 +613,10 @@ void VioConfig::load(const std::string& filename) {
                 apriltag_canonical_max_position_error_m);
     read_bool("config.vio_mapper_feature_output_enabled",
               vio_mapper_feature_output_enabled);
+    read_bool("config.vio_mapper_track_export_enabled",
+              vio_mapper_track_export_enabled);
+    read_double("config.vio_mapper_export_min_static_weight",
+                vio_mapper_export_min_static_weight);
     read_bool("config.vio_feature_localmap_enabled",
               vio_feature_localmap_enabled);
     read_bool("config.vio_feature_localmap_include_in_mapper_marg",
@@ -609,8 +684,10 @@ void VioConfig::load(const std::string& filename) {
                 mapper_apriltag_joint_weight);
     read_double("config.mapper_apriltag_joint_huber_px",
                 mapper_apriltag_joint_huber_px);
-    read_double("config.mapper_prior_huber_thresh",
-                mapper_prior_huber_thresh);
+    read_double("config.mapper_prior_weight", mapper_prior_weight);
+    read_double("config.mapper_prior_huber_thresh", mapper_prior_huber_thresh);
+    read_string("config.mapper_bootstrap_prior_mode",
+                mapper_bootstrap_prior_mode);
     read_double("config.mapper_bootstrap_chain_translation_std_m",
                 mapper_bootstrap_chain_translation_std_m);
     read_double("config.mapper_bootstrap_chain_rotation_std_deg",
@@ -625,8 +702,31 @@ void VioConfig::load(const std::string& filename) {
                 mapper_loop_translation_gate_deg);
     read_double("config.mapper_loop_min_baseline_m",
                 mapper_loop_min_baseline_m);
-    read_double("config.mapper_visual_seed_weight",
-                mapper_visual_seed_weight);
+    read_double("config.mapper_visual_seed_weight", mapper_visual_seed_weight);
+    read_bool("config.mapper_dynamic_track_filter_enabled",
+              mapper_dynamic_track_filter_enabled);
+    read_int("config.mapper_dynamic_track_min_evidence",
+             mapper_dynamic_track_min_evidence);
+    read_double("config.mapper_dynamic_track_reject_ratio",
+                mapper_dynamic_track_reject_ratio);
+    read_double("config.mapper_dynamic_track_min_static_weight",
+                mapper_dynamic_track_min_static_weight);
+    read_string("config.mapper_backend_mode", mapper_backend_mode);
+    read_bool("config.mapper_loop_closure_enabled",
+              mapper_loop_closure_enabled);
+    read_double("config.mapper_loop_min_time_separation_s",
+                mapper_loop_min_time_separation_s);
+    read_int("config.mapper_loop_pnp_min_inliers", mapper_loop_pnp_min_inliers);
+    read_double("config.mapper_loop_pnp_min_inlier_ratio",
+                mapper_loop_pnp_min_inlier_ratio);
+    read_double("config.mapper_loop_pnp_reproj_threshold_px",
+                mapper_loop_pnp_reproj_threshold_px);
+    read_int("config.mapper_loop_min_confirmed_keyframes",
+             mapper_loop_min_confirmed_keyframes);
+    read_double("config.mapper_loop_confirmation_translation_m",
+                mapper_loop_confirmation_translation_m);
+    read_double("config.mapper_loop_confirmation_rotation_deg",
+                mapper_loop_confirmation_rotation_deg);
 
     const nlohmann::json json = nlohmann::json::parse(text, nullptr, false);
     if (!json.is_discarded()) {
@@ -692,7 +792,8 @@ void VioConfig::load(const std::string& filename) {
         feature_exclusion_polygons_normalized = std::move(parsed_masks);
       }
 
-      const auto allowed_cams_it = root->find("config.vio_init_apriltag_allowed_cams");
+      const auto allowed_cams_it =
+          root->find("config.vio_init_apriltag_allowed_cams");
       if (allowed_cams_it != root->end()) {
         if (!allowed_cams_it->is_array()) {
           std::cerr << "config.vio_init_apriltag_allowed_cams must be an array"
@@ -714,6 +815,32 @@ void VioConfig::load(const std::string& filename) {
             std::abort();
           }
           vio_init_apriltag_allowed_cams.emplace_back(cam_id);
+        }
+      }
+
+      const auto allowed_ids_it = root->find("config.apriltag_allowed_ids");
+      if (allowed_ids_it != root->end()) {
+        if (!allowed_ids_it->is_array()) {
+          std::cerr << "config.apriltag_allowed_ids must be an array"
+                    << std::endl;
+          std::abort();
+        }
+        apriltag_allowed_ids.clear();
+        std::set<int> unique_ids;
+        for (size_t i = 0; i < allowed_ids_it->size(); ++i) {
+          if (!(*allowed_ids_it)[i].is_number_integer()) {
+            std::cerr << "config.apriltag_allowed_ids[" << i
+                      << "] must be an integer" << std::endl;
+            std::abort();
+          }
+          const int tag_id = (*allowed_ids_it)[i].get<int>();
+          if (tag_id < 0 || !unique_ids.insert(tag_id).second) {
+            std::cerr << "config.apriltag_allowed_ids must contain unique "
+                         "non-negative IDs"
+                      << std::endl;
+            std::abort();
+          }
+          apriltag_allowed_ids.emplace_back(tag_id);
         }
       }
 
@@ -743,8 +870,7 @@ void VioConfig::load(const std::string& filename) {
         }
       }
 
-      const auto canonical_ids_it =
-          root->find("config.apriltag_canonical_ids");
+      const auto canonical_ids_it = root->find("config.apriltag_canonical_ids");
       if (canonical_ids_it != root->end()) {
         if (!canonical_ids_it->is_array()) {
           std::cerr << "config.apriltag_canonical_ids must be an array"
@@ -806,8 +932,8 @@ void VioConfig::load(const std::string& filename) {
           if (cam.width <= 0 || cam.height <= 0 || !(cam.fx > 0.0) ||
               !(cam.fy > 0.0) || !std::isfinite(cam.cx) ||
               !std::isfinite(cam.cy) || !std::isfinite(cam.xi) ||
-              !std::isfinite(cam.alpha) || cam.xi < -1.0 ||
-              cam.xi > 1.0 || cam.alpha < 0.0 || cam.alpha > 1.0) {
+              !std::isfinite(cam.alpha) || cam.xi < -1.0 || cam.xi > 1.0 ||
+              cam.alpha < 0.0 || cam.alpha > 1.0) {
             std::cerr << "Invalid config.x3_remap_virtual_cameras[" << i
                       << "] values" << std::endl;
             std::abort();
@@ -840,14 +966,11 @@ void VioConfig::load(const std::string& filename) {
           std::abort();
         }
 
-        const double quaternion_norm =
-            std::sqrt(extrinsic.qx * extrinsic.qx +
-                      extrinsic.qy * extrinsic.qy +
-                      extrinsic.qz * extrinsic.qz +
-                      extrinsic.qw * extrinsic.qw);
+        const double quaternion_norm = std::sqrt(
+            extrinsic.qx * extrinsic.qx + extrinsic.qy * extrinsic.qy +
+            extrinsic.qz * extrinsic.qz + extrinsic.qw * extrinsic.qw);
         if (!std::isfinite(extrinsic.px) || !std::isfinite(extrinsic.py) ||
-            !std::isfinite(extrinsic.pz) ||
-            !std::isfinite(quaternion_norm) ||
+            !std::isfinite(extrinsic.pz) || !std::isfinite(quaternion_norm) ||
             std::abs(quaternion_norm - 1.0) > 1e-6) {
           std::cerr << "Invalid config.x3_mcap_T_imu_cam0 values; translation "
                        "must be finite and quaternion must have unit norm"
@@ -878,12 +1001,11 @@ void VioConfig::load(const std::string& filename) {
           std::abort();
         }
 
-        if (!std::isfinite(crop.src_width) ||
-            !std::isfinite(crop.src_height) ||
-            !std::isfinite(crop.dst_width) ||
-            !std::isfinite(crop.dst_height) || !(crop.src_width > 0.0) ||
-            !(crop.src_height > 0.0) || !(crop.dst_width > 0.0) ||
-            !(crop.dst_height > 0.0) || crop.dst_width > crop.src_width ||
+        if (!std::isfinite(crop.src_width) || !std::isfinite(crop.src_height) ||
+            !std::isfinite(crop.dst_width) || !std::isfinite(crop.dst_height) ||
+            !(crop.src_width > 0.0) || !(crop.src_height > 0.0) ||
+            !(crop.dst_width > 0.0) || !(crop.dst_height > 0.0) ||
+            crop.dst_width > crop.src_width ||
             crop.dst_height > crop.src_height) {
           std::cerr << "Invalid config.x3_mcap_calib_crop values; dimensions "
                        "must be finite and satisfy 0 < dst <= src"
@@ -963,9 +1085,8 @@ void VioConfig::load(const std::string& filename) {
   }
 
   if (!(vio_imu_consistency_std_px > 0.0) ||
-      !(vio_imu_consistency_chi2_thresh > 0.0) ||
-      vio_track_static_ema < 0.0 || vio_track_static_ema >= 1.0 ||
-      vio_track_min_static_weight < 0.0 ||
+      !(vio_imu_consistency_chi2_thresh > 0.0) || vio_track_static_ema < 0.0 ||
+      vio_track_static_ema >= 1.0 || vio_track_min_static_weight < 0.0 ||
       vio_track_min_static_weight > 1.0 ||
       vio_camera_reliability_min_inliers < 1 ||
       vio_camera_reliability_min_inlier_ratio < 0.0 ||
@@ -973,8 +1094,7 @@ void VioConfig::load(const std::string& filename) {
       vio_camera_reliability_min_coverage < 0.0 ||
       vio_camera_reliability_min_coverage > 1.0 ||
       vio_camera_reliability_enable_frames < 1 ||
-      vio_camera_reliability_disable_frames < 1 ||
-      vio_imu_coast_max_s < 0.0 ||
+      vio_camera_reliability_disable_frames < 1 || vio_imu_coast_max_s < 0.0 ||
       !(vio_visual_update_guard_max_translation_m > 0.0) ||
       !(vio_visual_update_guard_max_rotation_deg > 0.0) ||
       !(vio_visual_update_guard_max_gyro_bias_delta > 0.0) ||
@@ -985,8 +1105,8 @@ void VioConfig::load(const std::string& filename) {
 
   if (vio_init_algorithm != "legacy_buffered" &&
       vio_init_algorithm != "orb_style_mono_inertial") {
-    std::cerr << "Unsupported config.vio_init_algorithm "
-              << vio_init_algorithm << std::endl;
+    std::cerr << "Unsupported config.vio_init_algorithm " << vio_init_algorithm
+              << std::endl;
     std::abort();
   }
 
@@ -1024,8 +1144,7 @@ void VioConfig::load(const std::string& filename) {
     std::abort();
   }
 
-  if (vio_init_apriltag_enabled &&
-      vio_init_apriltag_family != "tag36h11") {
+  if (vio_init_apriltag_enabled && vio_init_apriltag_family != "tag36h11") {
     std::cerr << "Unsupported config.vio_init_apriltag_family "
               << vio_init_apriltag_family << std::endl;
     std::abort();
@@ -1051,9 +1170,17 @@ void VioConfig::load(const std::string& filename) {
               << std::endl;
     std::abort();
   }
+  if (vio_apriltag_localmap_online_registration_enabled &&
+      (vio_apriltag_localmap_registration_min_frames < 2 ||
+       !(vio_apriltag_localmap_registration_window_s > 0.0) ||
+       !(vio_apriltag_localmap_registration_cluster_radius_m > 0.0) ||
+       !(vio_apriltag_localmap_registration_max_rotation_deg > 0.0))) {
+    std::cerr << "Invalid online AprilTag localmap registration configuration"
+              << std::endl;
+    std::abort();
+  }
   if (apriltag_canonical_enabled &&
-      (apriltag_canonical_ids.size() > 2 ||
-       apriltag_canonical_min_frames < 1 ||
+      (apriltag_canonical_ids.size() > 2 || apriltag_canonical_min_frames < 1 ||
        !(apriltag_canonical_cluster_radius_m > 0.0) ||
        !(apriltag_canonical_second_max_initial_distance_m > 0.0) ||
        apriltag_canonical_lateral_deadband_m < 0.0 ||
@@ -1104,7 +1231,7 @@ void VioConfig::load(const std::string& filename) {
       !(mapper_apriltag_obs_std_dev > 0.0) ||
       mapper_apriltag_huber_thresh < 0.0 ||
       !(mapper_apriltag_joint_weight > 0.0) ||
-      mapper_apriltag_joint_huber_px < 0.0 ||
+      mapper_apriltag_joint_huber_px < 0.0 || !(mapper_prior_weight > 0.0) ||
       mapper_prior_huber_thresh < 0.0 ||
       !(mapper_bootstrap_chain_translation_std_m > 0.0) ||
       !(mapper_bootstrap_chain_rotation_std_deg > 0.0) ||
@@ -1113,9 +1240,43 @@ void VioConfig::load(const std::string& filename) {
       mapper_loop_rotation_gate_deg < 0.0 ||
       mapper_loop_translation_gate_deg < 0.0 ||
       mapper_loop_min_baseline_m < 0.0 ||
-      !(mapper_visual_seed_weight > 0.0 &&
-        mapper_visual_seed_weight <= 1.0)) {
+      !(mapper_visual_seed_weight > 0.0 && mapper_visual_seed_weight <= 1.0) ||
+      mapper_dynamic_track_min_evidence < 1 ||
+      mapper_dynamic_track_reject_ratio < 0.0 ||
+      mapper_dynamic_track_reject_ratio > 1.0 ||
+      mapper_dynamic_track_min_static_weight < 0.0 ||
+      mapper_dynamic_track_min_static_weight > 1.0 ||
+      mapper_dynamic_track_min_static_weight >
+          mapper_dynamic_track_reject_ratio ||
+      vio_mapper_export_min_static_weight < 0.0 ||
+      vio_mapper_export_min_static_weight > 1.0 ||
+      mapper_loop_min_time_separation_s < 0.0 ||
+      mapper_loop_pnp_min_inliers < 4 ||
+      mapper_loop_pnp_min_inlier_ratio <= 0.0 ||
+      mapper_loop_pnp_min_inlier_ratio > 1.0 ||
+      !(mapper_loop_pnp_reproj_threshold_px > 0.0) ||
+      mapper_loop_min_confirmed_keyframes < 1 ||
+      !(mapper_loop_confirmation_translation_m > 0.0) ||
+      !(mapper_loop_confirmation_rotation_deg > 0.0)) {
     std::cerr << "Invalid mapper AprilTag configuration" << std::endl;
+    std::abort();
+  }
+  if (mapper_bootstrap_prior_mode != "fixed_chain" &&
+      mapper_bootstrap_prior_mode != "covariance_chain") {
+    std::cerr << "Unsupported config.mapper_bootstrap_prior_mode "
+              << mapper_bootstrap_prior_mode << std::endl;
+    std::abort();
+  }
+  if (mapper_backend_mode != "legacy_full_ba" &&
+      mapper_backend_mode != "vio_pose_graph") {
+    std::cerr << "Unsupported config.mapper_backend_mode "
+              << mapper_backend_mode << std::endl;
+    std::abort();
+  }
+  if (vio_mapper_track_export_enabled && !vio_feature_localmap_enabled) {
+    std::cerr << "config.vio_mapper_track_export_enabled requires "
+                 "config.vio_feature_localmap_enabled"
+              << std::endl;
     std::abort();
   }
 }
@@ -1242,8 +1403,7 @@ void serialize(Archive& ar, basalt::VioConfig& config) {
   ar(CEREAL_NVP(config.apriltag_canonical_ids));
   ar(CEREAL_NVP(config.apriltag_canonical_min_frames));
   ar(CEREAL_NVP(config.apriltag_canonical_cluster_radius_m));
-  ar(CEREAL_NVP(
-      config.apriltag_canonical_second_max_initial_distance_m));
+  ar(CEREAL_NVP(config.apriltag_canonical_second_max_initial_distance_m));
   ar(CEREAL_NVP(config.apriltag_canonical_lateral_deadband_m));
   ar(CEREAL_NVP(config.apriltag_canonical_max_position_error_m));
   ar(CEREAL_NVP(config.vio_no_overlap_reference_cam));

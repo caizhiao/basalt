@@ -56,6 +56,10 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 #include <opencv2/calib3d.hpp>
 
+#include <opengv/absolute_pose/CentralAbsoluteAdapter.hpp>
+#include <opengv/sac/Ransac.hpp>
+#include <opengv/sac_problems/absolute_pose/AbsolutePoseSacProblem.hpp>
+
 #include <tbb/enumerable_thread_specific.h>
 #include <tbb/task_arena.h>
 
@@ -237,8 +241,7 @@ Sophus::SE3d robustApriltagWorldPose(
     return observation->observed_perimeter_px /
            std::max(0.25, observation->init_reproj_rmse_px);
   };
-  const auto* seed = *std::max_element(
-      observations.begin(), observations.end(),
+  const auto* seed = *std::max_element(observations.begin(), observations.end(),
       [&](const auto* lhs, const auto* rhs) {
         return quality(lhs) < quality(rhs);
       });
@@ -255,8 +258,8 @@ Sophus::SE3d robustApriltagWorldPose(
           frame_poses.at(observation->t_ns).getPose() *
           calib.T_i_c.at(observation->cam_id) * observation->T_c_tag;
       const Sophus::Vector6d delta = (estimate.inverse() * candidate).log();
-      const double normalized = std::hypot(
-          delta.head<3>().norm() / kTranslationHuberM,
+      const double normalized =
+          std::hypot(delta.head<3>().norm() / kTranslationHuberM,
           delta.tail<3>().norm() / kRotationHuberRad);
       const double robust_weight = normalized > 1.0 ? 1.0 / normalized : 1.0;
       const double observation_weight = quality(observation) * robust_weight;
@@ -272,8 +275,7 @@ Sophus::SE3d robustApriltagWorldPose(
 }
 
 template <int N>
-bool covarianceToInformation(
-    const Eigen::Matrix<double, N, N>& covariance,
+bool covarianceToInformation(const Eigen::Matrix<double, N, N>& covariance,
     Eigen::Matrix<double, N, N>& information,
     double& max_information_eigenvalue) {
   information.setIdentity();
@@ -297,8 +299,8 @@ bool covarianceToInformation(
     return false;
   }
 
-  information =
-      solver.eigenvectors() * solver.eigenvalues().cwiseInverse().asDiagonal() *
+  information = solver.eigenvectors() *
+                solver.eigenvalues().cwiseInverse().asDiagonal() *
       solver.eigenvectors().transpose();
   information = 0.5 * (information + information.transpose());
   if (!information.allFinite()) {
@@ -318,6 +320,66 @@ double percentile(const std::vector<double>& sorted_values, double fraction) {
   const size_t upper = static_cast<size_t>(std::ceil(position));
   const double alpha = position - static_cast<double>(lower);
   return sorted_values[lower] * (1.0 - alpha) + sorted_values[upper] * alpha;
+}
+
+bool validInformationMatrix(const Sophus::Matrix6d& information,
+                            double* log_determinant = nullptr) {
+  const Sophus::Matrix6d symmetric =
+      0.5 * (information + information.transpose());
+  if (!symmetric.allFinite()) return false;
+  Eigen::SelfAdjointEigenSolver<Sophus::Matrix6d> solver(symmetric);
+  if (solver.info() != Eigen::Success || !solver.eigenvalues().allFinite() ||
+      !(solver.eigenvalues().minCoeff() > 0.0)) {
+    return false;
+  }
+  if (log_determinant) {
+    *log_determinant = solver.eigenvalues().array().log().sum();
+  }
+  return true;
+}
+
+bool reverseRelPoseFactor(const RelPoseFactor& input, RelPoseFactor& output) {
+  if (!validInformationMatrix(input.cov_inv)) return false;
+
+  Eigen::LDLT<Sophus::Matrix6d> covariance_solver(input.cov_inv);
+  if (covariance_solver.info() != Eigen::Success) return false;
+  const Sophus::Matrix6d covariance =
+      covariance_solver.solve(Sophus::Matrix6d::Identity());
+  if (!covariance.allFinite()) return false;
+
+  // relPoseError uses the decoupled SE(3) logarithm. Compute the local
+  // inversion Jacobian in that exact convention instead of assuming the
+  // standard coupled SE(3) adjoint convention.
+  constexpr double kEpsilon = 1e-7;
+  Sophus::Matrix6d inversion_jacobian;
+  const Sophus::SE3d inverse_measurement = input.T_i_j.inverse();
+  for (size_t column = 0; column < POSE_SIZE; ++column) {
+    Sophus::Vector6d delta = Sophus::Vector6d::Zero();
+    delta[column] = kEpsilon;
+    const Sophus::SE3d estimate_plus = Sophus::se3_expd(-delta) * input.T_i_j;
+    const Sophus::SE3d estimate_minus = Sophus::se3_expd(delta) * input.T_i_j;
+    const Sophus::Vector6d residual_plus =
+        Sophus::se3_logd(inverse_measurement * estimate_plus);
+    const Sophus::Vector6d residual_minus =
+        Sophus::se3_logd(inverse_measurement * estimate_minus);
+    inversion_jacobian.col(column) =
+        (residual_plus - residual_minus) / (2.0 * kEpsilon);
+  }
+
+  Sophus::Matrix6d reversed_covariance =
+      inversion_jacobian * covariance * inversion_jacobian.transpose();
+  reversed_covariance =
+      0.5 * (reversed_covariance + reversed_covariance.transpose());
+  if (!reversed_covariance.allFinite()) return false;
+  Eigen::LDLT<Sophus::Matrix6d> information_solver(reversed_covariance);
+  if (information_solver.info() != Eigen::Success) return false;
+
+  output.t_i_ns = input.t_j_ns;
+  output.t_j_ns = input.t_i_ns;
+  output.T_i_j = inverse_measurement;
+  output.cov_inv = information_solver.solve(Sophus::Matrix6d::Identity());
+  output.cov_inv = 0.5 * (output.cov_inv + output.cov_inv.transpose());
+  return validInformationMatrix(output.cov_inv);
 }
 
 }  // namespace
@@ -487,14 +549,12 @@ bool NfrMapper::extractNonlinearFactors(MargData& m) {
     rpf.cov_inv.setIdentity();
     if (!config.mapper_no_factor_weights) {
       covariance_valid = covarianceToInformation<2>(
-          cov_new.block<2, 2>(4, 4), rpf.cov_inv,
-          max_information_eigenvalue);
+          cov_new.block<2, 2>(4, 4), rpf.cov_inv, max_information_eigenvalue);
     }
 
     if (m.use_imu) {
       if (!covariance_valid) ++roll_pitch_covariance_fallbacks;
-      factor_information_max_eigenvalues.push_back(
-          max_information_eigenvalue);
+      factor_information_max_eigenvalues.push_back(max_information_eigenvalue);
       roll_pitch_factors.emplace_back(rpf);
     }
   }
@@ -544,8 +604,7 @@ bool NfrMapper::extractNonlinearFactors(MargData& m) {
 }
 
 void NfrMapper::printFactorCovarianceStats() const {
-  std::vector<double> sorted_eigenvalues =
-      factor_information_max_eigenvalues;
+  std::vector<double> sorted_eigenvalues = factor_information_max_eigenvalues;
   std::sort(sorted_eigenvalues.begin(), sorted_eigenvalues.end());
 
   std::cout << "Mapper factor covariance stats: priors "
@@ -558,9 +617,552 @@ void NfrMapper::printFactorCovarianceStats() const {
             << " information_max_eigenvalue_p50 "
             << percentile(sorted_eigenvalues, 0.50) << " p95 "
             << percentile(sorted_eigenvalues, 0.95) << " max "
-            << (sorted_eigenvalues.empty() ? 0.0
-                                           : sorted_eigenvalues.back())
+            << (sorted_eigenvalues.empty() ? 0.0 : sorted_eigenvalues.back())
             << std::endl;
+}
+
+void NfrMapper::captureMotionPriorPoses() {
+  motion_prior_poses = frame_poses;
+  motion_prior_frame_rank.clear();
+  motion_prior_frame_rank.reserve(motion_prior_poses.size());
+  size_t rank = 0;
+  for (const auto& [t_ns, unused_pose] : motion_prior_poses) {
+    (void)unused_pose;
+    motion_prior_frame_rank.emplace(t_ns, rank++);
+  }
+}
+
+MapperPriorChainStats NfrMapper::replaceWithTemporalChainFactors() {
+  MapperPriorChainStats stats;
+  if (!original_rel_pose_factors_captured) {
+    original_rel_pose_factors = rel_pose_factors;
+    original_rel_pose_factors_captured = true;
+  }
+  stats.original_factor_count = original_rel_pose_factors.size();
+  if (frame_poses.size() < 2) {
+    prior_chain_stats = stats;
+    return stats;
+  }
+
+  Eigen::aligned_vector<RelPoseFactor> chain;
+  chain.reserve(frame_poses.size() - 1);
+  const double translation_information =
+      1.0 / (config.mapper_bootstrap_chain_translation_std_m *
+             config.mapper_bootstrap_chain_translation_std_m);
+  const double rotation_std_rad =
+      config.mapper_bootstrap_chain_rotation_std_deg * M_PI / 180.0;
+  const double rotation_information =
+      1.0 / (rotation_std_rad * rotation_std_rad);
+
+  auto previous = frame_poses.begin();
+  for (auto current = std::next(previous); current != frame_poses.end();
+       ++current, ++previous) {
+    std::optional<RelPoseFactor> selected;
+    double selected_score = -std::numeric_limits<double>::infinity();
+    bool selected_reversed = false;
+
+    if (config.mapper_bootstrap_prior_mode == "covariance_chain") {
+      for (const RelPoseFactor& candidate : original_rel_pose_factors) {
+        RelPoseFactor oriented;
+        bool reversed = false;
+        if (candidate.t_i_ns == previous->first &&
+            candidate.t_j_ns == current->first) {
+          oriented = candidate;
+        } else if (candidate.t_i_ns == current->first &&
+                   candidate.t_j_ns == previous->first) {
+          if (!reverseRelPoseFactor(candidate, oriented)) continue;
+          reversed = true;
+        } else {
+          continue;
+        }
+
+        double score = 0.0;
+        if (!validInformationMatrix(oriented.cov_inv, &score)) continue;
+        if (!selected || score > selected_score) {
+          selected = std::move(oriented);
+          selected_score = score;
+          selected_reversed = reversed;
+        }
+      }
+    }
+
+    if (selected) {
+      chain.emplace_back(std::move(*selected));
+      ++stats.covariance_factor_count;
+      if (selected_reversed) ++stats.reversed_factor_count;
+    } else {
+      RelPoseFactor factor;
+      factor.t_i_ns = previous->first;
+      factor.t_j_ns = current->first;
+      factor.T_i_j =
+          previous->second.getPose().inverse() * current->second.getPose();
+      factor.cov_inv.setZero();
+      factor.cov_inv.diagonal().head<3>().setConstant(translation_information);
+      factor.cov_inv.diagonal().tail<3>().setConstant(rotation_information);
+      chain.emplace_back(std::move(factor));
+      ++stats.fallback_factor_count;
+    }
+  }
+
+  rel_pose_factors = std::move(chain);
+  stats.chain_factor_count = rel_pose_factors.size();
+  prior_chain_stats = stats;
+  std::cout << "Mapper prior graph: mode " << config.mapper_bootstrap_prior_mode
+            << " original " << stats.original_factor_count << " chain "
+            << stats.chain_factor_count << " covariance "
+            << stats.covariance_factor_count << " reversed "
+            << stats.reversed_factor_count << " fallback "
+            << stats.fallback_factor_count << std::endl;
+  return stats;
+}
+
+void NfrMapper::addVioMapperTrackPacket(const VioMapperTrackPacket& packet) {
+  if (packet.version != kVioMapperTracksFormatVersion) {
+    throw std::runtime_error("unsupported VIO mapper track packet version");
+  }
+  ++vio_pose_graph_stats.packet_count;
+  for (const VioMapperTrack& track : packet.tracks) {
+    if (track.export_id < 0 || !track.p_c_host.allFinite() ||
+        track.observations.empty()) {
+      throw std::runtime_error("invalid VIO mapper track packet content");
+    }
+    if (!vio_mapper_tracks.emplace(track.export_id, track).second) {
+      throw std::runtime_error("duplicate VIO mapper track id " +
+                               std::to_string(track.export_id));
+    }
+    ++vio_pose_graph_stats.track_count;
+    vio_pose_graph_stats.observation_count += track.observations.size();
+  }
+}
+
+void NfrMapper::installFrozenVioMap() {
+  feature_corners.clear();
+  feature_matches.clear();
+  feature_tracks.clear();
+  vio_feature_track_ids.clear();
+  lmdb = LandmarkDatabase<Scalar>();
+  hash_bow_database.reset(new HashBow<256>(config.mapper_bow_num_bits));
+
+  size_t skipped_tracks = 0;
+  size_t installed_observations = 0;
+  for (const auto& [track_id, track] : vio_mapper_tracks) {
+    const auto host_pose = frame_poses.find(track.host_tcid.frame_id);
+    if (host_pose == frame_poses.end() ||
+        track.host_tcid.cam_id >= calib.T_i_c.size() ||
+        track_id > std::numeric_limits<int>::max()) {
+      ++skipped_tracks;
+      continue;
+    }
+
+    FeatureTrack feature_track;
+    for (const VioMapperTrackObservation& observation : track.observations) {
+      if (frame_poses.count(observation.tcid.frame_id) == 0 ||
+          observation.tcid.cam_id >= calib.intrinsics.size() ||
+          !observation.point_px.allFinite()) {
+        continue;
+      }
+      KeypointsData& keypoints = feature_corners[observation.tcid];
+      const FeatureId feature_id =
+          static_cast<FeatureId>(keypoints.corners.size());
+      keypoints.corners.emplace_back(observation.point_px);
+      keypoints.corner_angles.emplace_back(0.0);
+      keypoints.corner_descriptors.emplace_back(observation.descriptor);
+      vio_feature_track_ids[observation.tcid].emplace_back(track_id);
+      feature_track.emplace(observation.tcid, feature_id);
+    }
+    if (feature_track.size() < 2) {
+      ++skipped_tracks;
+      continue;
+    }
+
+    Eigen::Vector4d p_c_host_h;
+    p_c_host_h << track.p_c_host, 1.0;
+    Keypoint<Scalar> landmark;
+    landmark.host_kf_id = track.host_tcid;
+    landmark.direction = StereographicParam<double>::project(p_c_host_h);
+    landmark.inv_dist = 1.0 / track.p_c_host.norm();
+    landmark.static_weight = track.static_weight;
+    lmdb.addLandmark(track_id, landmark);
+    feature_tracks.emplace(track_id, feature_track);
+    for (const auto& [tcid, feature_id] : feature_track) {
+      KeypointObservation<Scalar> observation;
+      observation.kpt_id = static_cast<int>(track_id);
+      observation.pos = feature_corners.at(tcid).corners.at(feature_id);
+      lmdb.addObservation(tcid, observation);
+      ++installed_observations;
+    }
+  }
+
+  for (auto& [tcid, keypoints] : feature_corners) {
+    std::vector<bool> success;
+    calib.intrinsics.at(tcid.cam_id)
+        .unproject(keypoints.corners, keypoints.corners_3d, success);
+    hash_bow_database->compute_bow(keypoints.corner_descriptors,
+                                   keypoints.hashes, keypoints.bow_vector);
+    hash_bow_database->add_to_database(tcid, keypoints.bow_vector);
+  }
+  vio_pose_graph_stats.indexed_frames = feature_corners.size();
+  std::cout << "VIO frozen map: tracks " << lmdb.numLandmarks()
+            << " observations " << installed_observations << " frames "
+            << feature_corners.size() << " skipped_tracks " << skipped_tracks
+            << std::endl;
+}
+
+VioPoseGraphStats NfrMapper::buildVioLoopClosureFactors() {
+  struct Proposal {
+    TimeCamId source;
+    TimeCamId target;
+    Sophus::SE3d T_source_target;
+    Sophus::SE3d world_correction;
+    size_t inliers = 0;
+    double inlier_ratio = 0.0;
+    double mean_static_weight = 1.0;
+
+    EIGEN_MAKE_ALIGNED_OPERATOR_NEW
+  };
+
+  std::vector<TimeCamId> keys;
+  keys.reserve(feature_corners.size());
+  for (const auto& [tcid, unused] : feature_corners) {
+    (void)unused;
+    keys.emplace_back(tcid);
+  }
+  std::sort(keys.begin(), keys.end());
+
+  std::set<std::pair<TimeCamId, TimeCamId>> candidates;
+  if (config.mapper_loop_closure_enabled) {
+    for (const TimeCamId& tcid : keys) {
+      std::vector<std::pair<TimeCamId, double>> results;
+      hash_bow_database->querry_database(feature_corners.at(tcid).bow_vector,
+                                         config.mapper_num_frames_to_match,
+                                         results, &tcid.frame_id);
+      for (const auto& [other, score] : results) {
+        if (other.frame_id == tcid.frame_id ||
+            score <= config.mapper_frames_to_match_threshold ||
+            std::abs(other.frame_id - tcid.frame_id) <
+                config.mapper_loop_min_time_separation_s * 1e9) {
+          continue;
+        }
+        candidates.emplace(std::min(tcid, other), std::max(tcid, other));
+      }
+    }
+  }
+  vio_pose_graph_stats.candidate_pairs = candidates.size();
+
+  Eigen::aligned_vector<Proposal> proposals;
+  for (const auto& [source, target] : candidates) {
+    const KeypointsData& source_features = feature_corners.at(source);
+    const KeypointsData& target_features = feature_corners.at(target);
+    MatchData matches;
+    matchDescriptors(source_features.corner_descriptors,
+                     target_features.corner_descriptors, matches.matches,
+                     config.mapper_max_hamming_distance,
+                     config.mapper_second_best_test_ratio);
+    if (matches.matches.size() <
+        static_cast<size_t>(config.mapper_loop_pnp_min_inliers)) {
+      continue;
+    }
+    ++vio_pose_graph_stats.pnp_attempts;
+
+    opengv::bearingVectors_t bearings;
+    opengv::points_t points;
+    std::vector<double> angular_gates;
+    std::vector<double> static_weights;
+    for (const auto& [source_feature_id, target_feature_id] : matches.matches) {
+      const auto source_ids = vio_feature_track_ids.find(source);
+      if (source_ids == vio_feature_track_ids.end() || source_feature_id < 0 ||
+          target_feature_id < 0 ||
+          static_cast<size_t>(source_feature_id) >= source_ids->second.size() ||
+          static_cast<size_t>(target_feature_id) >=
+              target_features.corners_3d.size()) {
+        continue;
+      }
+      const TrackId track_id = source_ids->second[source_feature_id];
+      const auto track_it = vio_mapper_tracks.find(track_id);
+      if (track_it == vio_mapper_tracks.end()) continue;
+      const VioMapperTrack& track = track_it->second;
+      const auto host_pose = frame_poses.find(track.host_tcid.frame_id);
+      if (host_pose == frame_poses.end() ||
+          track.host_tcid.cam_id >= calib.T_i_c.size()) {
+        continue;
+      }
+
+      // T_world_imu(host) * T_imu_camera(host) * p_camera(host).
+      const Eigen::Vector3d p_w = host_pose->second.getPose() *
+                                  calib.T_i_c[track.host_tcid.cam_id] *
+                                  track.p_c_host;
+      const Eigen::Vector3d p_source =
+          frame_poses.at(source.frame_id).getPose().inverse() * p_w;
+      Eigen::Vector3d bearing =
+          target_features.corners_3d[target_feature_id].head<3>();
+      if (!p_source.allFinite() || !bearing.allFinite() ||
+          bearing.norm() <= 1e-12) {
+        continue;
+      }
+      bearing.normalize();
+      points.emplace_back(p_source);
+      bearings.emplace_back(bearing);
+      static_weights.emplace_back(track.static_weight);
+
+      for (size_t axis = 0; axis < 2; ++axis) {
+        Eigen::Vector2d offset = target_features.corners[target_feature_id];
+        offset[axis] += config.mapper_loop_pnp_reproj_threshold_px;
+        Eigen::Vector4d offset_h;
+        if (!calib.intrinsics[target.cam_id].unproject(offset, offset_h))
+          continue;
+        Eigen::Vector3d offset_bearing = offset_h.head<3>();
+        if (!offset_bearing.allFinite() || offset_bearing.norm() <= 1e-12)
+          continue;
+        offset_bearing.normalize();
+        angular_gates.emplace_back(
+            std::acos(std::clamp(bearing.dot(offset_bearing), -1.0, 1.0)));
+      }
+    }
+    if (bearings.size() <
+        static_cast<size_t>(config.mapper_loop_pnp_min_inliers)) {
+      continue;
+    }
+
+    opengv::absolute_pose::CentralAbsoluteAdapter adapter(bearings, points);
+    using SacProblem =
+        opengv::sac_problems::absolute_pose::AbsolutePoseSacProblem;
+    opengv::sac::Ransac<SacProblem> ransac;
+    ransac.sac_model_ =
+        std::make_shared<SacProblem>(adapter, SacProblem::KNEIP);
+    double angular_gate = 1e-4;
+    if (!angular_gates.empty()) {
+      const auto middle = angular_gates.begin() + angular_gates.size() / 2;
+      std::nth_element(angular_gates.begin(), middle, angular_gates.end());
+      angular_gate = std::max(*middle, 1e-6);
+    }
+    ransac.threshold_ = 1.0 - std::cos(angular_gate);
+    ransac.max_iterations_ = 100;
+    if (!ransac.computeModel()) continue;
+    const double inlier_ratio = static_cast<double>(ransac.inliers_.size()) /
+                                static_cast<double>(bearings.size());
+    if (ransac.inliers_.size() <
+            static_cast<size_t>(config.mapper_loop_pnp_min_inliers) ||
+        inlier_ratio < config.mapper_loop_pnp_min_inlier_ratio ||
+        !ransac.model_coefficients_.allFinite()) {
+      continue;
+    }
+
+    // opengv returns T_target_camera. Here the PnP target coordinate system is
+    // the source IMU frame, hence T_source_target_imu =
+    // T_source_target_camera * inverse(T_target_imu_target_camera).
+    const Sophus::SE3d T_source_target_camera(
+        ransac.model_coefficients_.topLeftCorner<3, 3>(),
+        ransac.model_coefficients_.topRightCorner<3, 1>());
+    Proposal proposal;
+    proposal.source = source;
+    proposal.target = target;
+    proposal.T_source_target =
+        T_source_target_camera * calib.T_i_c[target.cam_id].inverse();
+    proposal.world_correction =
+        frame_poses.at(source.frame_id).getPose() * proposal.T_source_target *
+        frame_poses.at(target.frame_id).getPose().inverse();
+    proposal.inliers = ransac.inliers_.size();
+    proposal.inlier_ratio = inlier_ratio;
+    double static_sum = 0.0;
+    for (const int inlier : ransac.inliers_) {
+      if (inlier >= 0 && static_cast<size_t>(inlier) < static_weights.size())
+        static_sum += static_weights[inlier];
+    }
+    proposal.mean_static_weight =
+        static_sum / std::max<size_t>(1, proposal.inliers);
+    proposals.emplace_back(std::move(proposal));
+    ++vio_pose_graph_stats.pnp_accepted;
+  }
+
+  std::map<std::pair<int64_t, int64_t>, Proposal> best_by_frame_pair;
+  for (const Proposal& proposal : proposals) {
+    const auto key =
+        std::make_pair(proposal.source.frame_id, proposal.target.frame_id);
+    const auto existing = best_by_frame_pair.find(key);
+    if (existing == best_by_frame_pair.end() ||
+        std::tie(proposal.inliers, proposal.inlier_ratio) >
+            std::tie(existing->second.inliers, existing->second.inlier_ratio)) {
+      best_by_frame_pair.insert_or_assign(key, proposal);
+    }
+  }
+
+  Eigen::aligned_vector<Proposal> unique_proposals;
+  for (const auto& [unused, proposal] : best_by_frame_pair) {
+    (void)unused;
+    unique_proposals.emplace_back(proposal);
+  }
+  std::map<int64_t, size_t> frame_rank;
+  size_t rank = 0;
+  for (const auto& [t_ns, unused] : frame_poses) {
+    (void)unused;
+    frame_rank.emplace(t_ns, rank++);
+  }
+  const size_t confirmation_window =
+      static_cast<size_t>(std::max(config.mapper_temporal_match_neighbors,
+                                   config.mapper_loop_min_confirmed_keyframes));
+  const double confirmation_rotation_rad =
+      config.mapper_loop_confirmation_rotation_deg * M_PI / 180.0;
+  std::vector<bool> confirmed(unique_proposals.size(), false);
+  for (size_t i = 0; i < unique_proposals.size(); ++i) {
+    std::set<int64_t> source_frames;
+    std::set<int64_t> target_frames;
+    for (size_t j = 0; j < unique_proposals.size(); ++j) {
+      const size_t source_delta = static_cast<size_t>(
+          std::abs(static_cast<int64_t>(
+                       frame_rank.at(unique_proposals[i].source.frame_id)) -
+                   static_cast<int64_t>(
+                       frame_rank.at(unique_proposals[j].source.frame_id))));
+      const size_t target_delta = static_cast<size_t>(
+          std::abs(static_cast<int64_t>(
+                       frame_rank.at(unique_proposals[i].target.frame_id)) -
+                   static_cast<int64_t>(
+                       frame_rank.at(unique_proposals[j].target.frame_id))));
+      if (source_delta > confirmation_window ||
+          target_delta > confirmation_window)
+        continue;
+      const Sophus::SE3d delta =
+          unique_proposals[i].world_correction.inverse() *
+          unique_proposals[j].world_correction;
+      if (delta.translation().norm() >
+              config.mapper_loop_confirmation_translation_m ||
+          delta.so3().log().norm() > confirmation_rotation_rad)
+        continue;
+      source_frames.emplace(unique_proposals[j].source.frame_id);
+      target_frames.emplace(unique_proposals[j].target.frame_id);
+    }
+    confirmed[i] =
+        source_frames.size() >=
+            static_cast<size_t>(config.mapper_loop_min_confirmed_keyframes) &&
+        target_frames.size() >=
+            static_cast<size_t>(config.mapper_loop_min_confirmed_keyframes);
+  }
+
+  const double translation_std =
+      std::max(config.mapper_bootstrap_chain_translation_std_m,
+               0.5 * config.mapper_loop_confirmation_translation_m);
+  const double rotation_std =
+      std::max(config.mapper_bootstrap_chain_rotation_std_deg * M_PI / 180.0,
+               0.5 * confirmation_rotation_rad);
+  for (size_t i = 0; i < unique_proposals.size(); ++i) {
+    if (!confirmed[i]) {
+      ++vio_pose_graph_stats.unconfirmed_proposals;
+      continue;
+    }
+    const Proposal& proposal = unique_proposals[i];
+    RelPoseFactor factor;
+    factor.t_i_ns = proposal.source.frame_id;
+    factor.t_j_ns = proposal.target.frame_id;
+    factor.T_i_j = proposal.T_source_target;
+    factor.cov_inv.setZero();
+    const double static_scale =
+        std::clamp(proposal.mean_static_weight, 0.25, 1.0);
+    factor.cov_inv.diagonal().head<3>().setConstant(
+        static_scale / (translation_std * translation_std));
+    factor.cov_inv.diagonal().tail<3>().setConstant(
+        static_scale / (rotation_std * rotation_std));
+    rel_pose_factors.emplace_back(std::move(factor));
+    ++vio_pose_graph_stats.loop_factor_count;
+  }
+
+  std::cout << "VIO pose graph loops: candidates "
+            << vio_pose_graph_stats.candidate_pairs << " pnp_attempts "
+            << vio_pose_graph_stats.pnp_attempts << " pnp_accepted "
+            << vio_pose_graph_stats.pnp_accepted << " unconfirmed "
+            << vio_pose_graph_stats.unconfirmed_proposals << " factors "
+            << vio_pose_graph_stats.loop_factor_count << std::endl;
+  return vio_pose_graph_stats;
+}
+
+MapperTrackStaticScore NfrMapper::evaluateTrackStaticConsistency(
+    const FeatureTrack& observations) const {
+  MapperTrackStaticScore score;
+  if (!config.mapper_dynamic_track_filter_enabled ||
+      motion_prior_poses.empty()) {
+    return score;
+  }
+
+  std::map<size_t, std::vector<FeatureTrack::const_iterator>> by_camera;
+  for (auto it = observations.begin(); it != observations.end(); ++it) {
+    if (motion_prior_poses.count(it->first.frame_id) == 0 ||
+        feature_corners.count(it->first) == 0) {
+      continue;
+    }
+    by_camera[it->first.cam_id].push_back(it);
+  }
+
+  const double minimum_baseline = 0.25 * config.mapper_min_triangulation_dist;
+  for (const auto& [cam_id, camera_observations] : by_camera) {
+    if (cam_id >= calib.T_i_c.size()) continue;
+    for (size_t first_index = 0; first_index < camera_observations.size();
+         ++first_index) {
+      const auto first = camera_observations[first_index];
+      const auto first_rank =
+          motion_prior_frame_rank.find(first->first.frame_id);
+      if (first_rank == motion_prior_frame_rank.end()) continue;
+      for (size_t second_index = first_index + 1;
+           second_index < camera_observations.size(); ++second_index) {
+        const auto second = camera_observations[second_index];
+        const auto second_rank =
+            motion_prior_frame_rank.find(second->first.frame_id);
+        if (second_rank == motion_prior_frame_rank.end()) continue;
+        if (second_rank->second - first_rank->second >
+            static_cast<size_t>(config.mapper_temporal_match_neighbors)) {
+          break;
+        }
+
+        const KeypointsData& first_keypoints = feature_corners.at(first->first);
+        const KeypointsData& second_keypoints =
+            feature_corners.at(second->first);
+        if (first->second < 0 || second->second < 0 ||
+            static_cast<size_t>(first->second) >=
+                first_keypoints.corners_3d.size() ||
+            static_cast<size_t>(second->second) >=
+                second_keypoints.corners_3d.size()) {
+          continue;
+        }
+        const Eigen::Vector4d& bearing_first =
+            first_keypoints.corners_3d[first->second];
+        const Eigen::Vector4d& bearing_second =
+            second_keypoints.corners_3d[second->second];
+        if (!bearing_first.allFinite() || !bearing_second.allFinite()) {
+          continue;
+        }
+
+        const Sophus::SE3d T_w_c1 =
+            motion_prior_poses.at(first->first.frame_id).getPose() *
+            calib.T_i_c[cam_id];
+        const Sophus::SE3d T_w_c2 =
+            motion_prior_poses.at(second->first.frame_id).getPose() *
+            calib.T_i_c[cam_id];
+        const Sophus::SE3d T_c1_c2 = T_w_c1.inverse() * T_w_c2;
+        if (T_c1_c2.translation().norm() < minimum_baseline) continue;
+
+        Eigen::Matrix4d essential;
+        computeEssential(T_c1_c2, essential);
+        const double residual =
+            std::abs(bearing_first.transpose() * essential * bearing_second);
+        ++score.evidence_count;
+        if (residual <= config.mapper_pose_guided_epipolar_threshold) {
+          ++score.consistent_count;
+        }
+      }
+    }
+  }
+
+  score.sufficient_evidence =
+      score.evidence_count >=
+      static_cast<size_t>(config.mapper_dynamic_track_min_evidence);
+  if (!score.sufficient_evidence) return score;
+
+  const double ratio = static_cast<double>(score.consistent_count) /
+                       static_cast<double>(score.evidence_count);
+  score.rejected = ratio < config.mapper_dynamic_track_reject_ratio;
+  score.static_weight =
+      score.rejected
+          ? 0.0
+          : std::clamp(ratio, config.mapper_dynamic_track_min_static_weight,
+                       1.0);
+  return score;
 }
 
 void NfrMapper::optimize(
@@ -573,8 +1175,10 @@ void NfrMapper::optimize(
     int num_iterations, const MapperOptimizationOptions& options,
     const std::function<void(int)>& accepted_step_callback) {
   const double original_obs_std_dev = this->obs_std_dev;
-  this->obs_std_dev =
-      original_obs_std_dev / std::sqrt(std::max(1e-12, options.visual_weight));
+  if (options.use_visual) {
+    this->obs_std_dev = original_obs_std_dev /
+                        std::sqrt(std::max(1e-12, options.visual_weight));
+  }
   AbsOrderMap aom;
 
   for (const auto& kv : frame_poses) {
@@ -592,10 +1196,12 @@ void NfrMapper::optimize(
   for (int iter = 0; iter < num_iterations; iter++) {
     auto t1 = std::chrono::high_resolution_clock::now();
 
-    double rld_error;
+    double rld_error = 0.0;
     Eigen::aligned_vector<RelLinData> rld_vec;
+    if (options.use_visual) {
     linearizeHelper(rld_vec, lmdb.getObservations(), rld_error);
     logMapperMemory("after visual linearization");
+    }
 
     //      SparseHashAccumulator<double> accum;
     //      accum.reset(aom.total_size);
@@ -611,8 +1217,7 @@ void NfrMapper::optimize(
     //      }
 
     MapperLinearizeAbsReduce<SparseHashAccumulator<double>> lopt(
-        aom, &frame_poses, options.prior_weight,
-        options.prior_huber_thresh);
+        aom, &frame_poses, options.prior_weight, options.prior_huber_thresh);
     tbb::blocked_range<Eigen::aligned_vector<RelLinData>::const_iterator> range(
         rld_vec.begin(), rld_vec.end());
     tbb::blocked_range<Eigen::aligned_vector<RollPitchFactor>::const_iterator>
@@ -623,13 +1228,22 @@ void NfrMapper::optimize(
     const int linearization_threads =
         std::min(4, tbb::this_task_arena::max_concurrency());
     tbb::task_arena linearization_arena(linearization_threads);
+    if (options.use_visual) {
     linearization_arena.execute([&]() { tbb::parallel_reduce(range, lopt); });
+    }
 
     if (config.mapper_use_factors) {
       linearization_arena.execute(
           [&]() { tbb::parallel_reduce(range1, lopt); });
       linearization_arena.execute(
           [&]() { tbb::parallel_reduce(range2, lopt); });
+    }
+
+    if (options.anchor_first_pose && !frame_poses.empty()) {
+      const int anchor_idx =
+          aom.abs_order_map.at(frame_poses.begin()->first).first;
+      lopt.accum.template addH<POSE_SIZE, POSE_SIZE>(
+          anchor_idx, anchor_idx, 1e12 * Sophus::Matrix6d::Identity());
     }
 
     double apriltag_error = 0.0;
@@ -644,9 +1258,8 @@ void NfrMapper::optimize(
         const int pose_idx = aom.abs_order_map.at(observation.t_ns).first;
         const auto tag_order_it = apriltag_order.find(observation.tag_id);
         const bool tag_variable = tag_order_it != apriltag_order.end();
-        const int tag_idx = tag_variable
-                                ? static_cast<int>(tag_order_it->second)
-                                : -1;
+        const int tag_idx =
+            tag_variable ? static_cast<int>(tag_order_it->second) : -1;
 
         std::array<Eigen::Vector2d, 4> residuals;
         std::array<Eigen::Matrix<double, 2, POSE_SIZE>, 4> J_poses;
@@ -673,15 +1286,12 @@ void NfrMapper::optimize(
                   : config.mapper_apriltag_huber_thresh;
           apriltag_error +=
               options.apriltag_weight *
-              robustApriltagError(
-                  residuals[corner], config.mapper_apriltag_obs_std_dev,
+              robustApriltagError(residuals[corner],
+                                  config.mapper_apriltag_obs_std_dev,
                   tag_huber_thresh, &sqrt_weight);
-          const double group_sqrt_weight =
-              std::sqrt(options.apriltag_weight);
-          const auto J_pose =
-              group_sqrt_weight * sqrt_weight * J_poses[corner];
-          const auto J_tag =
-              group_sqrt_weight * sqrt_weight * J_tags[corner];
+          const double group_sqrt_weight = std::sqrt(options.apriltag_weight);
+          const auto J_pose = group_sqrt_weight * sqrt_weight * J_poses[corner];
+          const auto J_tag = group_sqrt_weight * sqrt_weight * J_tags[corner];
           const Eigen::Vector2d residual =
               group_sqrt_weight * sqrt_weight * residuals[corner];
           lopt.accum.template addH<POSE_SIZE, POSE_SIZE>(
@@ -695,8 +1305,8 @@ void NfrMapper::optimize(
                 tag_idx, pose_idx, J_tag.transpose() * J_pose);
             lopt.accum.template addH<POSE_SIZE, POSE_SIZE>(
                 tag_idx, tag_idx, J_tag.transpose() * J_tag);
-            lopt.accum.template addB<POSE_SIZE>(
-                tag_idx, J_tag.transpose() * residual);
+            lopt.accum.template addB<POSE_SIZE>(tag_idx,
+                                                J_tag.transpose() * residual);
           }
           ++apriltag_used;
         }
@@ -753,7 +1363,7 @@ void NfrMapper::optimize(
                                      tag_kv.second.T_w_tag);
         }
 
-        // Update points
+        if (options.use_visual) {
         tbb::blocked_range<size_t> keys_range(0, rld_vec.size());
         auto update_points_func = [&](const tbb::blocked_range<size_t>& r) {
           for (size_t i = r.begin(); i != r.end(); ++i) {
@@ -762,16 +1372,16 @@ void NfrMapper::optimize(
           }
         };
         tbb::parallel_for(keys_range, update_points_func);
+        }
 
         double after_update_vision_error = 0;
         double after_apriltag_error = 0;
         double after_rel_error = 0;
         double after_roll_pitch_error = 0;
 
-        computeError(after_update_vision_error);
+        if (options.use_visual) computeError(after_update_vision_error);
         after_apriltag_error = computeApriltagError(
-            nullptr, options.apriltag_weight,
-            options.apriltag_huber_thresh_px);
+            nullptr, options.apriltag_weight, options.apriltag_huber_thresh_px);
         if (config.mapper_use_factors) {
           computeRelPose(after_rel_error, options.prior_weight,
                          options.prior_huber_thresh);
@@ -844,7 +1454,7 @@ void NfrMapper::optimize(
                                    tag_kv.second.T_w_tag);
       }
 
-      // Update points
+      if (options.use_visual) {
       tbb::blocked_range<size_t> keys_range(0, rld_vec.size());
       auto update_points_func = [&](const tbb::blocked_range<size_t>& r) {
         for (size_t i = r.begin(); i != r.end(); ++i) {
@@ -853,6 +1463,7 @@ void NfrMapper::optimize(
         }
       };
       tbb::parallel_for(keys_range, update_points_func);
+      }
       if (accepted_step_callback) accepted_step_callback(iter);
     }
 
@@ -892,14 +1503,12 @@ void NfrMapper::computeRelPose(double& rel_error, double weight,
     const Sophus::SE3d& pose_i = frame_poses.at(rpf.t_i_ns).getPose();
     const Sophus::SE3d& pose_j = frame_poses.at(rpf.t_j_ns).getPose();
 
-    const Sophus::Vector6d res =
-        relPoseError(rpf.T_i_j, pose_i, pose_j);
+    const Sophus::Vector6d res = relPoseError(rpf.T_i_j, pose_i, pose_j);
     const double squared_error = res.transpose() * rpf.cov_inv * res;
     const double norm = std::sqrt(std::max(0.0, squared_error));
     rel_error +=
         weight * (huber_thresh > 0.0 && norm > huber_thresh
-                      ? 2.0 * huber_thresh * norm -
-                            huber_thresh * huber_thresh
+                      ? 2.0 * huber_thresh * norm - huber_thresh * huber_thresh
                       : squared_error);
   }
 }
@@ -916,8 +1525,7 @@ void NfrMapper::computeRollPitch(double& roll_pitch_error, double weight,
     const double norm = std::sqrt(std::max(0.0, squared_error));
     roll_pitch_error +=
         weight * (huber_thresh > 0.0 && norm > huber_thresh
-                      ? 2.0 * huber_thresh * norm -
-                            huber_thresh * huber_thresh
+                      ? 2.0 * huber_thresh * norm - huber_thresh * huber_thresh
                       : squared_error);
   }
 }
@@ -933,8 +1541,8 @@ bool NfrMapper::acceptCanonicalApriltagObservation(
     const MapperApriltagObservation& observation) {
   if (!config.apriltag_canonical_enabled) return true;
   if (std::find(config.apriltag_canonical_ids.begin(),
-                config.apriltag_canonical_ids.end(), observation.tag_id) ==
-      config.apriltag_canonical_ids.end()) {
+                config.apriltag_canonical_ids.end(),
+                observation.tag_id) == config.apriltag_canonical_ids.end()) {
     ++apriltag_canonical_rejected_id_count;
     return false;
   }
@@ -946,12 +1554,11 @@ bool NfrMapper::acceptCanonicalApriltagObservation(
     ++apriltag_canonical_rejected_missing_pose_count;
     return false;
   }
-  const Sophus::SE3d T_w_tag_candidate =
-      frame_it->second.getPose() * calib.T_i_c[observation.cam_id] *
+  const Sophus::SE3d T_w_tag_candidate = frame_it->second.getPose() *
+                                         calib.T_i_c[observation.cam_id] *
       observation.T_c_tag;
-  if ((T_w_tag_candidate.translation() -
-       canonical_it->second.translation()).norm() >
-      config.apriltag_canonical_max_position_error_m) {
+  if ((T_w_tag_candidate.translation() - canonical_it->second.translation())
+          .norm() > config.apriltag_canonical_max_position_error_m) {
     ++apriltag_canonical_rejected_position_count;
     return false;
   }
@@ -962,12 +1569,14 @@ void NfrMapper::reset_apriltag_detection() {
   apriltag_observations.clear();
   apriltag_states.clear();
   apriltag_unmapped_detection_count = 0;
+  apriltag_filtered_id_count = 0;
   apriltag_canonical_rejected_id_count = 0;
   apriltag_canonical_rejected_missing_pose_count = 0;
   apriltag_canonical_rejected_position_count = 0;
 }
 
-void NfrMapper::add_apriltag_detections(int64_t t_ns, size_t cam_id,
+void NfrMapper::add_apriltag_detections(
+    int64_t t_ns, size_t cam_id,
     const std::vector<ApriltagDetection>& detections) {
   if (!config.mapper_apriltag_enabled || frame_poses.count(t_ns) == 0 ||
       cam_id >= calib.intrinsics.size() || cam_id >= calib.T_i_c.size()) {
@@ -982,9 +1591,12 @@ void NfrMapper::add_apriltag_detections(int64_t t_ns, size_t cam_id,
     }
 
   for (const auto& detection : detections) {
+      if (!config.isApriltagIdAllowed(detection.id)) {
+        ++apriltag_filtered_id_count;
+        continue;
+      }
       const std::optional<double> tag_size_m = apriltagSizeForId(
-          config.apriltag_sizes_m, detection.id,
-          config.mapper_apriltag_size_m);
+        config.apriltag_sizes_m, detection.id, config.mapper_apriltag_size_m);
       if (!tag_size_m) {
         ++apriltag_unmapped_detection_count;
         continue;
@@ -1070,7 +1682,8 @@ void NfrMapper::finalize_apriltag_detection() {
 
   std::cout << "AprilTag mapper streaming detection: accepted "
             << apriltag_observations.size() << " unmapped "
-            << apriltag_unmapped_detection_count << " active_tags "
+            << apriltag_unmapped_detection_count << " filtered "
+            << apriltag_filtered_id_count << " active_tags "
             << apriltag_states.size() << " canonical_rejected_id "
             << apriltag_canonical_rejected_id_count
             << " canonical_rejected_missing_pose "
@@ -1090,6 +1703,7 @@ void NfrMapper::detect_apriltags() {
     std::vector<MapperApriltagObservation> observations;
     size_t raw = 0;
     size_t unmapped = 0;
+    size_t filtered = 0;
     size_t rejected = 0;
   };
   std::vector<Job> jobs;
@@ -1132,8 +1746,12 @@ void NfrMapper::detect_apriltags() {
             detector.detectTagQuads(*image, detections);
             results[i].raw = detections.size();
             for (const auto& detection : detections) {
-              const std::optional<double> tag_size_m = apriltagSizeForId(
-                  config.apriltag_sizes_m, detection.id,
+              if (!config.isApriltagIdAllowed(detection.id)) {
+                ++results[i].filtered;
+                continue;
+              }
+              const std::optional<double> tag_size_m =
+                  apriltagSizeForId(config.apriltag_sizes_m, detection.id,
                   config.mapper_apriltag_size_m);
               if (!tag_size_m) {
                 ++results[i].unmapped;
@@ -1146,9 +1764,9 @@ void NfrMapper::detect_apriltags() {
               obs.tag_size_m = *tag_size_m;
               obs.corners_px = detection.corners;
               obs.observed_perimeter_px = detection.observed_perimeter;
-              if (!estimateApriltagPose(
-                      calib, job.cam_id, obs.tag_size_m,
-                      obs.corners_px, obs.T_c_tag, obs.init_reproj_rmse_px) ||
+              if (!estimateApriltagPose(calib, job.cam_id, obs.tag_size_m,
+                                        obs.corners_px, obs.T_c_tag,
+                                        obs.init_reproj_rmse_px) ||
                   (config.mapper_apriltag_init_max_reproj_error_px > 0.0 &&
                    obs.init_reproj_rmse_px >
                        config.mapper_apriltag_init_max_reproj_error_px)) {
@@ -1167,12 +1785,13 @@ void NfrMapper::detect_apriltags() {
   } else {
     work();
   }
-  size_t raw = 0, unmapped = 0, rejected = 0;
+  size_t raw = 0, unmapped = 0, filtered = 0, rejected = 0;
   apriltag_unmapped_detection_count = 0;
   std::vector<size_t> per_camera(calib.intrinsics.size(), 0);
   for (auto& result : results) {
     raw += result.raw;
     unmapped += result.unmapped;
+    filtered += result.filtered;
     rejected += result.rejected;
     for (auto& obs : result.observations) {
       if (!acceptCanonicalApriltagObservation(obs)) {
@@ -1244,21 +1863,23 @@ void NfrMapper::detect_apriltags() {
     apriltag_states.emplace(tag_kv.first, std::move(state));
   }
   apriltag_unmapped_detection_count = unmapped;
+  apriltag_filtered_id_count = filtered;
   const double elapsed = std::chrono::duration_cast<std::chrono::microseconds>(
                              std::chrono::high_resolution_clock::now() - start)
                              .count() *
                          1e-6;
   std::cout << "AprilTag mapper detection: jobs " << jobs.size() << " raw "
             << raw << " accepted " << apriltag_observations.size()
-            << " unmapped " << unmapped << " rejected " << rejected << " active_tags "
-            << apriltag_states.size() << " time " << elapsed << "s";
+            << " unmapped " << unmapped << " filtered " << filtered
+            << " rejected " << rejected
+            << " active_tags " << apriltag_states.size() << " time " << elapsed
+            << "s";
   for (size_t cam = 0; cam < per_camera.size(); ++cam)
     std::cout << " cam" << cam << "=" << per_camera[cam];
   std::cout << std::endl;
 }
 
-double NfrMapper::computeApriltagError(size_t* used_observations,
-                                        double weight,
+double NfrMapper::computeApriltagError(size_t* used_observations, double weight,
                                         double huber_thresh_px) const {
   if (used_observations) *used_observations = 0;
   if (!config.mapper_apriltag_enabled || apriltag_states.empty()) return 0.0;
@@ -1283,11 +1904,11 @@ double NfrMapper::computeApriltagError(size_t* used_observations,
     }
     if (!valid) continue;
     for (const auto& residual : residuals) {
-      const double tag_huber_thresh =
-          huber_thresh_px >= 0.0 ? huber_thresh_px
+      const double tag_huber_thresh = huber_thresh_px >= 0.0
+                                          ? huber_thresh_px
                                  : config.mapper_apriltag_huber_thresh;
-      error += weight * robustApriltagError(
-                            residual, config.mapper_apriltag_obs_std_dev,
+      error += weight * robustApriltagError(residual,
+                                            config.mapper_apriltag_obs_std_dev,
                             tag_huber_thresh);
       if (used_observations) ++*used_observations;
     }
@@ -1582,8 +2203,7 @@ void NfrMapper::match_all() {
             << std::endl;
 }
 
-MapperMatchStats NfrMapper::match_temporal_pose_guided(
-    int temporal_neighbors) {
+MapperMatchStats NfrMapper::match_temporal_pose_guided(int temporal_neighbors) {
   MapperMatchStats stats;
   std::map<size_t, std::vector<TimeCamId>> frames_by_camera;
   for (const auto& [tcid, unused_keypoints] : feature_corners) {
@@ -1643,8 +2263,8 @@ MapperMatchStats NfrMapper::match_temporal_pose_guided(
 
   std::cout << "Pose-guided temporal matching: candidates "
             << stats.candidate_pairs << " accepted " << stats.accepted_pairs
-            << " descriptor_matches " << stats.descriptor_matches
-            << " inliers " << stats.inlier_matches << " pose_rejected "
+            << " descriptor_matches " << stats.descriptor_matches << " inliers "
+            << stats.inlier_matches << " pose_rejected "
             << stats.pose_gate_rejected_pairs << std::endl;
   return stats;
 }
@@ -1663,8 +2283,7 @@ MapperMatchStats NfrMapper::match_all_pose_guided() {
     size_t j;
   };
   tbb::concurrent_vector<MatchPair> candidates;
-  tbb::parallel_for(
-      tbb::blocked_range<size_t>(0, keys.size()),
+  tbb::parallel_for(tbb::blocked_range<size_t>(0, keys.size()),
       [&](const tbb::blocked_range<size_t>& range) {
         for (size_t i = range.begin(); i != range.end(); ++i) {
           std::vector<std::pair<TimeCamId, double>> results;
@@ -1680,9 +2299,10 @@ MapperMatchStats NfrMapper::match_all_pose_guided() {
               continue;
             size_t first = i;
             size_t second = other_it->second;
-            if (keys[second] < keys[first]) std::swap(first, second);
-            if (feature_matches.count(std::make_pair(keys[first], keys[second]))
-                != 0)
+                          if (keys[second] < keys[first])
+                            std::swap(first, second);
+                          if (feature_matches.count(std::make_pair(
+                                  keys[first], keys[second])) != 0)
               continue;
             candidates.push_back({first, second});
           }
@@ -1732,11 +2352,9 @@ MapperMatchStats NfrMapper::match_all_pose_guided() {
                             config.mapper_min_matches, md);
           if (md.inliers.empty()) continue;
 
-          const Sophus::SE3d T_w_c1 =
-              frame_poses.at(id1.frame_id).getPose() *
+          const Sophus::SE3d T_w_c1 = frame_poses.at(id1.frame_id).getPose() *
               calib.T_i_c.at(id1.cam_id);
-          const Sophus::SE3d T_w_c2 =
-              frame_poses.at(id2.frame_id).getPose() *
+          const Sophus::SE3d T_w_c2 = frame_poses.at(id2.frame_id).getPose() *
               calib.T_i_c.at(id2.cam_id);
           const Sophus::SE3d predicted = T_w_c1.inverse() * T_w_c2;
           const double rotation_error =
@@ -1744,10 +2362,11 @@ MapperMatchStats NfrMapper::match_all_pose_guided() {
           bool pose_consistent = rotation_error <= rotation_gate_rad;
 
           const double baseline = predicted.translation().norm();
-          if (pose_consistent && baseline >= config.mapper_loop_min_baseline_m &&
+          if (pose_consistent &&
+              baseline >= config.mapper_loop_min_baseline_m &&
               md.T_i_j.translation().norm() > 1e-9) {
-            const double cosine = std::clamp(
-                std::abs(predicted.translation().normalized().dot(
+            const double cosine =
+                std::clamp(std::abs(predicted.translation().normalized().dot(
                     md.T_i_j.translation().normalized())),
                 0.0, 1.0);
             pose_consistent = std::acos(cosine) <= translation_gate_rad;
@@ -1763,9 +2382,9 @@ MapperMatchStats NfrMapper::match_all_pose_guided() {
             pose_filtered.matches = md.inliers;
             Eigen::Matrix4d essential;
             computeEssential(predicted, essential);
-            findInliersEssential(
-                f1, f2, essential,
-                config.mapper_pose_guided_epipolar_threshold, pose_filtered);
+            findInliersEssential(f1, f2, essential,
+                                 config.mapper_pose_guided_epipolar_threshold,
+                                 pose_filtered);
             md.inliers = std::move(pose_filtered.inliers);
           }
           if (static_cast<int>(md.inliers.size()) < config.mapper_min_matches) {
@@ -1794,14 +2413,14 @@ MapperMatchStats NfrMapper::match_all_pose_guided() {
   std::cout << "Pose-guided BoW matching: candidates " << stats.candidate_pairs
             << " accepted " << stats.accepted_pairs << " descriptor_matches "
             << stats.descriptor_matches << " inliers " << stats.inlier_matches
-            << " pose_rejected " << stats.pose_gate_rejected_pairs
-            << std::endl;
+            << " pose_rejected " << stats.pose_gate_rejected_pairs << std::endl;
   return stats;
 }
 
 void NfrMapper::reset_tracks_and_landmarks() {
   feature_tracks.clear();
   lmdb = LandmarkDatabase<Scalar>();
+  dynamic_track_stats = {};
 }
 
 void NfrMapper::build_tracks() {
@@ -1835,9 +2454,26 @@ void NfrMapper::setup_opt() {
                                       config.mapper_min_triangulation_dist;
   size_t rejected_geometry = 0;
   size_t rejected_reprojection = 0;
+  dynamic_track_stats = {};
 
   for (const auto& [track_id, observations] : feature_tracks) {
     if (observations.size() < 2) continue;
+
+    const MapperTrackStaticScore static_score =
+        evaluateTrackStaticConsistency(observations);
+    if (config.mapper_dynamic_track_filter_enabled) {
+      ++dynamic_track_stats.evaluated;
+      if (!static_score.sufficient_evidence) {
+        ++dynamic_track_stats.insufficient;
+      } else if (static_score.rejected) {
+        ++dynamic_track_stats.rejected;
+        continue;
+      } else if (static_score.static_weight < 1.0) {
+        ++dynamic_track_stats.weighted;
+      } else {
+        ++dynamic_track_stats.static_tracks;
+      }
+    }
 
     auto best_host = observations.end();
     auto best_other = observations.end();
@@ -1881,30 +2517,25 @@ void NfrMapper::setup_opt() {
       continue;
     }
 
-    const Sophus::SE3d T_w_h =
-        frame_poses.at(tcid_h.frame_id).getPose() *
+    const Sophus::SE3d T_w_h = frame_poses.at(tcid_h.frame_id).getPose() *
         calib.T_i_c.at(tcid_h.cam_id);
-    const Sophus::SE3d T_w_o =
-        frame_poses.at(tcid_o.frame_id).getPose() *
+    const Sophus::SE3d T_w_o = frame_poses.at(tcid_o.frame_id).getPose() *
         calib.T_i_c.at(tcid_o.cam_id);
-    const Eigen::Vector4d triangulated =
-        triangulate(bearing_h.head<3>(), bearing_o.head<3>(),
-                    T_w_h.inverse() * T_w_o);
+    const Eigen::Vector4d triangulated = triangulate(
+        bearing_h.head<3>(), bearing_o.head<3>(), T_w_h.inverse() * T_w_o);
     if (!triangulated.array().isFinite().all() || triangulated[3] <= 0.0 ||
         triangulated[3] > 2.0) {
       ++rejected_geometry;
       continue;
     }
 
-    const Eigen::Vector3d p_h =
-        triangulated.head<3>() / triangulated[3];
+    const Eigen::Vector3d p_h = triangulated.head<3>() / triangulated[3];
     const Eigen::Vector3d p_w = T_w_h * p_h;
     std::vector<double> reprojection_errors;
     reprojection_errors.reserve(observations.size());
     for (const auto& [tcid, feature_id] : observations) {
       const Sophus::SE3d T_w_c =
-          frame_poses.at(tcid.frame_id).getPose() *
-          calib.T_i_c.at(tcid.cam_id);
+          frame_poses.at(tcid.frame_id).getPose() * calib.T_i_c.at(tcid.cam_id);
       const Eigen::Vector3d p_c = T_w_c.inverse() * p_w;
       Eigen::Vector4d p_c_h;
       p_c_h << p_c, 1.0;
@@ -1930,9 +2561,9 @@ void NfrMapper::setup_opt() {
 
     Keypoint<Scalar> landmark;
     landmark.host_kf_id = tcid_h;
-    landmark.direction =
-        StereographicParam<double>::project(triangulated);
+    landmark.direction = StereographicParam<double>::project(triangulated);
     landmark.inv_dist = triangulated[3];
+    landmark.static_weight = static_score.static_weight;
     lmdb.addLandmark(track_id, landmark);
     for (const auto& [tcid, feature_id] : observations) {
       KeypointObservation<Scalar> observation;
@@ -1944,8 +2575,15 @@ void NfrMapper::setup_opt() {
 
   std::cout << "Mapper triangulation: landmarks " << lmdb.numLandmarks()
             << " rejected_geometry " << rejected_geometry
-            << " rejected_reprojection " << rejected_reprojection
-            << std::endl;
+            << " rejected_reprojection " << rejected_reprojection << std::endl;
+  if (config.mapper_dynamic_track_filter_enabled) {
+    std::cout << "Mapper dynamic track filter: evaluated "
+              << dynamic_track_stats.evaluated << " insufficient "
+              << dynamic_track_stats.insufficient << " rejected "
+              << dynamic_track_stats.rejected << " weighted "
+              << dynamic_track_stats.weighted << " static "
+              << dynamic_track_stats.static_tracks << std::endl;
+  }
 }
 
 }  // namespace basalt

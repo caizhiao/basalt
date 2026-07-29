@@ -139,6 +139,45 @@ for relative_path in "${REQUIRED_FILES[@]}"; do
   fi
 done
 
+echo "Validating the packaged default room profile..."
+python3 - "${PACKAGE_ROOT}/data/x3_dual_no_overlap_vio_config.json" <<'PY'
+import json
+import sys
+from pathlib import Path
+
+config_path = Path(sys.argv[1])
+document = json.loads(config_path.read_text(encoding="utf-8"))
+root = document.get("value0", document)
+expected = {
+    "config.vio_init_apriltag_size_m": 0.256,
+    "config.mapper_apriltag_size_m": 0.256,
+    "config.apriltag_allowed_ids": [],
+    "config.vio_init_apriltag_allowed_cams": [0, 1],
+    "config.mapper_apriltag_allowed_cams": [0, 1],
+    "config.vio_apriltag_localmap_online_registration_enabled": True,
+    "config.vio_apriltag_localmap_registration_min_frames": 5,
+    "config.vio_apriltag_localmap_registration_window_s": 1.0,
+    "config.vio_apriltag_localmap_registration_cluster_radius_m": 0.15,
+    "config.vio_apriltag_localmap_registration_max_rotation_deg": 10.0,
+    "config.apriltag_canonical_enabled": False,
+    "config.vio_feature_localmap_enabled": True,
+    "config.vio_mapper_track_export_enabled": True,
+    "config.mapper_backend_mode": "vio_pose_graph",
+}
+errors = []
+for key, expected_value in expected.items():
+    actual_value = root.get(key, "<missing>")
+    if actual_value != expected_value:
+        errors.append(
+            f"{key}: expected {expected_value!r}, got {actual_value!r}"
+        )
+if errors:
+    raise SystemExit(
+        "Packaged default room profile is invalid:\n  " + "\n  ".join(errors)
+    )
+print(f"Validated packaged default room profile: {config_path}")
+PY
+
 ELF_FILES=(
   "${PACKAGE_ROOT}/bin/basalt_x3_export"
   "${PACKAGE_ROOT}/bin/basalt_apriltag_cache"
@@ -233,6 +272,12 @@ Run the complete dual-MCAP headless pipeline:
 
     python3 scripts/run_x3_mcap_dual_pipeline.py \
       --dataset-path /path/to/recording.mcap
+
+The bundled default configuration is the 25.6 cm room profile. Both cameras
+contribute AprilTag observations, and there is no Tag ID allowlist. A newly
+observed Tag is added to the VIO local map only after five geometrically
+consistent observations within one second; a single-frame detection is not
+enough to register it.
 
 Inspect the completed alignment independently:
 

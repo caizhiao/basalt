@@ -90,6 +90,7 @@ struct VioConfig {
   VioConfig();
   void load(const std::string& filename);
   void save(const std::string& filename);
+  bool isApriltagIdAllowed(int tag_id) const;
 
   std::string optical_flow_type;
   std::string optical_flow_rig_mode;
@@ -196,6 +197,8 @@ struct VioConfig {
   double vio_init_apriltag_size_m;
   // Runtime-only per-ID sizes loaded by the executable; not serialized.
   ApriltagSizeMap apriltag_sizes_m;
+  // Empty preserves the legacy behavior of accepting every non-negative ID.
+  std::vector<int> apriltag_allowed_ids;
   int vio_init_apriltag_min_frames;
   int vio_init_apriltag_min_obs_per_tag;
   double vio_init_apriltag_max_reproj_error_px;
@@ -208,6 +211,11 @@ struct VioConfig {
   double vio_apriltag_localmap_huber_thresh;
   double vio_apriltag_localmap_max_reproj_error_px;
   double vio_apriltag_localmap_max_pnp_rmse_px;
+  bool vio_apriltag_localmap_online_registration_enabled;
+  int vio_apriltag_localmap_registration_min_frames;
+  double vio_apriltag_localmap_registration_window_s;
+  double vio_apriltag_localmap_registration_cluster_radius_m;
+  double vio_apriltag_localmap_registration_max_rotation_deg;
   // Optional scene-level identity guard. The pipeline resolves the two
   // canonical IDs before VIO starts; VIO fixes their world poses and rejects
   // later same-ID detections whose inferred center is too far away.
@@ -220,6 +228,10 @@ struct VioConfig {
   double apriltag_canonical_max_position_error_m;
   // Runtime feature extraction used by feature-only marg-data output.
   bool vio_mapper_feature_output_enabled;
+  // Export VIO-vetted, host-camera landmark tracks for the lightweight
+  // Mapper. The sidecar is deliberately separate from MargData serialization.
+  bool vio_mapper_track_export_enabled;
+  double vio_mapper_export_min_static_weight;
   bool vio_feature_localmap_enabled;
   // Keep descriptor LocalMap constraints in the online VIO prior, but exclude
   // them from the prior exported to Mapper by default.
@@ -294,7 +306,9 @@ struct VioConfig {
   bool mapper_apriltag_bootstrap_enabled;
   double mapper_apriltag_joint_weight;
   double mapper_apriltag_joint_huber_px;
+  double mapper_prior_weight;
   double mapper_prior_huber_thresh;
+  std::string mapper_bootstrap_prior_mode;
   double mapper_bootstrap_chain_translation_std_m;
   double mapper_bootstrap_chain_rotation_std_deg;
   int mapper_temporal_match_neighbors;
@@ -303,6 +317,21 @@ struct VioConfig {
   double mapper_loop_translation_gate_deg;
   double mapper_loop_min_baseline_m;
   double mapper_visual_seed_weight;
+  bool mapper_dynamic_track_filter_enabled;
+  int mapper_dynamic_track_min_evidence;
+  double mapper_dynamic_track_reject_ratio;
+  double mapper_dynamic_track_min_static_weight;
+  // legacy_full_ba preserves the original Mapper. vio_pose_graph freezes VIO
+  // landmarks and optimizes poses/tags only.
+  std::string mapper_backend_mode;
+  bool mapper_loop_closure_enabled;
+  double mapper_loop_min_time_separation_s;
+  int mapper_loop_pnp_min_inliers;
+  double mapper_loop_pnp_min_inlier_ratio;
+  double mapper_loop_pnp_reproj_threshold_px;
+  int mapper_loop_min_confirmed_keyframes;
+  double mapper_loop_confirmation_translation_m;
+  double mapper_loop_confirmation_rotation_deg;
 
   std::vector<X3VirtualDsCameraConfig> x3_remap_virtual_cameras;
   X3McapImuCam0Config x3_mcap_T_imu_cam0;

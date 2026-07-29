@@ -50,6 +50,7 @@ enum class MargDataImageEncoding {
 struct MargDataSaverOptions {
   MargDataImageEncoding image_encoding = MargDataImageEncoding::RawCereal;
   int jpeg_quality = 95;
+  bool save_vio_mapper_tracks = false;
 };
 
 class MargDataSaver {
@@ -73,6 +74,7 @@ class MargDataSaver {
 
 OpticalFlowResult::Ptr loadOpticalFlowResult(const std::string& path);
 MapperFeatureFrame::Ptr loadMapperFeatureFrame(const std::string& path);
+VioMapperTrackPacket::Ptr loadVioMapperTrackPacket(const std::string& path);
 
 class MargDataLoader {
  public:

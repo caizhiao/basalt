@@ -89,11 +89,25 @@ struct MapperApriltagState {
 
 struct MapperOptimizationOptions {
   double visual_weight = 1.0;
+  bool use_visual = true;
+  bool anchor_first_pose = false;
   double apriltag_weight = 1.0;
   double apriltag_huber_thresh_px = -1.0;
   double prior_weight = 1.0;
   double prior_huber_thresh = 0.0;
   int fixed_apriltag_id = -1;
+};
+
+struct VioPoseGraphStats {
+  size_t packet_count = 0;
+  size_t track_count = 0;
+  size_t observation_count = 0;
+  size_t indexed_frames = 0;
+  size_t candidate_pairs = 0;
+  size_t pnp_attempts = 0;
+  size_t pnp_accepted = 0;
+  size_t unconfirmed_proposals = 0;
+  size_t loop_factor_count = 0;
 };
 
 struct MapperMatchStats {
@@ -102,6 +116,30 @@ struct MapperMatchStats {
   size_t accepted_pairs = 0;
   size_t inlier_matches = 0;
   size_t pose_gate_rejected_pairs = 0;
+};
+
+struct MapperPriorChainStats {
+  size_t original_factor_count = 0;
+  size_t chain_factor_count = 0;
+  size_t covariance_factor_count = 0;
+  size_t reversed_factor_count = 0;
+  size_t fallback_factor_count = 0;
+};
+
+struct MapperTrackStaticScore {
+  size_t evidence_count = 0;
+  size_t consistent_count = 0;
+  double static_weight = 1.0;
+  bool sufficient_evidence = false;
+  bool rejected = false;
+};
+
+struct MapperDynamicTrackStats {
+  size_t evaluated = 0;
+  size_t insufficient = 0;
+  size_t rejected = 0;
+  size_t weighted = 0;
+  size_t static_tracks = 0;
 };
 
 class NfrMapper : public ScBundleAdjustmentBase<double> {
@@ -251,12 +289,25 @@ class NfrMapper : public ScBundleAdjustmentBase<double> {
 
   void printFactorCovarianceStats() const;
 
-  void optimize(
-      int num_iterations = 10,
+  void captureMotionPriorPoses();
+
+  MapperPriorChainStats replaceWithTemporalChainFactors();
+
+  void addVioMapperTrackPacket(const VioMapperTrackPacket& packet);
+
+  // Builds the descriptor index and a MapperMap-compatible frozen landmark
+  // database. Landmark coordinates remain in their VIO host camera frame.
+  void installFrozenVioMap();
+
+  VioPoseGraphStats buildVioLoopClosureFactors();
+
+  MapperTrackStaticScore evaluateTrackStaticConsistency(
+      const FeatureTrack& observations) const;
+
+  void optimize(int num_iterations = 10,
       const std::function<void(int)>& accepted_step_callback = {});
 
-  void optimize(
-      int num_iterations, const MapperOptimizationOptions& options,
+  void optimize(int num_iterations, const MapperOptimizationOptions& options,
       const std::function<void(int)>& accepted_step_callback = {});
 
   Eigen::aligned_map<int64_t, PoseStateWithLin<Scalar>>& getFramePoses();
@@ -293,8 +344,8 @@ class NfrMapper : public ScBundleAdjustmentBase<double> {
 
   void finalize_apriltag_detection();
 
-  double computeApriltagError(
-      size_t* used_observations = nullptr, double weight = 1.0,
+  double computeApriltagError(size_t* used_observations = nullptr,
+                              double weight = 1.0,
       double huber_thresh_px = -1.0) const;
 
   // Feature matching and inlier filtering for stereo pairs with known pose
@@ -316,6 +367,13 @@ class NfrMapper : public ScBundleAdjustmentBase<double> {
 
   Eigen::aligned_vector<RollPitchFactor> roll_pitch_factors;
   Eigen::aligned_vector<RelPoseFactor> rel_pose_factors;
+  Eigen::aligned_vector<RelPoseFactor> original_rel_pose_factors;
+  Eigen::aligned_map<int64_t, PoseStateWithLin<Scalar>> motion_prior_poses;
+  std::unordered_map<int64_t, size_t> motion_prior_frame_rank;
+  bool original_rel_pose_factors_captured = false;
+  MapperPriorChainStats prior_chain_stats;
+  MapperDynamicTrackStats dynamic_track_stats;
+  VioPoseGraphStats vio_pose_graph_stats;
   size_t marg_factor_priors_seen = 0;
   size_t marg_factor_rank_rejected = 0;
   size_t roll_pitch_covariance_fallbacks = 0;
@@ -329,11 +387,14 @@ class NfrMapper : public ScBundleAdjustmentBase<double> {
   Matches feature_matches;
 
   FeatureTracks feature_tracks;
+  std::map<TimeCamId, std::vector<TrackId>> vio_feature_track_ids;
+  Eigen::aligned_map<int64_t, VioMapperTrack> vio_mapper_tracks;
 
   bool retain_raw_matches = true;
 
   Eigen::aligned_vector<MapperApriltagObservation> apriltag_observations;
   size_t apriltag_unmapped_detection_count = 0;
+  size_t apriltag_filtered_id_count = 0;
   Eigen::aligned_map<int, MapperApriltagState> apriltag_states;
   Eigen::aligned_map<int, Sophus::SE3d> apriltag_canonical_poses;
   size_t apriltag_canonical_rejected_id_count = 0;

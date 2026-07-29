@@ -8,6 +8,7 @@
 #include <iostream>
 #include <limits>
 #include <numeric>
+#include <set>
 #include <sstream>
 #include <stdexcept>
 #include <unordered_map>
@@ -205,6 +206,45 @@ WorldCornerMap commonTags(const WorldCornerMap& values,
   WorldCornerMap result;
   for (const auto& [tag_id, corners] : values) {
     if (reference.count(tag_id) != 0) result.emplace(tag_id, corners);
+  }
+  return result;
+}
+
+nlohmann::json observationSummaryJson(
+    const Eigen::aligned_vector<MapperApriltagObservation>& observations) {
+  struct Summary {
+    int64_t first_t_ns = std::numeric_limits<int64_t>::max();
+    int64_t last_t_ns = std::numeric_limits<int64_t>::min();
+    std::set<int64_t> frames;
+    std::map<size_t, size_t> camera_counts;
+    size_t observation_count = 0;
+  };
+  std::map<int, Summary> by_tag;
+  for (const auto& observation : observations) {
+    Summary& summary = by_tag[observation.tag_id];
+    summary.first_t_ns = std::min(summary.first_t_ns, observation.t_ns);
+    summary.last_t_ns = std::max(summary.last_t_ns, observation.t_ns);
+    summary.frames.insert(observation.t_ns);
+    ++summary.camera_counts[observation.cam_id];
+    ++summary.observation_count;
+  }
+
+  nlohmann::json result = nlohmann::json::array();
+  for (const auto& [tag_id, summary] : by_tag) {
+    const double span_s =
+        static_cast<double>(summary.last_t_ns - summary.first_t_ns) * 1e-9;
+    nlohmann::json cameras = nlohmann::json::array();
+    for (const auto& [cam_id, count] : summary.camera_counts) {
+      cameras.push_back({{"cam_id", cam_id}, {"observation_count", count}});
+    }
+    result.push_back({{"tag_id", tag_id},
+                      {"first_t_ns", summary.first_t_ns},
+                      {"last_t_ns", summary.last_t_ns},
+                      {"time_span_s", span_s},
+                      {"long_range_revisit", span_s >= 30.0},
+                      {"frame_count", summary.frames.size()},
+                      {"observation_count", summary.observation_count},
+                      {"by_camera", std::move(cameras)}});
   }
   return result;
 }
@@ -509,6 +549,7 @@ void MapperApriltagDiagnostics::write(
        enabled ? nlohmann::json(nullptr) : nlohmann::json(disabled_reason)},
       {"residual_definition",
        "raw Euclidean pixel reprojection error without gating or robust loss"},
+      {"tag_observations", observationSummaryJson(impl_->observations)},
       {"vio_baseline",
        {{"available", impl_->vio_available},
         {"corners_path", impl_->vio_corners_path},

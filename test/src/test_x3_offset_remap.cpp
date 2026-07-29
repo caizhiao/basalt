@@ -6,11 +6,11 @@
 
 #include <gtest/gtest.h>
 
+#include <sys/resource.h>
 #include <chrono>
 #include <cstdio>
 #include <fstream>
 #include <string>
-#include <sys/resource.h>
 #include <vector>
 
 namespace {
@@ -37,7 +37,6 @@ TEST(X3OffsetRemap, ParsesV3Offset) {
   EXPECT_NEAR(lenses[1].tx, -0.000115, 1e-12);
   EXPECT_NEAR(lenses[1].tz, -0.026833, 1e-12);
 }
-
 
 TEST(X3OffsetRemap, ScalesV3OffsetThroughFisheyeSquareCrop) {
   std::string flag;
@@ -117,13 +116,12 @@ TEST(X3OffsetRemap, DoubleSphereCenterUnprojectsForward) {
   ds.alpha = 0.5;
 
   Eigen::Vector3d ray;
-  ASSERT_TRUE(basalt::unprojectDoubleSphere(ds, Eigen::Vector2d(ds.cx, ds.cy),
-                                            &ray));
+  ASSERT_TRUE(
+      basalt::unprojectDoubleSphere(ds, Eigen::Vector2d(ds.cx, ds.cy), &ray));
   EXPECT_NEAR(ray.x(), 0.0, 1e-12);
   EXPECT_NEAR(ray.y(), 0.0, 1e-12);
   EXPECT_NEAR(ray.z(), 1.0, 1e-12);
 }
-
 
 TEST(X3OffsetRemap, CalibrationToDsRemapIdentityForSameDsCamera) {
   basalt::X3DoubleSphere ds;
@@ -164,10 +162,11 @@ TEST(X3OffsetRemap, BuildsValidRemapForSampleX3Lens) {
   std::string flag;
   const std::vector<basalt::X3V3Lens> lenses =
       basalt::parseX3V3Offset(kX3Offset, &flag);
-  const basalt::X3V3Lens raw = basalt::scaleX3LensToImage(lenses[0], 2880, 2880);
+  const basalt::X3V3Lens raw =
+      basalt::scaleX3LensToImage(lenses[0], 2880, 2880);
 
-  basalt::X3DoubleSphere ds = basalt::makeDefaultX3DoubleSphere(
-      raw, 320, 320, "ucm_like", 0.0, 0.001);
+  basalt::X3DoubleSphere ds =
+      basalt::makeDefaultX3DoubleSphere(raw, 320, 320, "ucm_like", 0.0, 0.001);
 
   basalt::X3FocalSearchOptions search;
   search.min_f = 30.0;
@@ -178,8 +177,8 @@ TEST(X3OffsetRemap, BuildsValidRemapForSampleX3Lens) {
   search.grid_samples_y = 16;
   search.min_valid_fraction = 0.99;
 
-  ds = basalt::chooseX3DoubleSphereFocal(
-      ds, raw, Eigen::Matrix3d::Identity(), search);
+  ds = basalt::chooseX3DoubleSphereFocal(ds, raw, Eigen::Matrix3d::Identity(),
+                                         search);
   const basalt::X3RemapMaps maps = basalt::buildX3OffsetToDsRemap(
       raw, ds, Eigen::Matrix3d::Identity(), search.valid_margin_px);
 
@@ -206,8 +205,8 @@ TEST(X3OffsetRemap, BuildsRemapWithFixedCalibrationDsForResizedJpeg) {
   ds.xi = 0.95;
   ds.alpha = 0.001;
 
-  const basalt::X3RemapMaps maps = basalt::buildX3OffsetToDsRemap(
-      raw, ds, Eigen::Matrix3d::Identity(), 12);
+  const basalt::X3RemapMaps maps =
+      basalt::buildX3OffsetToDsRemap(raw, ds, Eigen::Matrix3d::Identity(), 12);
 
   EXPECT_DOUBLE_EQ(ds.fx, 258.7258853152598);
   EXPECT_GT(maps.valid_fraction, 0.90);
@@ -216,7 +215,6 @@ TEST(X3OffsetRemap, BuildsRemapWithFixedCalibrationDsForResizedJpeg) {
   EXPECT_EQ(maps.map_y.cols, 640);
   EXPECT_EQ(maps.map_y.rows, 640);
 }
-
 
 TEST(X3OffsetRemap, LoadsVirtualDsCamerasFromVioConfig) {
   const std::string path = "/tmp/basalt_x3_virtual_ds_config_test.json";
@@ -299,6 +297,18 @@ TEST(X3OffsetRemap, HighDynamicVioConfigRoundTrips) {
   expected.vio_visual_update_guard_max_rotation_deg = 8.0;
   expected.vio_visual_update_guard_max_gyro_bias_delta = 0.04;
   expected.vio_visual_update_guard_max_accel_bias_delta = 0.4;
+  expected.mapper_prior_weight = 2.0;
+  expected.mapper_bootstrap_prior_mode = "covariance_chain";
+  expected.mapper_dynamic_track_filter_enabled = true;
+  expected.mapper_dynamic_track_min_evidence = 4;
+  expected.mapper_dynamic_track_reject_ratio = 0.35;
+  expected.mapper_dynamic_track_min_static_weight = 0.25;
+  expected.vio_mapper_track_export_enabled = true;
+  expected.vio_feature_localmap_enabled = true;
+  expected.vio_mapper_export_min_static_weight = 0.65;
+  expected.mapper_backend_mode = "vio_pose_graph";
+  expected.mapper_loop_pnp_min_inliers = 24;
+  expected.mapper_loop_min_confirmed_keyframes = 4;
   expected.save(path);
 
   basalt::VioConfig actual;
@@ -320,6 +330,17 @@ TEST(X3OffsetRemap, HighDynamicVioConfigRoundTrips) {
   EXPECT_DOUBLE_EQ(actual.vio_visual_update_guard_max_rotation_deg, 8.0);
   EXPECT_DOUBLE_EQ(actual.vio_visual_update_guard_max_gyro_bias_delta, 0.04);
   EXPECT_DOUBLE_EQ(actual.vio_visual_update_guard_max_accel_bias_delta, 0.4);
+  EXPECT_DOUBLE_EQ(actual.mapper_prior_weight, 2.0);
+  EXPECT_EQ(actual.mapper_bootstrap_prior_mode, "covariance_chain");
+  EXPECT_TRUE(actual.mapper_dynamic_track_filter_enabled);
+  EXPECT_EQ(actual.mapper_dynamic_track_min_evidence, 4);
+  EXPECT_DOUBLE_EQ(actual.mapper_dynamic_track_reject_ratio, 0.35);
+  EXPECT_DOUBLE_EQ(actual.mapper_dynamic_track_min_static_weight, 0.25);
+  EXPECT_TRUE(actual.vio_mapper_track_export_enabled);
+  EXPECT_DOUBLE_EQ(actual.vio_mapper_export_min_static_weight, 0.65);
+  EXPECT_EQ(actual.mapper_backend_mode, "vio_pose_graph");
+  EXPECT_EQ(actual.mapper_loop_pnp_min_inliers, 24);
+  EXPECT_EQ(actual.mapper_loop_min_confirmed_keyframes, 4);
   std::remove(path.c_str());
 }
 
@@ -430,14 +451,12 @@ TEST(X3OffsetRemap, RejectsInvalidMcapCalibrationCropConfig) {
       "Invalid config.x3_mcap_calib_crop values");
 }
 
-
 TEST(X3JpegIO, DownsamplesReferenceFramesBeforeVio) {
   const basalt::fs::path root =
       basalt::fs::temp_directory_path() /
       ("basalt_x3_jpeg_downsample_test_" +
-       std::to_string(std::chrono::steady_clock::now()
-                          .time_since_epoch()
-                          .count()));
+       std::to_string(
+           std::chrono::steady_clock::now().time_since_epoch().count()));
 
   basalt::fs::create_directories(root / "cam0" / "data");
   basalt::fs::create_directories(root / "cam1" / "data");
@@ -456,8 +475,7 @@ TEST(X3JpegIO, DownsamplesReferenceFramesBeforeVio) {
     cam1 << image_csv;
 
     const std::vector<std::string> image_names = {
-        "000000.pgm", "000001.pgm", "000002.pgm", "000003.pgm",
-        "000004.pgm"};
+        "000000.pgm", "000001.pgm", "000002.pgm", "000003.pgm", "000004.pgm"};
     for (const std::string& image_name : image_names) {
       const std::string pgm = "P2\n1 1\n255\n128\n";
       std::ofstream cam0_image((root / "cam0" / "data" / image_name).string());
@@ -607,15 +625,15 @@ TEST(X3McapCalibration, MatchesLeftBackFrontReference) {
       (configured_T_imu_cam0 * reference_T_cam0_cam1).matrix(), 1e-12));
 
   const basalt::Calibration<double> fallback_calibration =
-      basalt::X3McapIO::buildCalibration(back, front, legacy_back,
-                                         legacy_front, {"back", "front"});
+      basalt::X3McapIO::buildCalibration(back, front, legacy_back, legacy_front,
+                                         {"back", "front"});
   EXPECT_TRUE(fallback_calibration.T_i_c[0].matrix().isApprox(
       reference_back.matrix(), 1e-12));
   EXPECT_TRUE(fallback_calibration.T_i_c[1].matrix().isApprox(
       reference_front.matrix(), 1e-12));
   const basalt::Calibration<double> reversed_fallback_calibration =
-      basalt::X3McapIO::buildCalibration(back, front, legacy_back,
-                                         legacy_front, {"front", "back"});
+      basalt::X3McapIO::buildCalibration(back, front, legacy_back, legacy_front,
+                                         {"front", "back"});
   EXPECT_TRUE(reversed_fallback_calibration.T_i_c[0].matrix().isApprox(
       reference_front.matrix(), 1e-12));
   EXPECT_TRUE(reversed_fallback_calibration.T_i_c[1].matrix().isApprox(
@@ -634,22 +652,21 @@ TEST(X3McapCalibration, MatchesLeftBackFrontReference) {
   const Sophus::SE3d translated_back(legacy_back.unit_quaternion(),
                                      Eigen::Vector3d(0.01, 0.0, 0.0));
   const basalt::Calibration<double> translated_calibration =
-      basalt::X3McapIO::buildCalibration(
-          back, front, translated_back, legacy_front, configured_T_imu_cam0,
+      basalt::X3McapIO::buildCalibration(back, front, translated_back,
+                                         legacy_front, configured_T_imu_cam0,
           {"back", "front"});
   EXPECT_TRUE(translated_calibration.T_i_c[0].matrix().isApprox(
       configured_T_imu_cam0.matrix(), 1e-12));
 
   const basalt::Calibration<double> reversed_calibration =
-      basalt::X3McapIO::buildCalibration(
-          back, front, legacy_back, legacy_front, configured_T_imu_cam0,
+      basalt::X3McapIO::buildCalibration(back, front, legacy_back, legacy_front,
+                                         configured_T_imu_cam0,
           {"front", "back"});
   EXPECT_TRUE(reversed_calibration.T_i_c[0].matrix().isApprox(
       calibration.T_i_c[1].matrix(), 1e-12));
   EXPECT_TRUE(reversed_calibration.T_i_c[1].matrix().isApprox(
       calibration.T_i_c[0].matrix(), 1e-12));
 }
-
 
 TEST(X3ApriltagCache, DefaultPathAndMetadataMatchImageLayout) {
   basalt::ApriltagCacheDatasetOptions options;

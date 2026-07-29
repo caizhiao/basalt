@@ -469,6 +469,7 @@ target_sources(basalt
     ${CMAKE_CURRENT_SOURCE_DIR}/src/utils/mapper_trajectory.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/utils/mapper_apriltag_diagnostics.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/utils/map_alignment.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/utils/map_alignment_projective.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/utils/apriltag_cache.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/utils/apriltag_size_manifest.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/utils/system_utils.cpp

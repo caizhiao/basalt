@@ -3,7 +3,10 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
+#include <map>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include <Eigen/Core>
@@ -14,6 +17,8 @@
 namespace basalt {
 
 struct MapAlignmentOptions {
+  // Deprecated legacy BoW/3D-3D fields retained for source compatibility.
+  // The projective alignment path does not consult them.
   size_t bow_num_bits = 16;
   size_t candidates_per_image = 30;
   double bow_score_threshold = 0.04;
@@ -27,11 +32,19 @@ struct MapAlignmentOptions {
   size_t min_target_keyframes = 3;
   double huber_delta_m = 0.10;
   double feature_reprojection_gate_px = 12.0;
+  double feature_coarse_search_radius_px = 24.0;
   double feature_huber_delta_px = 3.0;
   double feature_inlier_threshold_px = 8.0;
+  size_t min_projective_inliers = 30;
+  size_t min_projective_keyframes = 5;
+  size_t max_projective_observations_per_landmark = 8;
+  size_t max_projective_observations_per_direction = 4000;
+  int64_t min_projective_frame_separation_ns = 250000000;
   bool use_apriltags = true;
+  size_t min_common_apriltags = 2;
   double apriltag_weight = 20.0;
   double apriltag_huber_delta_px = 3.0;
+  double apriltag_reprojection_gate_px = 12.0;
   double apriltag_outlier_threshold_m = 0.15;
   size_t joint_refinement_iterations = 10;
 };
@@ -113,9 +126,26 @@ struct MapAlignmentResult {
   FeatureReprojectionSummary combined_feature_reprojection;
 };
 
+struct NamedMapperMap {
+  std::string group;
+  std::reference_wrapper<const MapperMap> map;
+};
+
+struct MultiMapAlignmentResult {
+  std::string reference_group;
+  std::map<std::string, Sophus::SE3d> T_reference_from_group;
+  std::map<int, Sophus::SE3d> T_reference_tag;
+  std::map<std::pair<std::string, std::string>, MapAlignmentResult> pairs;
+  size_t optimization_iterations = 0;
+};
+
 MapAlignmentResult alignMapperMaps(const MapperMap& reference,
                                    const MapperMap& target,
                                    const MapAlignmentOptions& options = {});
+
+MultiMapAlignmentResult alignMapperMapSet(
+    const std::vector<NamedMapperMap>& maps, const std::string& reference_group,
+    const MapAlignmentOptions& options = {});
 
 Sophus::SE3d estimateRigidTransform(
     const std::vector<MapAlignmentCorrespondence>& correspondences,

@@ -281,6 +281,81 @@ TEST(MargDataIo, FeatureOnlyStoresNoImagesAndRoundTrips) {
   }
 }
 
+TEST(MargDataIo, VioMapperTrackSidecarRoundTripsSeparately) {
+  TemporaryDirectory temporary;
+  auto marg = makeMargData(makeOpticalFlowResult());
+  marg->mapper_track_packet = std::make_shared<basalt::VioMapperTrackPacket>();
+  marg->mapper_track_packet->marginalization_t_ns = kTimestampNs;
+
+  basalt::VioMapperTrack track;
+  track.export_id = 7;
+  track.vio_track_id = 42;
+  track.host_tcid = basalt::TimeCamId(kTimestampNs, 0);
+  track.p_c_host = Eigen::Vector3d(0.25, -0.1, 3.0);
+  track.static_weight = 0.8;
+  track.reprojection_rmse_px = 0.45;
+  track.max_parallax_deg = 2.5;
+  track.descriptor.set(3);
+  track.descriptor.set(129);
+  for (int index = 0; index < 3; ++index) {
+    basalt::VioMapperTrackObservation observation;
+    observation.tcid = basalt::TimeCamId(kTimestampNs + index, 0);
+    observation.point_px = Eigen::Vector2d(20.0 + index, 30.0 - index);
+    observation.descriptor = track.descriptor;
+    observation.descriptor.flip(index);
+    track.observations.emplace_back(std::move(observation));
+  }
+  track.observation_count = track.observations.size();
+  marg->mapper_track_packet->tracks.emplace_back(track);
+
+  basalt::MargDataSaverOptions options;
+  options.save_vio_mapper_tracks = true;
+  const std::filesystem::path output = temporary.path / "vio_tracks";
+  {
+    basalt::MargDataSaver saver(output.string(), options);
+    saver.in_marg_queue.push(marg);
+    saver.in_marg_queue.push(nullptr);
+  }
+
+  EXPECT_TRUE(std::filesystem::is_regular_file(output / "vio_tracks" /
+                                               "manifest.json"));
+  const std::filesystem::path record =
+      output / "vio_tracks" / (std::to_string(kTimestampNs) + ".cereal");
+  const auto loaded = basalt::loadVioMapperTrackPacket(record.string());
+  ASSERT_TRUE(loaded);
+  ASSERT_EQ(loaded->version, basalt::kVioMapperTracksFormatVersion);
+  ASSERT_EQ(loaded->marginalization_t_ns, kTimestampNs);
+  ASSERT_EQ(loaded->tracks.size(), 1u);
+  const auto& loaded_track = loaded->tracks.front();
+  EXPECT_EQ(loaded_track.export_id, track.export_id);
+  EXPECT_EQ(loaded_track.vio_track_id, track.vio_track_id);
+  EXPECT_EQ(loaded_track.host_tcid, track.host_tcid);
+  EXPECT_TRUE(loaded_track.p_c_host.isApprox(track.p_c_host));
+  EXPECT_DOUBLE_EQ(loaded_track.static_weight, track.static_weight);
+  EXPECT_EQ(loaded_track.descriptor, track.descriptor);
+  ASSERT_EQ(loaded_track.observations.size(), track.observations.size());
+  for (size_t index = 0; index < track.observations.size(); ++index) {
+    EXPECT_EQ(loaded_track.observations[index].tcid,
+              track.observations[index].tcid);
+    EXPECT_TRUE(loaded_track.observations[index].point_px.isApprox(
+        track.observations[index].point_px));
+    EXPECT_EQ(loaded_track.observations[index].descriptor,
+              track.observations[index].descriptor);
+  }
+
+  tbb::concurrent_bounded_queue<basalt::MargData::Ptr> queue;
+  queue.set_capacity(2);
+  basalt::MargDataLoader loader;
+  loader.out_marg_queue = &queue;
+  loader.start(output.string(), false);
+  basalt::MargData::Ptr loaded_marg;
+  queue.pop(loaded_marg);
+  ASSERT_TRUE(loaded_marg);
+  EXPECT_FALSE(loaded_marg->mapper_track_packet);
+  queue.pop(loaded_marg);
+  EXPECT_FALSE(loaded_marg);
+}
+
 TEST(MargDataIo, FeatureRecordMatchesMapperDetectionExactly) {
   const auto flow = makeOpticalFlowResult();
   for (size_t cam = 0; cam < flow->input_images->img_data.size(); ++cam) {

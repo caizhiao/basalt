@@ -46,6 +46,7 @@ class PipelineOptions:
     resize_ratio: float
     downsample: int
     start_frame: int
+    max_duration_s: float = 0.0
     sensor_group: str = "both"
     alignment_reference: str = "auto"
     export_cache_root: Optional[Path] = None
@@ -81,6 +82,7 @@ class PipelineRecorder:
                 "x3_mcap_resize_ratio": options.resize_ratio,
                 "x3_downsample": options.downsample,
                 "start_frame": options.start_frame,
+                "max_duration_s": options.max_duration_s,
                 "sensor_group": options.sensor_group,
                 "alignment_reference": options.alignment_reference,
                 "dataset_type": dataset_type(options),
@@ -580,6 +582,12 @@ def validate_options(options: PipelineOptions) -> None:
         raise PipelineError("--x3-downsample must be at least 1")
     if options.start_frame < 0:
         raise PipelineError("--start-frame must be non-negative")
+    if not math.isfinite(options.max_duration_s) or options.max_duration_s < 0.0:
+        raise PipelineError(
+            "--max-duration-s must be finite and non-negative"
+        )
+    if options.max_duration_s > 0.0 and input_type != "x3_mcap":
+        raise PipelineError("--max-duration-s currently supports only MCAP input")
     if options.marg_image_format not in ("raw", "jpeg", "features"):
         raise PipelineError(
             "--marg-image-format must be raw, jpeg, or features"
@@ -701,6 +709,12 @@ def write_effective_config(options: PipelineOptions, group: str, run_dir: Path) 
     root["config.vio_feature_localmap_enabled"] = (
         options.vio_feature_localmap
     )
+    if options.vio_feature_localmap:
+        root.setdefault("config.vio_mapper_track_export_enabled", True)
+        root.setdefault("config.mapper_backend_mode", "vio_pose_graph")
+    else:
+        root["config.vio_mapper_track_export_enabled"] = False
+        root["config.mapper_backend_mode"] = "legacy_full_ba"
     root.setdefault(
         "config.vio_feature_localmap_include_in_mapper_marg", False
     )
@@ -738,11 +752,17 @@ def default_apriltag_cache_path(
             dataset_path / f"apriltag_detections.d{options.downsample}.csv"
         ).resolve()
     camera_order = options.camera_order.replace(",", "-")
+    range_suffix = ""
+    if options.max_duration_s > 0.0:
+        range_suffix = (
+            f".start{options.start_frame}."
+            f"duration{normalized_cache_ratio(options.max_duration_s)}s"
+        )
     filename = (
         f"{options.dataset_path.stem}.apriltag_detections.x3_mcap."
         f"{sensor_group}.{camera_order}."
         f"r{normalized_cache_ratio(options.resize_ratio)}."
-        f"d{options.downsample}.csv"
+        f"d{options.downsample}{range_suffix}.csv"
     )
     return (options.dataset_path.parent / filename).resolve()
 
@@ -772,6 +792,11 @@ def build_apriltag_command(
     else:
         command += ["--x3-cam-index", "-1"]
     command += ["--x3-downsample", str(options.downsample)]
+    if input_type == "x3_mcap" and options.max_duration_s > 0.0:
+        command += [
+            "--start-frame", str(options.start_frame),
+            "--max-duration-s", str(options.max_duration_s),
+        ]
     if options.apriltag_tag_sizes:
         manifest_path = default_apriltag_size_manifest_path(output_path)
         for spec in options.apriltag_tag_sizes:
@@ -817,6 +842,8 @@ def build_vio_command(
         "--save-trajectory", "tum",
         "--start-frame", str(options.start_frame),
     ]
+    if input_type == "x3_mcap" and options.max_duration_s > 0.0:
+        command += ["--max-duration-s", str(options.max_duration_s)]
     if apriltag_size_manifest is None and options.apriltag_tag_sizes:
         apriltag_size_manifest = default_apriltag_size_manifest_path(
             apriltag_cache
@@ -939,6 +966,14 @@ def check_mapper_outputs(vio_run: Path) -> None:
         "VIO-rate mapper trajectory",
     )
     require_file(
+        vio_run / "mapper_keyframe_trajectory.txt",
+        "mapper keyframe trajectory",
+    )
+    require_file(
+        vio_run / "mapper_recovered_unsmoothed_vio_rate_trajectory.txt",
+        "unsmoothed recovered mapper trajectory",
+    )
+    require_file(
         vio_run / "mapper_trajectory_smoothing.json", "mapper smoothing report"
     )
     require_file(
@@ -1000,6 +1035,11 @@ def write_session_manifest(
             "effective_config": str(effective_config),
             "apriltag_canonical_tags": (
                 str(canonical_tags) if canonical_tags is not None else None
+            ),
+            "apriltag_localmap_registry": (
+                str(vio_run / "apriltag_localmap_registry.json")
+                if (vio_run / "apriltag_localmap_registry.json").is_file()
+                else None
             ),
         },
     }
@@ -1140,6 +1180,11 @@ def run_pipeline(
                 )
             vio_runs[group] = vio_run
             recorder.set_output(f"vio_{group}", vio_run)
+            localmap_registry = vio_run / "apriltag_localmap_registry.json"
+            if localmap_registry.is_file():
+                recorder.set_output(
+                    f"vio_apriltag_localmap_registry_{group}", localmap_registry
+                )
 
         for group in groups:
             vio_run = vio_runs[group]
@@ -1174,6 +1219,14 @@ def run_pipeline(
             recorder.set_output(
                 f"mapper_trajectory_{group}",
                 vio_run / "mapper_full_trajectory.txt",
+            )
+            recorder.set_output(
+                f"mapper_keyframe_trajectory_{group}",
+                vio_run / "mapper_keyframe_trajectory.txt",
+            )
+            recorder.set_output(
+                f"mapper_unsmoothed_trajectory_{group}",
+                vio_run / "mapper_recovered_unsmoothed_vio_rate_trajectory.txt",
             )
             recorder.set_output(
                 f"mapper_apriltag_diagnostics_json_{group}",
@@ -1310,6 +1363,13 @@ def build_arg_parser() -> argparse.ArgumentParser:
         ),
     )
     parser.add_argument("--start-frame", type=int, default=800)
+    parser.add_argument(
+        "--max-duration-s", type=float, default=0.0, metavar="SECONDS",
+        help=(
+            "Maximum MCAP processing duration from --start-frame in seconds; "
+            "0 processes all remaining data"
+        ),
+    )
     return parser
 
 
@@ -1330,6 +1390,7 @@ def options_from_args(args: argparse.Namespace) -> PipelineOptions:
         resize_ratio=args.x3_resize_ratio,
         downsample=args.x3_downsample,
         start_frame=args.start_frame,
+        max_duration_s=args.max_duration_s,
         sensor_group=(
             args.sensor_group
             if args.sensor_group is not None

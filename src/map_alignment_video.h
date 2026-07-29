@@ -17,6 +17,23 @@ struct MapAlignmentCameraView {
   double far_plane_m = 10000.0;
 };
 
+struct MapAlignmentHeadFollowFrame {
+  Eigen::Matrix4d T_world_follow = Eigen::Matrix4d::Identity();
+  Eigen::Vector3d heading_world = Eigen::Vector3d::UnitX();
+  bool used_fallback_heading = false;
+};
+
+// Re-expresses the optical camera axes (+X right, +Y down, +Z forward)
+// in an origin-aligned frame (+X forward, +Y left, +Z up), then retains only
+// the closest world-Z yaw for following.
+MapAlignmentHeadFollowFrame computeMapAlignmentHeadFollowFrame(
+    const Eigen::Matrix4d& T_world_head, const Eigen::Matrix4d& T_world_front,
+    const Eigen::Vector3d& fallback_heading_world = Eigen::Vector3d::UnitX(),
+    double heading_epsilon = 1e-6);
+
+MapAlignmentCameraView computeMapAlignmentHeadTopDownView(
+    const MapAlignmentHeadFollowFrame& frame, double height_m);
+
 MapAlignmentCameraView computeMapAlignmentCameraView(
     const Eigen::Vector3d& first_tag_center_world,
     const Eigen::Vector3d& second_tag_center_world,

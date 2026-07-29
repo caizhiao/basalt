@@ -124,6 +124,8 @@ class X3McapDualPipelineTest(unittest.TestCase):
                 options, "left", left_cache
             )
             self.assertNotIn("--overwrite", apriltag)
+            self.assertNotIn("--max-duration-s", apriltag)
+            self.assertNotIn("--start-frame", apriltag)
             output_arg = apriltag.index("--output-path")
             self.assertEqual(apriltag[output_arg + 1], str(left_cache))
 
@@ -175,6 +177,38 @@ class X3McapDualPipelineTest(unittest.TestCase):
             )
             self.assertEqual(
                 left_mapper[left_mapper_cache + 1], str(left_cache)
+            )
+
+    def test_duration_limit_is_forwarded_and_uses_range_cache(self):
+        with tempfile.TemporaryDirectory() as directory:
+            options = replace(
+                self.make_options(Path(directory)), max_duration_s=12.5
+            )
+            cache = pipeline.default_apriltag_cache_path(options, "left")
+            self.assertEqual(
+                cache.name,
+                "recording.apriltag_detections.x3_mcap.left."
+                "back-front.r0p375.d2.start100.duration12p5s.csv",
+            )
+
+            apriltag = pipeline.build_apriltag_command(
+                options, "left", cache
+            )
+            vio = pipeline.build_vio_command(
+                options, "left", cache, options.output_root / "left" / "vio"
+            )
+            for command in (apriltag, vio):
+                duration = command.index("--max-duration-s")
+                start = command.index("--start-frame")
+                self.assertEqual(command[duration + 1], "12.5")
+                self.assertEqual(command[start + 1], "100")
+
+            run_dir = pipeline.create_run_directory(
+                options.output_root, "20260729-120000"
+            )
+            recorder = pipeline.PipelineRecorder(run_dir, options)
+            self.assertEqual(
+                recorder.document["parameters"]["max_duration_s"], 12.5
             )
 
     def test_resolves_two_earliest_stable_tag_ids_across_groups(self):
@@ -287,6 +321,12 @@ class X3McapDualPipelineTest(unittest.TestCase):
                     "config.vio_feature_localmap_include_in_mapper_marg"
                 ]
             )
+            self.assertTrue(
+                document["config.vio_mapper_track_export_enabled"]
+            )
+            self.assertEqual(
+                document["config.mapper_backend_mode"], "vio_pose_graph"
+            )
 
             disabled = replace(options, vio_feature_localmap=False)
             effective = pipeline.write_effective_config(
@@ -294,6 +334,67 @@ class X3McapDualPipelineTest(unittest.TestCase):
             )
             document = json.loads(effective.read_text(encoding="utf-8"))
             self.assertFalse(document["config.vio_feature_localmap_enabled"])
+            self.assertFalse(
+                document["config.vio_mapper_track_export_enabled"]
+            )
+            self.assertEqual(
+                document["config.mapper_backend_mode"], "legacy_full_ba"
+            )
+
+    def test_default_release_profile_is_room_ready_without_id_allowlist(self):
+        data_dir = Path(pipeline.__file__).resolve().parent.parent / "data"
+        for filename in (
+            "x3_dual_no_overlap_vio_config.json",
+            "x3_room_0256_vio_config.json",
+        ):
+            root = json.loads(
+                (data_dir / filename).read_text(encoding="utf-8")
+            )["value0"]
+            self.assertEqual(root["config.apriltag_allowed_ids"], [])
+            self.assertEqual(root["config.vio_init_apriltag_size_m"], 0.256)
+            self.assertEqual(root["config.mapper_apriltag_size_m"], 0.256)
+            self.assertEqual(
+                root["config.vio_init_apriltag_allowed_cams"], [0, 1]
+            )
+            self.assertEqual(
+                root["config.mapper_apriltag_allowed_cams"], [0, 1]
+            )
+            self.assertTrue(
+                root[
+                    "config.vio_apriltag_localmap_online_registration_enabled"
+                ]
+            )
+            self.assertEqual(
+                root["config.vio_apriltag_localmap_registration_min_frames"], 5
+            )
+            self.assertEqual(
+                root["config.vio_apriltag_localmap_registration_window_s"], 1.0
+            )
+            self.assertEqual(
+                root[
+                    "config.vio_apriltag_localmap_registration_cluster_radius_m"
+                ],
+                0.15,
+            )
+            self.assertEqual(
+                root[
+                    "config.vio_apriltag_localmap_registration_max_rotation_deg"
+                ],
+                10.0,
+            )
+            self.assertFalse(root["config.apriltag_canonical_enabled"])
+            self.assertEqual(root["config.mapper_backend_mode"], "vio_pose_graph")
+            self.assertEqual(root["config.mapper_loop_pnp_min_inliers"], 4)
+            self.assertEqual(
+                root["config.mapper_loop_min_confirmed_keyframes"], 4
+            )
+
+        args = pipeline.build_arg_parser().parse_args(
+            ["--dataset-path", "recording.mcap"]
+        )
+        self.assertEqual(
+            args.config_path.name, "x3_dual_no_overlap_vio_config.json"
+        )
 
     def test_validation_rejects_duplicate_tag_size_ids(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -304,6 +405,25 @@ class X3McapDualPipelineTest(unittest.TestCase):
             with self.assertRaisesRegex(pipeline.PipelineError, "duplicate IDs"):
                 pipeline.validate_options(options)
 
+    def test_validation_rejects_invalid_or_insv_duration(self):
+        with tempfile.TemporaryDirectory() as directory:
+            base_options = self.make_options(Path(directory))
+            for value in (-1.0, float("nan"), float("inf")):
+                options = replace(base_options, max_duration_s=value)
+                with self.assertRaisesRegex(
+                    pipeline.PipelineError, "finite and non-negative"
+                ):
+                    pipeline.validate_options(options)
+
+        with tempfile.TemporaryDirectory() as directory:
+            options = replace(
+                self.make_insv_options(Path(directory)), max_duration_s=5.0
+            )
+            with self.assertRaisesRegex(
+                pipeline.PipelineError, "only MCAP"
+            ):
+                pipeline.validate_options(options)
+
     def test_validation_rejects_invalid_marg_jpeg_quality(self):
         with tempfile.TemporaryDirectory() as directory:
             options = replace(
@@ -312,11 +432,13 @@ class X3McapDualPipelineTest(unittest.TestCase):
             with self.assertRaisesRegex(pipeline.PipelineError, "quality"):
                 pipeline.validate_options(options)
 
-    def test_mapper_output_check_requires_both_trajectory_rates(self):
+    def test_mapper_output_check_requires_all_trajectory_stages(self):
         filenames = (
             "mapper_map.cereal",
             "mapper_full_trajectory.txt",
             "mapper_vio_rate_trajectory.txt",
+            "mapper_keyframe_trajectory.txt",
+            "mapper_recovered_unsmoothed_vio_rate_trajectory.txt",
             "mapper_trajectory_smoothing.json",
             "mapper_apriltag_reprojection_diagnostics.json",
             "mapper_apriltag_reprojection_diagnostics.csv",
@@ -500,11 +622,20 @@ class X3McapDualPipelineTest(unittest.TestCase):
                 ["left", "head", "right"],
             )
 
-    def test_cli_defaults_x3_downsample_to_one(self):
+    def test_cli_defaults_x3_downsample_and_duration(self):
         args = pipeline.build_arg_parser().parse_args(
             ["--dataset-path", "recording.mcap"]
         )
         self.assertEqual(args.x3_downsample, 1)
+        self.assertEqual(args.max_duration_s, 0.0)
+
+        limited = pipeline.build_arg_parser().parse_args(
+            [
+                "--dataset-path", "recording.mcap",
+                "--max-duration-s", "2.75",
+            ]
+        )
+        self.assertEqual(limited.max_duration_s, 2.75)
 
     def test_insv_requires_explicit_single_side(self):
         with tempfile.TemporaryDirectory() as directory:

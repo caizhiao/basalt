@@ -36,6 +36,63 @@ Eigen::Vector3d coordinateMedian(const std::vector<Eigen::Vector3d>& points) {
 
 }  // namespace
 
+MapAlignmentHeadFollowFrame computeMapAlignmentHeadFollowFrame(
+    const Eigen::Matrix4d& T_world_head, const Eigen::Matrix4d& T_world_front,
+    const Eigen::Vector3d& fallback_heading_world, double heading_epsilon) {
+  if (!isValidCameraModelView(T_world_head) ||
+      !isValidCameraModelView(T_world_front) ||
+      !fallback_heading_world.allFinite() || !(heading_epsilon > 0.0) ||
+      !std::isfinite(heading_epsilon)) {
+    throw std::runtime_error("invalid head follow frame parameters");
+  }
+
+  const Eigen::Matrix3d R_world_front = T_world_front.topLeftCorner<3, 3>();
+  const Eigen::Vector3d camera_right = R_world_front * Eigen::Vector3d::UnitX();
+  const Eigen::Vector3d camera_forward =
+      R_world_front * Eigen::Vector3d::UnitZ();
+  // Optical camera axes are +X right, +Y down, +Z forward. The corresponding
+  // head-origin axes are +X forward, +Y left, +Z up. The vector below is the
+  // closest world-Z yaw to the full camera-to-origin rotation, using both the
+  // forward and lateral axes so yaw stays observable while looking down.
+  Eigen::Vector3d heading(camera_forward.x() - camera_right.y(),
+                          camera_forward.y() + camera_right.x(), 0.0);
+
+  MapAlignmentHeadFollowFrame result;
+  if (heading.head<2>().norm() <= heading_epsilon) {
+    heading = fallback_heading_world;
+    heading.z() = 0.0;
+    result.used_fallback_heading = true;
+  }
+  if (heading.head<2>().norm() <= heading_epsilon) {
+    throw std::runtime_error("head follow heading is degenerate");
+  }
+  heading.normalize();
+
+  const Eigen::Vector3d world_up = Eigen::Vector3d::UnitZ();
+  const Eigen::Vector3d left = world_up.cross(heading).normalized();
+  result.T_world_follow.topLeftCorner<3, 3>().col(0) = heading;
+  result.T_world_follow.topLeftCorner<3, 3>().col(1) = left;
+  result.T_world_follow.topLeftCorner<3, 3>().col(2) = world_up;
+  result.T_world_follow.topRightCorner<3, 1>() =
+      T_world_head.topRightCorner<3, 1>();
+  result.heading_world = heading;
+  return result;
+}
+
+MapAlignmentCameraView computeMapAlignmentHeadTopDownView(
+    const MapAlignmentHeadFollowFrame& frame, double height_m) {
+  if (!isValidCameraModelView(frame.T_world_follow) ||
+      !frame.heading_world.allFinite() || !(height_m > 0.0) ||
+      !std::isfinite(height_m)) {
+    throw std::runtime_error("invalid head top-down view parameters");
+  }
+  MapAlignmentCameraView view;
+  view.target_world = frame.T_world_follow.topRightCorner<3, 1>();
+  view.eye_world = view.target_world + height_m * Eigen::Vector3d::UnitZ();
+  view.up_world = frame.heading_world.normalized();
+  return view;
+}
+
 MapAlignmentCameraView computeMapAlignmentCameraView(
     const Eigen::Vector3d& first_tag_center_world,
     const Eigen::Vector3d& second_tag_center_world,

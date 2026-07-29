@@ -284,6 +284,13 @@ void runMultiAlignment(
       });
   const size_t reference_index =
       static_cast<size_t>(std::distance(sessions.begin(), reference_it));
+  std::vector<basalt::NamedMapperMap> alignment_maps;
+  alignment_maps.reserve(sessions.size());
+  for (const MultiSession& session : sessions) {
+    alignment_maps.push_back({session.group, std::cref(session.map)});
+  }
+  const basalt::MultiMapAlignmentResult global_alignment =
+      basalt::alignMapperMapSet(alignment_maps, reference_group, options);
   const basalt::TimeSyncModel shared_timebase;
   basalt::fs::create_directories(output_dir);
   const basalt::fs::path output_path(output_dir);
@@ -291,7 +298,7 @@ void runMultiAlignment(
       (output_path / (reference_group + "_aligned_trajectory.txt")).string(),
       reference_it->trajectory);
 
-  nlohmann::json report = {{"format", "basalt_multi_map_alignment_v2"},
+  nlohmann::json report = {{"format", "basalt_multi_map_alignment_v3"},
                            {"reference_group", reference_group},
                            {"timebase", "shared_mcap_global_ns"},
                            {"groups", nlohmann::json::object()}};
@@ -303,6 +310,14 @@ void runMultiAlignment(
   report["groups"][reference_group]["transform"] = transformJson(
       "T_world_" + reference_group + "_from_world_" + reference_group,
       Sophus::SE3d());
+  report["optimization"] = {
+      {"method", "apriltag+global-projective-ba"},
+      {"iterations", global_alignment.optimization_iterations}};
+  report["shared_apriltags"] = nlohmann::json::array();
+  for (const auto& [id, pose] : global_alignment.T_reference_tag) {
+    report["shared_apriltags"].push_back(
+        {{"id", id}, {"T_world_reference_tag", matrixJson(pose.matrix())}});
+  }
   nlohmann::json evaluation_report = {
       {"format", "basalt_multi_map_alignment_evaluation_v1"},
       {"reference_group", reference_group},
@@ -316,9 +331,10 @@ void runMultiAlignment(
     MultiSession& target = sessions[index];
     std::cout << "Aligning " << target.group << " to " << reference_group
               << std::endl;
-    const basalt::MapAlignmentResult alignment =
-        basalt::alignMapperMaps(reference_it->map, target.map, options);
-    target.T_reference_from_world = alignment.T_reference_from_target;
+    const basalt::MapAlignmentResult& alignment =
+        global_alignment.pairs.at({reference_group, target.group});
+    target.T_reference_from_world =
+        global_alignment.T_reference_from_group.at(target.group);
     const basalt::PoseTrajectory aligned_target = transformTargetTrajectory(
         target.trajectory, target.T_reference_from_world, shared_timebase);
     basalt::saveTumTrajectory(
@@ -340,6 +356,12 @@ void runMultiAlignment(
     evaluation_markdown << "\n## " << reference_group << " to " << target.group
                         << "\n\n"
                         << evaluation.markdown;
+  }
+  report["pairs"] = nlohmann::json::object();
+  for (const auto& [groups_pair, pair_alignment] : global_alignment.pairs) {
+    report["pairs"][groups_pair.first + "-" + groups_pair.second] =
+        multiAlignmentJson(groups_pair.first, groups_pair.second,
+                           pair_alignment, options);
   }
   saveMultiMergedPly((output_path / "merged_map.ply").string(), sessions);
 
@@ -390,6 +412,16 @@ int main(int argc, char** argv) {
   app.add_option("--feature-reprojection-gate-px",
                  options.feature_reprojection_gate_px)
       ->check(CLI::PositiveNumber);
+  app.add_option("--feature-coarse-search-radius-px",
+                 options.feature_coarse_search_radius_px)
+      ->check(CLI::PositiveNumber);
+  app.add_option("--min-projective-inliers", options.min_projective_inliers);
+  app.add_option("--min-projective-keyframes",
+                 options.min_projective_keyframes);
+  app.add_option("--max-projective-observations-per-landmark",
+                 options.max_projective_observations_per_landmark);
+  app.add_option("--max-projective-observations-per-direction",
+                 options.max_projective_observations_per_direction);
   app.add_option("--feature-huber-px", options.feature_huber_delta_px)
       ->check(CLI::PositiveNumber);
   app.add_option("--feature-inlier-px", options.feature_inlier_threshold_px)
@@ -397,10 +429,15 @@ int main(int argc, char** argv) {
   app.add_flag_function(
       "--disable-apriltag",
       [&options](std::int64_t) { options.use_apriltags = false; },
-      "Disable AprilTag alignment and use landmark correspondences only");
+      "Deprecated: projective alignment requires AprilTags and rejects this "
+      "flag");
+  app.add_option("--min-common-apriltags", options.min_common_apriltags);
   app.add_option("--apriltag-weight", options.apriltag_weight)
       ->check(CLI::PositiveNumber);
   app.add_option("--apriltag-huber-px", options.apriltag_huber_delta_px)
+      ->check(CLI::PositiveNumber);
+  app.add_option("--apriltag-reprojection-gate-px",
+                 options.apriltag_reprojection_gate_px)
       ->check(CLI::PositiveNumber);
   app.add_option("--apriltag-outlier-m", options.apriltag_outlier_threshold_m)
       ->check(CLI::PositiveNumber);

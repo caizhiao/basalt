@@ -123,7 +123,22 @@ python3 scripts/run_x3_mcap_dual_pipeline.py \
 ```
 
 MCAP can also select one group with `--sensor-group head`, `left`, or `right`,
-or explicitly select `both`/`all`. A single INSV requires the wrist side:
+or explicitly select `both`/`all`. Limit a diagnostic run by actual MCAP image
+timestamps with `--max-duration-s`; the interval starts at the effective
+`--start-frame` after `--x3-downsample` and excludes a frame exactly on the end
+boundary:
+
+```bash
+python3 scripts/run_x3_mcap_dual_pipeline.py \
+  --dataset-path /path/to/recording.mcap \
+  --sensor-group left \
+  --start-frame 800 \
+  --max-duration-s 30
+```
+
+The default `--max-duration-s 0` processes all remaining data. A nonzero
+duration is currently supported only for MCAP. A single INSV requires the wrist
+side:
 
 ```bash
 python3 scripts/run_x3_mcap_dual_pipeline.py \
@@ -131,37 +146,52 @@ python3 scripts/run_x3_mcap_dual_pipeline.py \
   --sensor-group left
 ```
 
-The X3 pipeline defaults to feature-only marg-data. At every VIO keyframe it
-runs the same Mapper detector and oriented BRIEF-256 descriptor extractor, then
-stores only float32 2D coordinates/orientations and 32-byte descriptors in the versioned
-`marg-data/features/*.cereal` records. Mapper consumes these records directly,
-so the image detection stage is not repeated. Feature-only Mapper runs are
-headless and reuse the pipeline AprilTag cache because no source pixels remain.
+The X3 pipeline defaults to feature-only marginalization data and enables a
+VIO-driven lightweight Mapper backend. At marginalization time VIO exports a
+versioned sidecar containing only tracks that passed its observation, parallax,
+reprojection, descriptor-consistency, and track-level static-weight gates. Each
+record keeps the host camera frame, frozen camera-frame 3D point, medoid
+BRIEF-256 descriptor, static weight, and all accepted observations. Mapper must
+load one valid sidecar packet for every marginalization record in
+`vio_pose_graph` mode; missing or incompatible packets fail explicitly instead
+of silently falling back to independently detected features.
 
-The X3 effective config also enables a bounded descriptor LocalMap in VIO. After
-sliding-window optimization, only landmarks passing observation, parallax,
-reprojection, and descriptor-consistency checks become fixed local points.
-Projected descriptor matches are PnP-RANSAC filtered and added as robust pose
-factors. These factors remain active in online VIO, while the recursive prior
-exported to Mapper excludes them by default so Mapper does not count the same
-image evidence through both descriptor LocalMap and its own feature tracks.
-Set `config.vio_feature_localmap_include_in_mapper_marg` to `true` only for
-legacy A/B comparison, or use `--disable-vio-feature-localmap` to disable the
-online LocalMap entirely. Mapper runs a Tag-first bootstrap when
-`config.mapper_apriltag_bootstrap_enabled` is true: it fixes the most-observed
-tag to remove the global gauge, replaces correlated marginalized relative-pose
-factors with an adjacent-keyframe chain, and optimizes poses and tags before
-visual matching. It then builds a low-weight temporal visual seed, applies
-pose-guided BoW loop matching, and runs robust joint visual/AprilTag/prior BA.
-The `mapper_apriltag_joint_*`, `mapper_prior_huber_thresh`,
-`mapper_bootstrap_chain_*`, `mapper_temporal_match_neighbors`,
-`mapper_pose_guided_epipolar_threshold`, `mapper_loop_*`, and
-`mapper_visual_seed_weight` config keys expose the corresponding weights and
-gates. Use
-`--marg-image-format jpeg --marg-jpeg-quality 1..100` when later image display or
-mask annotation is required, or `--marg-image-format raw` for the legacy pixel
-exact representation. Direct `basalt_vio` invocations still default to `raw`;
-pass `--marg-image-format features` explicitly to omit images.
+Mapper keeps these VIO landmarks frozen and optimizes poses only. The temporal
+backbone comes from the VIO marginalization covariance chain, so short low-light
+or dynamic intervals stay tied to the inertial estimate. Long-range descriptor
+candidates are verified by generalized-camera PnP-RANSAC and must produce a
+consistent correction for several consecutive keyframes before becoming robust
+loop factors. AprilTags remain optional absolute pose anchors. Map-point visual
+BA is intentionally skipped in this mode, preventing dynamic points from
+pulling both landmark positions and poses away from VIO. The legacy joint
+visual BA backend remains available with
+`config.mapper_backend_mode=legacy_full_ba`.
+
+The default `data/x3_dual_no_overlap_vio_config.json` is the 25.6 cm
+room profile used by the packaged pipeline. It accepts every valid Tag ID from
+both cameras; there is no ID allowlist. A newly encountered Tag enters the fixed
+VIO local map only after five geometrically consistent, distinct timestamps
+within one second. Simultaneous cam0/cam1 detections count as one registration
+frame, while both observations remain active after registration. The resulting
+`apriltag_localmap_registry.json` records the registration source, timestamp,
+per-camera confirmation counts, and `T_w_tag`
+(`T_w_tag = T_w_i * T_i_c * T_c_tag`). Canonical-tag selection remains disabled.
+`data/x3_room_0256_vio_config.json` mirrors this behavior as a development
+reference but is not required by the release package.
+
+The main controls are `config.vio_mapper_track_export_enabled`,
+`config.vio_mapper_export_min_static_weight`,
+`config.mapper_backend_mode`, and `config.mapper_loop_*`. The X3 high-dynamic
+profile uses a four-point PnP minimum because this data contains only about nine
+usable frozen VIO points per camera frame on average; it compensates with four
+consecutive correction confirmations. Use `--disable-vio-feature-localmap` to
+disable both the online descriptor LocalMap and the dependent VIO track export,
+which also selects the legacy Mapper backend. Use
+`--marg-image-format jpeg --marg-jpeg-quality 1..100` when later image display is
+required, or `--marg-image-format raw` for the legacy pixel-exact
+representation. Direct `basalt_vio` invocations still default to `raw`; pass
+`--marg-image-format features` explicitly for the lightweight backend.
+
 
 For INSV, the exporter uses the same centered calibration crop, KB4 fitting
 parameters, physical camera order (`cam0=back`, `cam1=front`), IMU noise, and
@@ -311,6 +341,18 @@ masks are shown as a translucent orange overlay. Pass the same group and camera
 order to `basalt_mapper`; the multi-sensor pipeline does this automatically.
 
 
+### Multi-map alignment
+
+Map alignment requires at least two geometrically consistent common AprilTags.
+It initializes every mapper world frame from the shared tags, projects frozen
+3D VIO landmarks into the other maps, and matches BRIEF descriptors only inside
+the resulting image-space search windows. A single global optimization keeps
+the reference group fixed while jointly refining the other group SE3 transforms
+and one shared pose per tag using robust 3D-to-2D and tag-corner reprojection
+errors. There is no BoW, unrestricted cross-image matching, 3D-to-3D RANSAC, or
+tag-less fallback in this path. Multi-map output uses
+`basalt_multi_map_alignment_v3` and reports per-direction projective inliers.
+
 ### Map alignment GUI video export
 
 Inspect an aligned left/right map with synchronized X3 images:
@@ -325,6 +367,12 @@ The initial 3D camera is framed from the two AprilTags toward the left/right
 wrist trajectories. If an alignment contains more than two tags, select the
 framing pair with `--view-tag-ids ID1 ID2`. Adjust the camera with the mouse and
 `ui.fov_deg`, or restore the computed view with `ui.reset_auto_view`.
+
+`ui.follow_head` uses a top-down, head-centered view. It maps the optical
+camera axes (+X right, +Y down, +Z forward) to origin axes (+X forward, +Y
+left, +Z up), then retains only world-Z yaw, so head roll and pitch do not tilt
+the view. Enabling it preserves the current camera distance as the top-down
+height. `ui.follow_left` and `ui.follow_right` retain their camera-frame behavior.
 
 Map feature points are hidden by default (`ui.show_points=false`) and therefore
 are not included in video exports unless explicitly enabled. Set
@@ -413,8 +461,10 @@ The default package is `RelWithDebInfo`. Use `--build-type Release` for a
 Release build, and optionally pass `--version VERSION`. Archives and their
 SHA256 files are written under `build/packages/`. The archive contains the five
 required executables (including `basalt_map_alignment_gui`), `libbasalt.so`,
-the Insta360 metadata runtime, the dual-pipeline script, its default config,
-and the four X3 feature masks. Other shared libraries are loaded from the same
+the Insta360 metadata runtime, the dual-pipeline script, its room-ready default
+config, and the four X3 feature masks. Packaging fails if the installed default
+config does not enable the expected 25.6 cm, dual-camera, no-allowlist online
+Tag registration profile. Other shared libraries are loaded from the same
 Docker image in which the package was built.
 
 After extracting the archive, run the pipeline directly from its root:

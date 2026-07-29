@@ -20,13 +20,40 @@ TEST(VioTestSuite, InitPerformanceConfigDefaultsPreserveLegacyBehavior) {
   EXPECT_EQ(config.vio_init_debug_csv_mode, "all");
   EXPECT_FALSE(config.vio_init_parallel_pair_estimation);
   EXPECT_EQ(config.vio_init_inertial_jacobian_mode, "numeric");
+  EXPECT_TRUE(config.apriltag_allowed_ids.empty());
+  EXPECT_FALSE(config.vio_apriltag_localmap_online_registration_enabled);
+  EXPECT_EQ(config.vio_apriltag_localmap_registration_min_frames, 5);
+  EXPECT_DOUBLE_EQ(config.vio_apriltag_localmap_registration_window_s, 1.0);
+  EXPECT_DOUBLE_EQ(config.vio_apriltag_localmap_registration_cluster_radius_m,
+                   0.15);
+  EXPECT_DOUBLE_EQ(
+      config.vio_apriltag_localmap_registration_max_rotation_deg, 10.0);
   EXPECT_FALSE(config.mapper_apriltag_enabled);
   EXPECT_EQ(config.mapper_apriltag_family, "tag36h11");
   EXPECT_DOUBLE_EQ(config.mapper_apriltag_size_m, 0.16);
   EXPECT_EQ(config.mapper_apriltag_detection_threads, 0);
   EXPECT_EQ(config.mapper_apriltag_min_frames_per_tag, 2);
   EXPECT_TRUE(config.mapper_apriltag_allowed_cams.empty());
+  EXPECT_DOUBLE_EQ(config.mapper_prior_weight, 1.0);
+  EXPECT_EQ(config.mapper_bootstrap_prior_mode, "fixed_chain");
+  EXPECT_FALSE(config.mapper_dynamic_track_filter_enabled);
+  EXPECT_EQ(config.mapper_dynamic_track_min_evidence, 3);
+  EXPECT_DOUBLE_EQ(config.mapper_dynamic_track_reject_ratio, 0.25);
+  EXPECT_DOUBLE_EQ(config.mapper_dynamic_track_min_static_weight, 0.2);
   EXPECT_FALSE(config.vio_feature_localmap_include_in_mapper_marg);
+  EXPECT_FALSE(config.vio_mapper_track_export_enabled);
+  EXPECT_DOUBLE_EQ(config.vio_mapper_export_min_static_weight, 0.5);
+  EXPECT_EQ(config.mapper_backend_mode, "legacy_full_ba");
+  EXPECT_TRUE(config.mapper_loop_closure_enabled);
+  EXPECT_EQ(config.mapper_loop_pnp_min_inliers, 30);
+  EXPECT_EQ(config.mapper_loop_min_confirmed_keyframes, 3);
+
+  basalt::VioConfig filtered = config;
+  filtered.apriltag_allowed_ids = {7, 11};
+  EXPECT_TRUE(filtered.isApriltagIdAllowed(7));
+  EXPECT_TRUE(filtered.isApriltagIdAllowed(11));
+  EXPECT_FALSE(filtered.isApriltagIdAllowed(8));
+  EXPECT_FALSE(filtered.isApriltagIdAllowed(-1));
 }
 
 static const double accel_std_dev = 0.23;
@@ -68,8 +95,7 @@ TEST(VioTestSuite, RelativePoseConventionMatchesCameraTransforms) {
   const Eigen::Vector4d p_world = (T_w_i_h * T_i_c_h).matrix() * p_host;
   const Eigen::Vector4d p_target_expected =
       (T_w_i_t * T_i_c_t).inverse().matrix() * p_world;
-  const Eigen::Vector4d p_target_actual =
-      T_target_host.matrix() * p_host;
+  const Eigen::Vector4d p_target_actual = T_target_host.matrix() * p_host;
   EXPECT_LT((p_target_expected - p_target_actual).norm(), 1e-12);
 }
 

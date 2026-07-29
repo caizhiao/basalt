@@ -53,6 +53,8 @@ constexpr std::array<char, 8> kJpegRecordMagic = {'B', 'A', 'S', 'A',
                                                   'L', 'T', 'J', '1'};
 constexpr std::array<char, 8> kFeatureRecordMagic = {'B', 'A', 'S', 'A',
                                                      'L', 'T', 'F', '1'};
+constexpr std::array<char, 8> kVioMapperTrackRecordMagic = {'B', 'A', 'S', 'A',
+                                                            'L', 'T', 'T', '1'};
 
 struct JpegImageRecord {
   size_t width = 0;
@@ -190,6 +192,53 @@ void saveMapperFeatureFrame(const std::string& path,
   archive(data);
 }
 
+void validateVioMapperTrackPacket(const VioMapperTrackPacket& packet) {
+  if (packet.version != kVioMapperTracksFormatVersion) {
+    throw std::runtime_error("unsupported VIO mapper track packet version");
+  }
+
+  std::unordered_set<int64_t> export_ids;
+  for (const auto& track : packet.tracks) {
+    if (track.export_id < 0 || !export_ids.emplace(track.export_id).second) {
+      throw std::runtime_error("invalid or duplicate VIO mapper track id");
+    }
+    if (!track.p_c_host.allFinite() || !(track.p_c_host.squaredNorm() > 0.0) ||
+        !std::isfinite(track.static_weight) || track.static_weight < 0.0 ||
+        track.static_weight > 1.0 ||
+        !std::isfinite(track.reprojection_rmse_px) ||
+        track.reprojection_rmse_px < 0.0 ||
+        !std::isfinite(track.max_parallax_deg) ||
+        track.max_parallax_deg < 0.0 || track.observations.empty()) {
+      throw std::runtime_error("invalid VIO mapper track geometry or score");
+    }
+    if (track.observation_count != track.observations.size()) {
+      throw std::runtime_error("VIO mapper track observation count mismatch");
+    }
+    std::set<TimeCamId> observation_ids;
+    for (const auto& observation : track.observations) {
+      if (!observation.point_px.allFinite() ||
+          !observation_ids.emplace(observation.tcid).second) {
+        throw std::runtime_error(
+            "invalid or duplicate VIO mapper track observation");
+      }
+    }
+  }
+}
+
+void saveVioMapperTrackPacket(const std::string& path,
+                              const VioMapperTrackPacket::Ptr& data) {
+  if (!data) throw std::runtime_error("cannot save null VIO mapper tracks");
+  validateVioMapperTrackPacket(*data);
+  std::ofstream stream(path, std::ios::binary);
+  if (!stream.is_open()) {
+    throw std::runtime_error("failed to open VIO mapper track output " + path);
+  }
+  stream.write(kVioMapperTrackRecordMagic.data(),
+               kVioMapperTrackRecordMagic.size());
+  cereal::BinaryOutputArchive archive(stream);
+  archive(data);
+}
+
 }  // namespace
 
 MargDataSaver::MargDataSaver(const std::string& path)
@@ -209,6 +258,7 @@ MargDataSaver::MargDataSaver(const std::string& path,
       options.image_encoding == MargDataImageEncoding::MapperFeatures;
   const std::string img_path = path + "/images/";
   const std::string feature_path = path + "/features/";
+  const std::string vio_track_path = path + "/vio_tracks/";
   fs::create_directory(save_features ? feature_path : img_path);
   if (save_features) {
     std::ofstream manifest(feature_path + "manifest.json");
@@ -225,10 +275,25 @@ MargDataSaver::MargDataSaver(const std::string& path,
       throw std::runtime_error("failed to write mapper feature manifest");
     }
   }
+  if (options.save_vio_mapper_tracks) {
+    fs::create_directory(vio_track_path);
+    std::ofstream manifest(vio_track_path + "manifest.json");
+    manifest << "{\n"
+             << "  \"format\": \"basalt_vio_mapper_tracks\",\n"
+             << "  \"version\": " << kVioMapperTracksFormatVersion << ",\n"
+             << "  \"landmark_coordinate\": \"host_camera_meters\",\n"
+             << "  \"observation_coordinate\": \"pixel_float64\",\n"
+             << "  \"descriptor\": \"oriented_brief_256\"\n"
+             << "}\n";
+    if (!manifest) {
+      throw std::runtime_error("failed to write VIO mapper track manifest");
+    }
+  }
 
   in_marg_queue.set_capacity(1000);
 
-  auto save_func = [&, path, feature_path, save_features]() {
+  auto save_func = [&, path, feature_path, vio_track_path, save_features,
+                    options]() {
     basalt::MargData::Ptr data;
 
     std::unordered_set<int64_t> processed_visual_data;
@@ -246,6 +311,22 @@ MargDataSaver::MargDataSaver(const std::string& path,
           archive(*data);
         }
         os.close();
+
+        if (options.save_vio_mapper_tracks) {
+          if (!data->mapper_track_packet) {
+            throw std::runtime_error(
+                "VIO mapper track export is enabled but packet is missing "
+                "for " +
+                std::to_string(kf_id));
+          }
+          if (data->mapper_track_packet->marginalization_t_ns != kf_id) {
+            throw std::runtime_error(
+                "VIO mapper track packet timestamp does not match marg-data");
+          }
+          saveVioMapperTrackPacket(
+              vio_track_path + std::to_string(kf_id) + ".cereal",
+              data->mapper_track_packet);
+        }
 
         if (save_features) {
           std::unordered_set<int64_t> provided;
@@ -289,8 +370,7 @@ MargDataSaver::MargDataSaver(const std::string& path,
       save_image_queue.pop(data);
 
       if (data.get()) {
-        const std::string p =
-            img_path + std::to_string(data->t_ns) + ".cereal";
+        const std::string p = img_path + std::to_string(data->t_ns) + ".cereal";
         saveOpticalFlowResult(p, data, options);
       } else {
         break;
@@ -355,8 +435,7 @@ MapperFeatureFrame::Ptr loadMapperFeatureFrame(const std::string& path) {
       for (const auto& feature : camera.features) {
         if (!std::isfinite(feature.x) || !std::isfinite(feature.y) ||
             !std::isfinite(feature.angle) || feature.x < 0.0f ||
-            feature.y < 0.0f ||
-            feature.x >= static_cast<float>(camera.width) ||
+            feature.y < 0.0f || feature.x >= static_cast<float>(camera.width) ||
             feature.y >= static_cast<float>(camera.height)) {
           throw std::runtime_error("mapper feature coordinate is invalid");
         }
@@ -365,6 +444,29 @@ MapperFeatureFrame::Ptr loadMapperFeatureFrame(const std::string& path) {
     return data;
   } catch (const std::exception& error) {
     throw std::runtime_error("failed to load mapper feature record " + path +
+                             ": " + error.what());
+  }
+}
+
+VioMapperTrackPacket::Ptr loadVioMapperTrackPacket(const std::string& path) {
+  std::ifstream stream(path, std::ios::binary);
+  if (!stream.is_open()) return nullptr;
+
+  try {
+    std::array<char, kVioMapperTrackRecordMagic.size()> magic{};
+    stream.read(magic.data(), magic.size());
+    if (stream.gcount() != static_cast<std::streamsize>(magic.size()) ||
+        magic != kVioMapperTrackRecordMagic) {
+      throw std::runtime_error("unsupported VIO mapper track record version");
+    }
+    VioMapperTrackPacket::Ptr data;
+    cereal::BinaryInputArchive archive(stream);
+    archive(data);
+    if (!data) throw std::runtime_error("VIO mapper track record is null");
+    validateVioMapperTrackPacket(*data);
+    return data;
+  } catch (const std::exception& error) {
+    throw std::runtime_error("failed to load VIO mapper track record " + path +
                              ": " + error.what());
   }
 }

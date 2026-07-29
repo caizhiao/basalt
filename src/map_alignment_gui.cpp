@@ -858,7 +858,8 @@ AlignmentData loadAlignment(const fs::path& directory) {
     data.apriltag_observations.push_back(std::move(observation));
   };
 
-  if (format == "basalt_multi_map_alignment_v2") {
+  if (format == "basalt_multi_map_alignment_v2" ||
+      format == "basalt_multi_map_alignment_v3") {
     data.multi = true;
     if (data.report.value("timebase", "") != "shared_mcap_global_ns" ||
         data.report.value("reference_group", "") != "head")
@@ -3099,6 +3100,8 @@ int runGui(
   size_t committed_index = std::numeric_limits<size_t>::max();
   bool playback_timing_valid = false;
   bool camera_follow_active = false;
+  bool initialize_head_follow = false;
+  Eigen::Vector3d head_follow_heading = Eigen::Vector3d::UnitX();
   double last_speed = double(speed);
   std::chrono::steady_clock::time_point next_frame_due;
   const auto stop_camera_follow = [&]() {
@@ -3109,18 +3112,22 @@ int runGui(
     follow_left = false;
     follow_head = false;
     follow_right = false;
+    initialize_head_follow = false;
   };
 
   while (!pangolin::ShouldQuit()) {
     if (follow_left.GuiChanged() && bool(follow_left)) {
       follow_head = false;
       follow_right = false;
+      initialize_head_follow = false;
     } else if (follow_head.GuiChanged() && bool(follow_head)) {
       follow_left = false;
       follow_right = false;
+      initialize_head_follow = true;
     } else if (follow_right.GuiChanged() && bool(follow_right)) {
       follow_left = false;
       follow_head = false;
+      initialize_head_follow = false;
     }
     if (!bool(follow_left) && !bool(follow_head) && !bool(follow_right) &&
         camera_follow_active)
@@ -3367,18 +3374,51 @@ int runGui(
                                                               : committed_index;
     const int64_t current_t_ns =
         timestamps[reference_front][timeline[display_index]];
+    std::array<Sophus::SE3d, kNumGroups> imu_poses;
     std::array<Sophus::SE3d, kNumGroups> front_poses;
     for (size_t group = 0; group < kNumGroups; ++group) {
       if (!alignment.active_groups[group]) continue;
-      front_poses[group] =
-          interpolatePose(groupTrajectory(alignment, group), current_t_ns) *
-          T_imu_front[group];
+      imu_poses[group] =
+          interpolatePose(groupTrajectory(alignment, group), current_t_ns);
+      front_poses[group] = imu_poses[group] * T_imu_front[group];
     }
     const std::array<bool, kNumGroups> follow_groups = {
         bool(follow_left), bool(follow_head), bool(follow_right)};
     for (size_t group = 0; group < kNumGroups; ++group) {
       if (!alignment.active_groups[group] || !follow_groups[group]) continue;
-      camera.Follow(front_poses[group].matrix());
+      if (group == kHeadGroup) {
+        const basalt::MapAlignmentHeadFollowFrame follow_frame =
+            basalt::computeMapAlignmentHeadFollowFrame(
+                imu_poses[group].matrix(), front_poses[group].matrix(),
+                head_follow_heading);
+        head_follow_heading = follow_frame.heading_world;
+        if (initialize_head_follow) {
+          const Eigen::Matrix4d T_view_from_world =
+              static_cast<Eigen::Matrix4d>(camera.GetModelViewMatrix());
+          double height_m = 2.0;
+          if (basalt::isValidCameraModelView(T_view_from_world)) {
+            const Eigen::Vector3d eye_world =
+                T_view_from_world.inverse().topRightCorner<3, 1>();
+            height_m =
+                (eye_world - follow_frame.T_world_follow.topRightCorner<3, 1>())
+                    .norm();
+          }
+          if (!(height_m > 0.1) || !std::isfinite(height_m)) height_m = 2.0;
+          const basalt::MapAlignmentCameraView view =
+              basalt::computeMapAlignmentHeadTopDownView(follow_frame,
+                                                         height_m);
+          if (camera_follow_active) camera.Unfollow();
+          camera.SetModelViewMatrix(pangolin::ModelViewLookAt(
+              view.eye_world.x(), view.eye_world.y(), view.eye_world.z(),
+              view.target_world.x(), view.target_world.y(),
+              view.target_world.z(), view.up_world.x(), view.up_world.y(),
+              view.up_world.z()));
+          initialize_head_follow = false;
+        }
+        camera.Follow(follow_frame.T_world_follow);
+      } else {
+        camera.Follow(front_poses[group].matrix());
+      }
       camera_follow_active = true;
       break;
     }
@@ -3615,10 +3655,23 @@ int alignmentMain(int argc, char** argv) {
           continue;
         const auto& quality =
             alignment.report.at("groups").at(kGroupNames[group]).at("quality");
-        alignment_summary << ", " << kGroupNames[group]
-                          << " 3D RMSE=" << quality.value("rmse_m", 0.0)
-                          << " m, inliers="
-                          << quality.value("inliers", size_t(0));
+        const auto feature =
+            quality.value("feature_reprojection", nlohmann::json::object())
+                .value("combined", nlohmann::json::object());
+        const auto errors =
+            feature.value("inlier_reprojection", nlohmann::json::object());
+        if (alignment.report.value("format", "") ==
+            "basalt_multi_map_alignment_v3") {
+          alignment_summary
+              << ", " << kGroupNames[group]
+              << " 2D-3D RMSE=" << errors.value("rmse_px", 0.0)
+              << " px, inliers=" << feature.value("inliers", size_t(0));
+        } else {
+          alignment_summary
+              << ", " << kGroupNames[group]
+              << " 3D RMSE=" << quality.value("rmse_m", 0.0)
+              << " m, inliers=" << quality.value("inliers", size_t(0));
+        }
       }
     } else {
       const auto& quality = alignment.report.at("quality");

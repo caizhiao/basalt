@@ -2,13 +2,80 @@
 #include <basalt/utils/format.hpp>
 #include <basalt/utils/time_utils.hpp>
 
+#include <algorithm>
+#include <cmath>
 #include <fstream>
 #include <iomanip>
+#include <limits>
+#include <stdexcept>
 
 #include <Eigen/Dense>
 #include <nlohmann/json.hpp>
 
 namespace basalt {
+
+TimestampRange selectTimestampRange(const std::vector<int64_t>& timestamps,
+                                    size_t start_frame, size_t max_frames,
+                                    double max_duration_s) {
+  if (timestamps.empty()) {
+    throw std::invalid_argument("Timestamp range requires at least one frame");
+  }
+  if (start_frame >= timestamps.size()) {
+    throw std::out_of_range("Start frame is outside the timestamp range");
+  }
+  if (!std::isfinite(max_duration_s) || max_duration_s < 0.0) {
+    throw std::invalid_argument(
+        "Maximum duration must be finite and non-negative");
+  }
+  if (std::adjacent_find(timestamps.begin(), timestamps.end(),
+                         [](int64_t lhs, int64_t rhs) { return lhs >= rhs; }) !=
+      timestamps.end()) {
+    throw std::invalid_argument("Timestamps must be strictly increasing");
+  }
+
+  TimestampRange result;
+  result.begin_index = start_frame;
+  result.end_index = timestamps.size();
+  result.start_t_ns = timestamps[start_frame];
+
+  if (max_frames > 0) {
+    result.end_index =
+        start_frame + std::min(max_frames, timestamps.size() - start_frame);
+  }
+
+  if (max_duration_s > 0.0) {
+    constexpr long double kNanosecondsPerSecond = 1000000000.0L;
+    const long double duration_ns_exact =
+        static_cast<long double>(max_duration_s) * kNanosecondsPerSecond;
+    if (duration_ns_exact >
+        static_cast<long double>(std::numeric_limits<int64_t>::max())) {
+      throw std::overflow_error(
+          "Maximum duration is outside the int64 nanosecond range");
+    }
+    const int64_t duration_ns =
+        static_cast<int64_t>(std::llround(duration_ns_exact));
+    if (duration_ns <= 0 ||
+        result.start_t_ns > std::numeric_limits<int64_t>::max() - duration_ns) {
+      throw std::overflow_error(
+          "Maximum duration produces an invalid nanosecond deadline");
+    }
+
+    result.duration_limited = true;
+    result.deadline_t_ns = result.start_t_ns + duration_ns;
+    const auto duration_end = std::lower_bound(
+        timestamps.begin() + static_cast<std::ptrdiff_t>(start_frame),
+        timestamps.end(), result.deadline_t_ns);
+    result.end_index = std::min(
+        result.end_index,
+        static_cast<size_t>(std::distance(timestamps.begin(), duration_end)));
+  }
+
+  if (result.end_index <= result.begin_index) {
+    throw std::runtime_error("Timestamp range selected no image frames");
+  }
+  result.last_t_ns = timestamps[result.end_index - 1];
+  return result;
+}
 
 // compute the median of an eigen vector
 // Note: Changes the order of elements in the vector!
